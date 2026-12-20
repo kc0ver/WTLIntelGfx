@@ -9,7 +9,7 @@
 |---|---|---|---|
 | `m0_submit` | 打开 `/dev/dri/renderD128`，读 chipset/softpin、枚举引擎、建 context，softpin 提交 `MI_STORE_DWORD_IMM(target, 0x4e580001) + MI_BATCH_BUFFER_END`（`NO_RELOC`，batch 最后）并 `GEM_WAIT`，CPU 读回 target | **PASS（2026-12-20，0x7D51 真机，见 [docs/native/m0-run.md](../docs/native/m0-run.md)）**：`nx_i915_probe` 退出码 0；输出含 `softpin    : 1`、`engine     : class 0 (render) instance 0`、`readback   : 0x4e580001 ok`、`submit_wait: ok`；chipset = `0x7d51` | `backend/linux-i915/nx_i915_probe`（已可编译，与 XNU 的 `tools/xgprobe.c` 同配方） |
 | `m0_compile_cs` | 手写一个 NIR compute shader，`nx_compile` 编成 Xe 机器码 | **云主机 CPU 验证通过（2026-12-20）**：`nx_i915_probe m0_compile_cs` 退出码 0，打印 `code_size 336 bytes`、`simd 16`、`threads 4`、`grf 128`、`slm 0`；`NX_DUMP=nir,asm` 落盘 `nx_shader.nir` / `nx_shader.lowered.nir` / `nx_shader.asm`（原始 dword hex）。真机 `m0_compute_fill` 会再次编译同一 shader | `backend/linux-i915/nx_i915_probe m0_compile_cs`；`tests/m0_compile_cs.sh` |
-| `m0_compute_fill` | compute shader 用 inline data 拿输入/输出 GPU VA，把 256 字节输入复制到输出，CPU 读回 | 待 Live 真机验收：`nx_i915_probe m0_compute_fill` 退出码 0；输出含 `m0_compute_fill: ok`；256/256 bytes 一致 | `backend/linux-i915/nx_i915_probe m0_compute_fill`；`tests/m0_compute_fill.sh` |
+| `m0_compute_fill` | compute shader 用 inline data 拿输入/输出 GPU VA，把 256 字节输入复制到输出，CPU 读回 | **PASS（2026-12-20，0x7D51 真机，见 [docs/native/m0-run.md](../docs/native/m0-run.md)）**：`nx_i915_probe m0_compute_fill` 退出码 0；输出含 `compute    : code_live=336 bytes, output 0x31..0x2a readback ok` 与 `m0_compute_fill: ok`；256/256 bytes 一致 | `backend/linux-i915/nx_i915_probe m0_compute_fill`；`tests/m0_compute_fill.sh` |
 
 ## M1 — macOS：Metal 插件 compute
 

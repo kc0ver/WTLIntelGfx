@@ -74,11 +74,11 @@ submit_wait: ok
 | `../../native/nir-to-xe/src/nx_compile.cpp` | Mesa 适配层：0x7D51 devinfo → `brw_compiler_create` → `brw_nir_lower_cs_intrinsics` → `brw_compile`；手写 NIR compute shader 构建器 |
 | `../../native/xe-cmd/src/nx_state_compute.cpp` | `gen125_pack.h` 打 Xe-LPG compute 命令：两次 pre-flush → SBA → PIPELINE_SELECT(GPGPU) → CFE_STATE → COMPUTE_WALKER → post-flush |
 
-## `m0_compile_cs`（云主机 CPU 已通过）
+## `m0_compile_cs`（云主机与 0x7D51 真机均已通过）
 
 `nx_build_m0_fill_shader` 手写一个 workgroup=(64,1,1) 的 NIR compute shader：从 `InlineData[0..1]` / `[2..3]` 读输入/输出 GPU VA，
 每个 invocation 按 `local_invocation_id.x * 4` 做一次 `load_global` + `store_global`。`nx_compile` 调 Mesa 26.2.5 的 `brw_compile`，
-当前云主机结果：
+当前云主机与真机结果一致：
 
 ```
 code_size  : 336 bytes
@@ -88,15 +88,15 @@ slm        : 0 bytes
 local_size : 64 x 1 x 1 (glid mask 0x1, max_threads 112)
 ```
 
-## `m0_compute_fill`（待 0x7D51 Live 真机验收）
+## `m0_compute_fill`（2026-12-20 已在 0x7D51 真机通过）
 
 1. 编译上述 shader；`nx_cmd_emit_compute` 组装 86 dword compute 状态包，harness 补 1 个 MI_NOOP 对齐到 8 字节 + `MI_BATCH_BUFFER_END`（共 88 dword / 352 字节）。
 2. 四个 4KB BO softpin：code=`0x400000`、input=`0x200000`、output=`0x300000`、batch=`0x100000`；对象表输出带 `EXEC_OBJECT_WRITE`，batch 最后。
-3. Render 引擎 `EXECBUFFER2(NO_RELOC)` → `GEM_WAIT` → CPU 逐字节比较 256 字节（pattern `i*7+0x31`）。
+3. Render 引擎 `EXECBUFFER2(NO_RELOC)` → `GEM_WAIT` → CPU 逐字节比较 256 字节（pattern `i*7+0x31`）。真机输出：`compute : code_live=336 bytes, output 0x31..0x2a readback ok`、`m0_compute_fill: ok`、`fill_exit=0`。
 4. 命令顺序：`PIPE_CONTROL(pre: CS stall + HDC + RT + Depth + Untyped)` → `STATE_BASE_ADDRESS` → 同样 pre-flush → `PIPELINE_SELECT(GPGPU, MaskBits=0x93)` → `CFE_STATE(MaxThreads=112, OverDispatch=2)` → `COMPUTE_WALKER(SIMD16, threads=4, ExecutionMask=0xffff, EmitLocal=1)` → `PIPE_CONTROL(post: CS stall + HDC + Untyped)`。
 
 ## 接下来（M0 验收之后）
 
-1. 真机跑通 `m0_compute_fill` 后，把结果与命令流摘要补进 [docs/native/m0-run.md](../../docs/native/m0-run.md)。
-2. 把 `I915Device` 按 `backend/include/nx_backend.h` 包一层 C 接口（`nx_device_open` 等）；`nx_bo_alloc` 管 VA 池，`nx_bo_gpu_addr` 返回固定地址。
-3. `nx_ring` 映射到引擎：`RENDER`/`COMPUTE` → `Engine::Render`，`COPY` → `Engine::Copy`（BLT）；Video/VideoEnhance 留给 M3 之后的异步队列。
+1. 把 `I915Device` 按 `backend/include/nx_backend.h` 包一层 C 接口（`nx_device_open` 等）；`nx_bo_alloc` 管 VA 池，`nx_bo_gpu_addr` 返回固定地址。
+2. `nx_ring` 映射到引擎：`RENDER`/`COMPUTE` → `Engine::Render`，`COPY` → `Engine::Copy`（BLT）；Video/VideoEnhance 留给 M3 之后的异步队列。
+3. 开始 M1：macOS Metal 设备插件 + `backend/xnu-i915` + `air-to-nir` compute 子集。
