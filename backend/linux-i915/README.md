@@ -8,15 +8,30 @@
 
 - Linux 内核 ≥ 6.9（i915 对 Arrow Lake-H 7D51 的完整支持），走 **i915** 驱动（不是 `xe`）——和 WTLIntelGfx 的 i915-on-XNU 保持同一套提交 ABI。
 - `/dev/dri/renderD128` 存在，用户在 `render` 组（或 root）。
-- 只需要内核 uapi 头（`/usr/include/drm/i915_drm.h`）+ g++（C++20）；**不依赖 libdrm**。
+- `m0_submit`（probe）只需要内核 uapi 头（`/usr/include/drm/i915_drm.h`）+ g++（C++20），运行时不依赖 libdrm。
+- `m0_compile_cs` / `m0_compute_fill` 额外需要 Mesa 26.2.5 的 intel/compiler 静态库（构建期用 `libdrm-dev`、meson、ninja、python3-mako/yaml/packaging）。
 
 ## 构建 / 运行
 
 ```bash
+# 1) 第一次：构建 Mesa 静态库（自动 apt 装依赖；下载 69MB 源码；几分钟）
+bash scripts/build-mesa.sh
+
+# 2) 构建 harness（默认使用 MESA_SRC=/tmp/mesa-26.2.5、MESA_BUILD=/tmp/mesa-build）
 cd backend/linux-i915
-make
-./nx_i915_probe            # 或 ./nx_i915_probe /dev/dri/renderD128
+make clean all
+# 或 make MESA_SRC=... MESA_BUILD=... clean all
+
+# 3) 运行三个 M0 用例
+./nx_i915_probe                               # m0_submit（默认 probe）
+./nx_i915_probe m0_compile_cs                 # NIR → Xe-LPG 机器码（纯 CPU）
+NX_DUMP=nir,asm,cmd ./nx_i915_probe m0_compile_cs
+./nx_i915_probe m0_compute_fill               # 真机 compute 复制 256B 并读回
+NX_DUMP=cmd ./nx_i915_probe m0_compute_fill    # 同时落盘 m0_compute_fill.cmd
 ```
+
+`NX_DUMP` 既支持逗号分隔的 `nir,asm,cmd`，也支持目录（如 `NX_DUMP=/tmp/nxdump`，视为全部打开）。
+Mesa 26.2.5 不再带 BRW 反汇编器，`asm` 文件是**原始 dword 十六进制 + 元数据头**（`nx_shader.asm`）。
 
 ## 探针做什么
 
@@ -55,11 +70,33 @@ submit_wait: ok
 | 文件 | 内容 |
 |---|---|
 | `src/i915_device.h/.cpp` | `nx::I915Device`：`open`、`get_param`、`bo_create`、`bo_map`（`GEM_MMAP_OFFSET` + `mmap`）、`bo_unmap`、`bo_close`、`query_engines`、`context_create/destroy`、`exec_softpin`、`wait` |
-| `src/main.cpp` | 探针：参数 / 引擎 → context → BO → batch → softpin exec → wait → 读回校验（对应 `tests/README.md` 的 `m0_submit`） |
+| `src/main.cpp` | 三个入口：`[probe]` / `m0_compile_cs` / `m0_compute_fill`；含 softpin BO、命令回填、读回校验与 `NX_DUMP` |
+| `../../native/nir-to-xe/src/nx_compile.cpp` | Mesa 适配层：0x7D51 devinfo → `brw_compiler_create` → `brw_nir_lower_cs_intrinsics` → `brw_compile`；手写 NIR compute shader 构建器 |
+| `../../native/xe-cmd/src/nx_state_compute.cpp` | `gen125_pack.h` 打 Xe-LPG compute 命令：两次 pre-flush → SBA → PIPELINE_SELECT(GPGPU) → CFE_STATE → COMPUTE_WALKER → post-flush |
 
-## 接下来（M0 后半段）
+## `m0_compile_cs`（云主机 CPU 已通过）
 
-1. 把 `I915Device` 按 `backend/include/nx_backend.h` 包一层 C 接口（`nx_device_open` 等）；`nx_bo_alloc` 管 VA 池，`nx_bo_gpu_addr` 返回固定地址。
-2. `nx_submit_exec` 接多 BO（`ExecBo` 数组 + `EXEC_OBJECT_WRITE` 标记，batch 放最后）。
-3. `nx_ring` 映射到引擎：`RENDER`/`COMPUTE` → `Engine::Render`（GPGPU 走 render 引擎），`COPY` → `Engine::Copy`（BLT）；Video / VideoEnhance 留给 M3 之后的异步队列。
-4. 跑 `tests/` 里的 `m0_compute_fill`（genxml 打包 compute 状态 + 读回校验）。
+`nx_build_m0_fill_shader` 手写一个 workgroup=(64,1,1) 的 NIR compute shader：从 `InlineData[0..1]` / `[2..3]` 读输入/输出 GPU VA，
+每个 invocation 按 `local_invocation_id.x * 4` 做一次 `load_global` + `store_global`。`nx_compile` 调 Mesa 26.2.5 的 `brw_compile`，
+当前云主机结果：
+
+```
+code_size  : 336 bytes
+simd       : 16 (dispatch width 16, threads 4, mask 0xffff)
+grf        : 128
+slm        : 0 bytes
+local_size : 64 x 1 x 1 (glid mask 0x1, max_threads 112)
+```
+
+## `m0_compute_fill`（待 0x7D51 Live 真机验收）
+
+1. 编译上述 shader；`nx_cmd_emit_compute` 组装 86 dword compute 状态包，harness 补 1 个 MI_NOOP 对齐到 8 字节 + `MI_BATCH_BUFFER_END`（共 88 dword / 352 字节）。
+2. 四个 4KB BO softpin：code=`0x400000`、input=`0x200000`、output=`0x300000`、batch=`0x100000`；对象表输出带 `EXEC_OBJECT_WRITE`，batch 最后。
+3. Render 引擎 `EXECBUFFER2(NO_RELOC)` → `GEM_WAIT` → CPU 逐字节比较 256 字节（pattern `i*7+0x31`）。
+4. 命令顺序：`PIPE_CONTROL(pre: CS stall + HDC + RT + Depth + Untyped)` → `STATE_BASE_ADDRESS` → 同样 pre-flush → `PIPELINE_SELECT(GPGPU, MaskBits=0x93)` → `CFE_STATE(MaxThreads=112, OverDispatch=2)` → `COMPUTE_WALKER(SIMD16, threads=4, ExecutionMask=0xffff, EmitLocal=1)` → `PIPE_CONTROL(post: CS stall + HDC + Untyped)`。
+
+## 接下来（M0 验收之后）
+
+1. 真机跑通 `m0_compute_fill` 后，把结果与命令流摘要补进 [docs/native/m0-run.md](../../docs/native/m0-run.md)。
+2. 把 `I915Device` 按 `backend/include/nx_backend.h` 包一层 C 接口（`nx_device_open` 等）；`nx_bo_alloc` 管 VA 池，`nx_bo_gpu_addr` 返回固定地址。
+3. `nx_ring` 映射到引擎：`RENDER`/`COMPUTE` → `Engine::Render`，`COPY` → `Engine::Copy`（BLT）；Video/VideoEnhance 留给 M3 之后的异步队列。
