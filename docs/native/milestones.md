@@ -5,7 +5,7 @@
 
 ## M0 — Linux i915 harness：提交 + compute 链路
 
-**当前状态（2026-12-20）**：`m0_submit` 已在 `8086:7D51` 真机 Linux 通过（`softpin: 1`、render 引擎、读回 `0x4e580001`、`submit_wait: ok`，退出码 0），记录见 [m0-run.md](m0-run.md)。`m0_compile_cs` 和 `m0_compute_fill` 尚未实现。
+**当前状态（2026-12-20）**：`m0_submit` 已在 `8086:7D51` 真机 Linux 通过（`softpin: 1`、render 引擎、读回 `0x4e580001`、`submit_wait: ok`，退出码 0），记录见 [m0-run.md](m0-run.md)。`m0_compile_cs` 已用 Mesa 26.2.5 在云主机验证通过（`SIMD16 / GRF 128 / SLM 0 / 336 bytes`，`NX_DUMP=nir,asm` 可落盘）；`native/xe-cmd` 的 Xe-LPG compute 状态包已实现并输出 88-dword 命令流（云主机检查）；`m0_compute_fill` 已实现，**待 Live 真机执行并读回校验**。
 
 **目标**：不碰 XNU，在 Linux 上证明 `NIR → Xe ISA → genxml 命令流 → i915 execbuffer → GuC → 结果读回` 整条链能跑。
 
@@ -15,17 +15,18 @@
    - `I915Device`：`open` / `get_param` / `bo_create` / `bo_map`（`GEM_MMAP_OFFSET` + `I915_MMAP_OFFSET_WC`）/ `bo_unmap` / `bo_close` / `query_engines` / `context_create` / `context_destroy` / `exec_softpin` / `wait`；
    - `main`：读 `I915_PARAM_CHIPSET_ID`（0x7D51）/ `REVISION` / `HAS_EXEC_SOFTPIN` → 枚举引擎（须有 Render）→ 建 context 与两个 4 KB BO → `MI_STORE_DWORD_IMM(target, 0x4e580001) + MI_BATCH_BUFFER_END` → softpin execbuffer（`NO_RELOC`）→ `GEM_WAIT` → CPU 读回校验；
    - 这套映射/提交顺序与 XNU 上 `tools/xgprobe.c` 一致（只有 mmap 换成了 `'N' 0x40`），见 [findings.md](findings.md) §2。
-2. `native/nir-to-xe`：在 Linux 上锁一份 Mesa 源码（见 [dependencies.md](dependencies.md)），用 `brw_compile_cs` 编一个手写 NIR 的 compute shader，打印元数据（SIMD、GRF 数、SLM）。
-3. `native/xe-cmd`：用 genxml packer 发出 compute 需要的状态包（`STATE_BASE_ADDRESS`、`MEDIA_VFE_STATE`、`MEDIA_CURBE_LOAD`、`MEDIA_INTERFACE_DESCRIPTOR_LOAD`、`GPGPU_WALKER`）。
-4. 新增用例 `m0_compute_fill`：shader 把输入 buffer 填充/变换后写入输出 buffer，CPU 读回校验。
+2. `native/nir-to-xe`：在 Linux 上锁一份 Mesa 源码（见 [dependencies.md](dependencies.md)），用 `brw_compile_cs` 编一个手写 NIR 的 compute shader（`nx_build_m0_fill_shader` → `nx_compile`），打印元数据（SIMD、GRF 数、SLM、线程数）；`NX_DUMP=nir,asm` 或 `NX_DUMP=<dir>` 落盘 NIR 与原始机器码 hex。
+3. `native/xe-cmd`：用生成的 `gen125_pack.h` 发 Xe-LPG（GFX 12.7）compute 状态包：`PIPE_CONTROL(pre flush)` → `STATE_BASE_ADDRESS` → `PIPE_CONTROL(pre PIPELINE_SELECT flush)` → `PIPELINE_SELECT(GPGPU)` → `CFE_STATE` → `COMPUTE_WALKER` → `PIPE_CONTROL(post: HDC + Untyped flush)`。旧文档里的 `MEDIA_VFE_STATE` / `MEDIA_CURBE_LOAD` / `MEDIA_INTERFACE_DESCRIPTOR_LOAD` / `GPGPU_WALKER` 是 GFX<12.5 路径，Xe-LPG 不使用。
+4. 新增用例 `m0_compute_fill`：shader 用 `COMPUTE_WALKER.InlineData` 拿输入/输出 GPU VA，64 个 invocation 各复制 1 个 dword（共 256 字节），CPU 读回逐字节校验。
 
 **验收**
 
 - `nx_i915_probe` 在 0x7D51 上依次打印 `softpin : 1`、`engine : class 0 (render) instance 0`、`readback : 0x4e580001 ok`、`submit_wait: ok`，退出码 0；
-- `m0_compute_fill` 读回的值与预期逐字节一致；
-- 中间产物（NIR dump、Xe ISA disasm、命令流 dump）能落盘。
+- `m0_compile_cs` 打印 SIMD/GRF/SLM 并退出码 0；
+- `m0_compute_fill` 读回的值与预期逐字节一致（256/256 bytes）；
+- 中间产物（`nx_shader.nir`、`nx_shader.lowered.nir`、`nx_shader.asm`、`m0_compute_fill.cmd`）能落盘。说明：Mesa 26.2.5 源码树不再带 BRW 反汇编器，`asm` 目前是原始 dword 十六进制 + 元数据头，不是可读助记符反汇编。
 
-**风险**：Mesa 版本与 12.70/ARL-H 的 `devinfo` 匹配；GuC 提交必须是 i915 的默认路径（Linux 内核 ≥ 6.9 对 7D51 完整支持）。
+**风险**：Mesa 版本与 12.70/ARL-H 的 `devinfo` 匹配（M0 用 release 26.2.5 验证，pin 的 26.3.0-devel 提交在 M1 接入 `air-to-nir` 时再对齐）；GuC 提交必须是 i915 的默认路径（Linux 内核 ≥ 6.9 对 7D51 完整支持）；Xe-LPG compute 首次真机运行仍需确认 cache flush/读回可见性。
 **回退方案**：若 i915 在 Linux 上对 7D51 有问题，换 `xe` 驱动先把着色器编译跑通，但提交 ABI 以 i915 为准（WTLIntelGfx 走 i915）。
 
 ## M1 — macOS：Metal 设备插件跑通 compute

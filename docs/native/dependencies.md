@@ -11,7 +11,9 @@ UniXNU/NativeMetal 的 `cpp/air-to-nir` 锁的是 `85fda3b36405bcaea8bffc64aa4f2
 以 NativeMetal 锁的 `85fda3b36405bcaea8bffc64aa4f2651dc90770d` 为默认，`nir` / `intel/compiler` / `genxml` 全部从它构建；
 上游脚本里的 `bffd9194` 只作对照参考。升级前跑一遍 `tests/`。
 
-**编译宏**：任何包含 Mesa `compiler/nir/nir.h` 的编译单元必须带 `-DHAVE_FUNC_ATTRIBUTE_PACKED=1`（release 下与 `-DNDEBUG` 配套）。
+**M0 实际构建版本**：2026-12-20 用 `archive.mesa3d.org/mesa-26.2.5.tar.xz`（26.2.5 release，目录结构与 pin 的 `brw/` 新布局一致）在云主机配置、编译、链接验证；`scripts/build-mesa.sh` 会在 Live 机器上自动下载并构建同一版本（约 69MB 压缩包，首次构建几分钟）。M1 接入 `air-to-nir` 时若必须回到 `85fda3b`，需重新核对 `brw_*` API 并跑 `m0_compile_cs`。
+
+**编译宏**：任何包含 Mesa `compiler/nir/nir.h` 的编译单元必须带 `-DHAVE_FUNC_ATTRIBUTE_PACKED=1`（release 下与 `-DNDEBUG` 配套）；另外要有 `-DHAVE_ENDIAN_H=1` 供 `util/u_endian.h` 判定字节序。
 漏掉它时 `sizeof(nir_instr_type)` 会从 1 变 4（NativeMetal 的 `air_to_nir_internal.hpp` 有 `static_assert` 守着），
 表现是运行期悄悄踩坏 NIR 结构体。NIR 静态库与 `air-to-nir` 必须用同一套宏、同一个 `nir.h`。
 
@@ -36,6 +38,15 @@ UniXNU/NativeMetal 的 `cpp/air-to-nir` 锁的是 `85fda3b36405bcaea8bffc64aa4f2
 2. 不推荐把 Mesa 文件拷进本仓库：NIR 每周都在变，且许可证头不能丢。
 
 `build/genxml` 这一步是 Meson 自动从 `intel/genxml/*.xml` 生成的，不要手写。
+
+M0 的接法：`native/nir-to-xe/src/nx_compile.cpp` 是薄适配（`intel_get_device_info_from_pci_id(0x7D51)` → `brw_compiler_create` → `brw_nir_lower_cs_intrinsics` → `brw_compile`）；`native/xe-cmd/src/nx_state_compute.cpp` 直接 `#include "gen125_pack.h"`（来自 `$MESA_BUILD/src/intel/genxml/`）打包 compute 命令。构建步骤：
+
+```bash
+bash scripts/build-mesa.sh                         # 自动装 libdrm-dev 等并构建静态库
+make -C backend/linux-i915 clean all               # 链接 nx_i915_probe
+./backend/linux-i915/nx_i915_probe m0_compile_cs   # CPU 验证 NIR→Xe
+./backend/linux-i915/nx_i915_probe m0_compute_fill # 真机 compute（需要 renderD128）
+```
 
 ## 其他第三方
 

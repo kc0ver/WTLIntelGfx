@@ -4,7 +4,7 @@
 > Fork 自 [watchthelight-labs/WTLIntelGfx](https://github.com/watchthelight-labs/WTLIntelGfx)（原名 XeGfx），
 > 在它已经跑通的 i915-on-XNU 内核与显示栈之上，重建一个**不经过 Vulkan / metal2vulkan** 的原生 Metal 驱动。
 
-**当前状态：M0 提交探针已在 `8086:7D51` 真机 Linux 通过。** `backend/linux-i915` 的 `nx_i915_probe` 用 softpin 配方经由 i915/GuC 完成 `MI_STORE_DWORD_IMM` 提交并读回 `0x4e580001`（记录见 [docs/native/m0-run.md](docs/native/m0-run.md)）。`native/` 仍是接口声明和空实现；M0 的 `m0_compile_cs`、`m0_compute_fill` 以及所有 macOS 侧里程碑尚未完成。里程碑与验收见 [docs/native/milestones.md](docs/native/milestones.md)。
+**当前状态：M0 提交探针已在 `8086:7D51` 真机 Linux 通过。** `backend/linux-i915` 的 `nx_i915_probe` 用 softpin 配方经由 i915/GuC 完成 `MI_STORE_DWORD_IMM` 提交并读回 `0x4e580001`（记录见 [docs/native/m0-run.md](docs/native/m0-run.md)）。`m0_compile_cs`（NIR→Xe-LPG，Mesa 26.2.5）已在云主机验证通过；`native/xe-cmd` 的 Xe-LPG compute 状态包已实现；`m0_compute_fill` 已实现，待 0x7D51 真机跑完读回校验。所有 macOS 侧里程碑尚未开始。里程碑与验收见 [docs/native/milestones.md](docs/native/milestones.md)。
 
 ## 目标
 
