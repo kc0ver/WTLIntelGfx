@@ -9,16 +9,17 @@
 
 内容：
 
-1. `backend/linux-i915`（已搭好骨架）：
-   - `I915Device::open`、`bo_create` / `bo_map` / `bo_close`、`submit_wait`；
-   - `main`：打开 `/dev/dri/renderD128` → 读 `DRM_I915_PARAM_REVISION` 等参数 → 提交 `MI_NOOP*8 + MI_BATCH_BUFFER_END` 并等待完成。
+1. `backend/linux-i915`（已改为 xgprobe 同款 softpin 配方）：
+   - `I915Device`：`open` / `get_param` / `bo_create` / `bo_map`（`GEM_MMAP_OFFSET` + `I915_MMAP_OFFSET_WC`）/ `bo_unmap` / `bo_close` / `query_engines` / `context_create` / `context_destroy` / `exec_softpin` / `wait`；
+   - `main`：读 `I915_PARAM_CHIPSET_ID`（0x7D51）/ `REVISION` / `HAS_EXEC_SOFTPIN` → 枚举引擎（须有 Render）→ 建 context 与两个 4 KB BO → `MI_STORE_DWORD_IMM(target, 0x4e580001) + MI_BATCH_BUFFER_END` → softpin execbuffer（`NO_RELOC`）→ `GEM_WAIT` → CPU 读回校验；
+   - 这套映射/提交顺序与 XNU 上 `tools/xgprobe.c` 一致（只有 mmap 换成了 `'N' 0x40`），见 [findings.md](findings.md) §2。
 2. `native/nir-to-xe`：在 Linux 上锁一份 Mesa 源码（见 [dependencies.md](dependencies.md)），用 `brw_compile_cs` 编一个手写 NIR 的 compute shader，打印元数据（SIMD、GRF 数、SLM）。
 3. `native/xe-cmd`：用 genxml packer 发出 compute 需要的状态包（`STATE_BASE_ADDRESS`、`MEDIA_VFE_STATE`、`MEDIA_CURBE_LOAD`、`MEDIA_INTERFACE_DESCRIPTOR_LOAD`、`GPGPU_WALKER`）。
 4. 新增用例 `m0_compute_fill`：shader 把输入 buffer 填充/变换后写入输出 buffer，CPU 读回校验。
 
 **验收**
 
-- `nx_i915_probe` 在 0x7D51 上 `submit_wait` 返回 0；
+- `nx_i915_probe` 在 0x7D51 上依次打印 `softpin : 1`、`engine : class 0 (render) instance 0`、`readback : 0x4e580001 ok`、`submit_wait: ok`，退出码 0；
 - `m0_compute_fill` 读回的值与预期逐字节一致；
 - 中间产物（NIR dump、Xe ISA disasm、命令流 dump）能落盘。
 
@@ -32,9 +33,9 @@
 内容：
 
 1. `native/metal`：`NXDevice : MTLIOAccelDevice <MTLDevice>` 实现最小 `MTLDevice` / `MTLCommandQueue` / `MTLCommandBuffer` / `MTLComputeCommandEncoder` / `MTLBuffer` / `MTLLibrary`；
-2. `backend/xnu-i915`：实现 `nx_backend.h`（打开 render node、BO、submit），WindowServer 沙盒下走上游同款 IOKit user client 通道；
-3. `native/air-to-nir`：先支持最简单的 compute AIR（`kernel void`，无参数或只有 buffer 参数），接到 `nir-to-xe`；
-4. 新增用例 `m1_metal_compute`：`mtlprobe`/自写测试里用 `newLibraryWithSource` / 预编译 `.metallib` 填 buffer，`[buffer contents]` 读回。
+2. `backend/xnu-i915`：实现 `nx_backend.h`（打开 render node、BO、softpin submit），WindowServer 沙盒下走上游同款通道（`'N' 0x40` 映射 + `'XGDR'` user client）；
+3. `native/air-to-nir`：以 UniXNU/NativeMetal 的 `cpp/air-to-nir` 为底（见 [findings.md](findings.md) §1，统一 Mesa 提交 + `HAVE_FUNC_ATTRIBUTE_PACKED=1`），先支持最简单的 compute AIR（`kernel void`，无参数或只有 buffer 参数），接到 `nir-to-xe`；
+4. 新增用例 `m1_metal_compute`：改上游 `mtlprobe.m` 为 `NX_TEST_PLUGIN=<bundle>` 进程内 `dlopen` + `[[NXDevice alloc] initWithAcceleratorPort:]`（`NMXAccel`），不装系统跑填 buffer 并 `[buffer contents]` 读回；同时对照 LLM-Docs 的私有 SPI 检查表（[findings.md](findings.md) §5）。
 
 **验收**
 
@@ -51,7 +52,7 @@
 内容：
 
 1. `native/xe-plan` + `xe-cmd`：render pass（load / store、clear）、全屏三角形（VS + PS、`3DPRIMITIVE`）；
-2. `native/metal`：`MTLRenderCommandEncoder` 的 clear / draw / `endEncoding`；`NXTexture` 的 IOSurface 绑定；
+2. `native/metal`：`MTLRenderCommandEncoder` 的 clear / draw / `endEncoding`；`NXTexture` 的 IOSurface 绑定；非 WindowServer 进程的 command buffer 若写 IOSurface，`commit` 必须等其完成（上游 I-119，见 [findings.md](findings.md) §6）；
 3. 上屏：沿用上游 framebuffer 链（先拷贝）。
 
 **验收**

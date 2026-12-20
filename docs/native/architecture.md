@@ -60,6 +60,8 @@
   - AIR 指令 → NIR：ALU、比较、类型转换、纹理/图像采样、原子、`simdgroup`（→ subgroup ops）、`threadgroup` 内存（→ shared）、stage in/out、builtin；
   - 资源映射：Metal 的 buffer / texture / sampler 绑定、argument buffer（先 tier 1）→ NIR 变量（uniform、storage、texture、sampler、image）+ push 常量布局。
 - 只依赖 `nx_air.h` 和 Mesa NIR 头文件，不依赖 Intel 后端。
+- **复用决定**（见 [findings.md](findings.md) §1）：直接以 UniXNU/NativeMetal 的 `cpp/air-to-nir`（BSD-2-Clause-Patent，15.6k 行 AIR→NIR + 2.2k 行零 libLLVM bitcode 读取）为底，去掉其中的 freedreno/ir3 后端部分，
+  换成本项目的 `nx_air_to_nir()`（返回 `nir_shader *`）与反射结构。不要用 UniXNU/AirNir 的独立 `Frontend.cpp`。所有包含 Mesa `nir.h` 的编译单元统一 `-DHAVE_FUNC_ATTRIBUTE_PACKED=1` 并使用同一份 Mesa 提交。
 
 ### 2.3 native/nir-to-xe —— NIR → Xe-LPG ISA
 
@@ -93,18 +95,20 @@
 
 ### 2.6 backend —— 提交后端
 
-接口在 `backend/include/nx_backend.h`：
+接口在 `backend/include/nx_backend.h`（以头文件为准）：
 
 ```c
 nx_device *nx_device_open(const char *node, char *err, size_t errlen);
-nx_bo     *nx_bo_alloc(nx_device *, const nx_bo_desc *);
-int        nx_submit_exec(nx_device *, const nx_submit *, int *fence_fd);
-int        nx_sync_wait(nx_device *, int fence_fd, uint64_t timeout_ns);
+nx_bo     *nx_bo_alloc(nx_device *d, size_t size, char *err, size_t errlen);
+int        nx_submit_exec(nx_device *d, const nx_submit *s, char *err, size_t errlen);
 ```
 
-- `backend/linux-i915`：M0 harness。直接在 Linux 上打开 `/dev/dri/renderD128`，用 `DRM_IOCTL_I915_GEM_*` 裸 ioctl 做 BO、mmap、execbuffer、wait。
-- `backend/xnu-i915`：macOS 上对接 WTLIntelGfx 的 i915-on-XNU。用户态仍走 libdrm 的 i915 ioctl（用上游的 `userland/patches/libdrm-*.patch`）；
-  WindowServer 进程被沙盒禁止 `/dev/dri` 时，按上游补丁的做法改走 `XeGfxAccel` 的 IOKit user client。细节见 `backend/xnu-i915/README.md`。
+- `backend/linux-i915`：M0 harness。打开 `/dev/dri/renderD128`，用裸 ioctl 做 BO、`GEM_MMAP_OFFSET(WC)` + `mmap`、`GEM_CONTEXT_CREATE`、
+  `EXECBUFFER2`（softpin：`EXEC_OBJECT_PINNED | EXEC_OBJECT_SUPPORTS_48B_ADDRESS`，batch 放对象表最后，`flags = engine | I915_EXEC_NO_RELOC`，`rsvd1 = ctx_id`）、`GEM_WAIT`。
+  这是上游 `tools/xgprobe.c` 在 XNU 上验证过、并已改成探针的配方（探针做 `MI_STORE_DWORD_IMM` 后 CPU 读回校验）。
+- `backend/xnu-i915`：macOS 上对接 WTLIntelGfx 的 i915-on-XNU。Tiger Lake 之后 i915 拒绝 relocations / pread / pwrite，kext 也不能给设备节点做 `mmap(2)`：
+  映射统一走 `DRM_IOCTL_I915_GEM_MMAP_OFFSET`（WC）+ `'N' 0x40` ioctl（`{offset,size,prot,flags,addr}`），munmap 走 `'N' 0x41`，GTT 类型不可用；
+  ioctl 走补丁版 libdrm 的 `drmXeGfxOpen` / `drmXeGfxRawIoctl`（WindowServer 沙盒里转成 `NMXAccel` 服务的 `'XGDR'` user client，method 0，in = {minor, request, arg}，out = errno）。细节见 `backend/xnu-i915/README.md` 与 [findings.md](findings.md) §2–§3。
 
 ## 3. 内存模型
 
@@ -113,12 +117,17 @@ int        nx_sync_wait(nx_device *, int fence_fd, uint64_t timeout_ns);
 - 纹理布局：起步用线性（linear）；M4 再评估 Tile4 / Tile-Y。压缩（CCS）在 M4 之前不启用——要启用就必须 main + aux 成对分配。
 - IOSurface：present 用的 surface 从 `IOSurfaceRef` 的物理页/映射导入 BO；具体导入方式参考上游 `plugin/` 的 IOSurface 处理（只读参考，不照抄 Vulkan 部分）。
 - `nx_addr { gpu, offset }`：`xe-cmd` 里任何设备地址都先记成对的 BO + 偏移，提交前统一 patch。
+- **地址由后端在分配时固定（softpin）**：`nx_bo_gpu_addr()` 返回后端 VA 池分给该 BO 的 48-bit ppGTT 地址，分配后不变；提交时对象带 `EXEC_OBJECT_PINNED` 与 `I915_EXEC_NO_RELOC`，所以 `xe-cmd` 可以在编码时就写入最终 GPU 地址，不存在“内核首次提交才随机分配偏移”的 relocation 流程。
 
 ## 4. 同步
 
 - 粒度：`MTLCommandBuffer` 的 `commit` = 一次 `nx_submit_exec`；`waitUntilCompleted` = `nx_sync_wait`。
 - 第一版用“提交即等待”（同步提交）跑通功能；`MTLFence` / `MTLEvent` / `MTLSharedEvent` 留到 M3 之后再细化。
 - GPU 侧 barrier / cache 失效：在 `xe-plan` 的依赖阶段插入对应的 `PIPE_CONTROL`（由 `xe-cmd` 打包）。
+- **上游在 Intel 上踩过的 Metal 语义坑**（见 [findings.md](findings.md) §6）：
+  - 非 WindowServer 进程的 command buffer 若写 IOSurface，`commit` 必须等其完成（否则 WindowServer 会合成到半成品，桌面横纹）；
+  - 纹理 barrier 需要刷新 self-read 快照（同一纹理的读写 hazard）；
+  - fence 只做本进程内即可；XNU 上的 sync_file/dma-buf 替身是管道 fd，不能跨进程，也不能 `poll`。
 
 ## 5. 显示与呈现（present）
 
@@ -131,6 +140,8 @@ int        nx_sync_wait(nx_device *, int fence_fd, uint64_t timeout_ns);
 - 日志：`nx_log` / `nx_trace`，环境变量 `NX_LOG`（如 `NX_LOG=info`、`NX_LOG=plan,cmd`）；默认不输出。
 - 着色器缓存：`NX_SHADER_CACHE=<dir>`，设 `NX_SHADER_CACHE=0` 关闭。
 - 所有环境变量与 boot-arg 风格一致（上游用 `xegfx.*`；这里统一 `NX_` 前缀的环境变量，避免和内核 boot-arg 混淆）。
+- 进程内测试：仿照上游 `mtlprobe.m` 的 `NM_TEST_PLUGIN=<bundle 路径>` 模式——`dlopen` 后直接 `[[NXDevice alloc] initWithAcceleratorPort:]`（服务 `NMXAccel`），
+  不装 `/Library/GPUBundles`、不重启 WindowServer 即可跑 `m1_metal_compute`（见 [findings.md](findings.md) §4）。
 
 ## 7. 明确不做（初版）
 
