@@ -7,7 +7,7 @@
 
 | 用例 | 做什么 | 通过标准 | 工具 |
 |---|---|---|---|
-| `m0_submit` | 打开 `/dev/dri/renderD128`，读 chipset/softpin、枚举引擎、建 context，softpin 提交 `MI_STORE_DWORD_IMM(target, 0x4e580001) + MI_BATCH_BUFFER_END`（`NO_RELOC`，batch 最后）并 `GEM_WAIT`，CPU 读回 target | `nx_i915_probe` 退出码 0；输出含 `softpin    : 1`、`engine     : class 0 (render) instance 0`、`readback   : 0x4e580001 ok`、`submit_wait: ok`；chipset = `0x7d51` | `backend/linux-i915/nx_i915_probe`（已可编译，与 XNU 的 `tools/xgprobe.c` 同配方） |
+| `m0_submit` | 打开 `/dev/dri/renderD128`，读 chipset/softpin、枚举引擎、建 context，softpin 提交 `MI_STORE_DWORD_IMM(target, 0x4e580001) + MI_BATCH_BUFFER_END`（`NO_RELOC`，batch 最后）并 `GEM_WAIT`，CPU 读回 target | **PASS（2026-12-20，0x7D51 真机，见 [docs/native/m0-run.md](../docs/native/m0-run.md)）**：`nx_i915_probe` 退出码 0；输出含 `softpin    : 1`、`engine     : class 0 (render) instance 0`、`readback   : 0x4e580001 ok`、`submit_wait: ok`；chipset = `0x7d51` | `backend/linux-i915/nx_i915_probe`（已可编译，与 XNU 的 `tools/xgprobe.c` 同配方） |
 | `m0_compile_cs` | 手写一个 NIR compute shader，`nx_compile` 编成 Xe 机器码 | 打印 SIMD / GRF / SLM；`NX_DUMP=nir,asm` 落盘 | 待写（M0） |
 | `m0_compute_fill` | compute shader 把输入 buffer 填成 pattern 写入输出 buffer，CPU 读回 | 逐字节一致 | 待写（M0） |
 

@@ -5,6 +5,8 @@
 
 ## M0 — Linux i915 harness：提交 + compute 链路
 
+**当前状态（2026-12-20）**：`m0_submit` 已在 `8086:7D51` 真机 Linux 通过（`softpin: 1`、render 引擎、读回 `0x4e580001`、`submit_wait: ok`，退出码 0），记录见 [m0-run.md](m0-run.md)。`m0_compile_cs` 和 `m0_compute_fill` 尚未实现。
+
 **目标**：不碰 XNU，在 Linux 上证明 `NIR → Xe ISA → genxml 命令流 → i915 execbuffer → GuC → 结果读回` 整条链能跑。
 
 内容：

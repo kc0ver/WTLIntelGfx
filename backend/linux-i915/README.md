@@ -31,12 +31,18 @@ make
 
 ## 期望输出（0x7D51 真机）
 
+**2026-12-20 已在 0x7D51 真机验证通过**：`softpin : 1`、`revision : 0x3`、render/copy/video/video-enhance 引擎、`readback : 0x4e580001 ok`、`submit_wait: ok`，退出码 0。完整日志见 [docs/native/m0-run.md](../../docs/native/m0-run.md)。
+
 ```
 chipset    : 0x7d51  (Arc 130T / Arrow Lake-H)
-revision   : 0x…
+revision   : 0x3
 softpin    : 1
 engine     : class 0 (render) instance 0
-engine     : class … (copy/video …) instance …
+engine     : class 1 (copy) instance 0
+engine     : class 2 (video) instance 0
+engine     : class 2 (video) instance 1
+engine     : class 3 (video-enhance) instance 0
+engine     : class 4 (other) instance 0
 readback   : 0x4e580001 ok
 submit_wait: ok
 ```
