@@ -5,7 +5,7 @@
 
 ## M0 — Linux i915 harness：提交 + compute 链路
 
-**当前状态（2026-12-20）**：`m0_submit` 已在 `8086:7D51` 真机 Linux 通过（`softpin: 1`、render 引擎、读回 `0x4e580001`、`submit_wait: ok`，退出码 0），记录见 [m0-run.md](m0-run.md)。`m0_compile_cs` 已用 Mesa 26.2.5 在云主机验证通过（`SIMD16 / GRF 128 / SLM 0 / 336 bytes`，`NX_DUMP=nir,asm` 可落盘）；`native/xe-cmd` 的 Xe-LPG compute 状态包已实现并输出 88-dword 命令流（云主机检查）；`m0_compute_fill` 已实现，**待 Live 真机执行并读回校验**。
+**当前状态（2026-12-20）：M0 完成。** `m0_submit`、`m0_compile_cs`、`m0_compute_fill` 全部在 `8086:7D51` 真机 Linux 通过：`m0_submit` 读回 `0x4e580001`、`submit_wait: ok`；`m0_compile_cs` 输出 `code_size 336 bytes / SIMD16 / GRF 128 / SLM 0`；`m0_compute_fill` 真机跑通 64-invocation compute 并逐字节读回 256 字节（`m0_compute_fill: ok`，`fill_exit=0`）。完整记录见 [m0-run.md](m0-run.md)。M1 尚未开始。
 
 **目标**：不碰 XNU，在 Linux 上证明 `NIR → Xe ISA → genxml 命令流 → i915 execbuffer → GuC → 结果读回` 整条链能跑。
 

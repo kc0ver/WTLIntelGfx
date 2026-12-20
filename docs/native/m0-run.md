@@ -1,7 +1,7 @@
 # M0 实测记录：Linux i915 提交探针（0x7D51）
 
 日期：2026-12-20
-状态：**`m0_submit` / `nx_i915_probe` 在 `8086:7D51` 真机通过**；`M0` 仍剩 `m0_compile_cs`、`m0_compute_fill` 未完成，macOS/M1 尚未开始。
+状态：**M0 全部通过（`m0_submit` / `m0_compile_cs` / `m0_compute_fill`，2026-12-20，`8086:7D51` 真机）**；macOS/M1 尚未开始。
 
 ## 环境
 
@@ -33,6 +33,31 @@ readback   : 0x4e580001 ok
 submit_wait: ok
 probe_exit=0
 ```
+
+## M0 完整链路（2026-12-20 真机通过）
+
+在 `~/nativexe-m0`（`main` @ `82fe169`）上，Mesa 26.2.5 静态库构建完成后：
+
+```bash
+make -C backend/linux-i915 clean all
+./backend/linux-i915/nx_i915_probe m0_compile_cs
+./backend/linux-i915/nx_i915_probe m0_compute_fill; echo "fill_exit=$?"
+```
+
+```text
+m0_compile_cs: ok
+code_size  : 336 bytes
+simd       : 16 (dispatch width 16, threads 4, mask 0xffff)
+grf        : 128
+slm        : 0 bytes
+local_size : 64 x 1 x 1 (glid mask 0x1, max_threads 112)
+chipset    : 0x7d51
+compute    : code_live=336 bytes, output 0x31..0x2a readback ok
+m0_compute_fill: ok
+fill_exit=0
+```
+
+这证明 NIR → Mesa `brw_compile` → Xe-LPG 机器码 → genxml（`STATE_BASE_ADDRESS` / `PIPELINE_SELECT(GPGPU)` / `CFE_STATE` / `COMPUTE_WALKER`）→ i915 softpin execbuffer（render 引擎）→ GuC → GPU 执行 → CPU 读回 256 字节逐字节一致的整条 M0 链路已在 0x7D51 真机跑通。输出首尾字节 `0x31` / `0x2a` 与 pattern `i*7+0x31` 一致。
 
 ## dmesg 摘录（启动相关）
 
@@ -67,4 +92,4 @@ i915 0000:00:02.0: [drm] PHY A failed to request refclk
 - i915 将该设备标为 `meteorlake (device ID 7d51)`、`display version 14.00 stepping D0`，与上游 `7D55` 的 display version 14 一致。
 - GuC（`70.53.0`）、HuC、DMC、GSC 固件均加载成功，GuC submission/SLPC/RC 已启用。
 - 启动日志中有 `[CRTC:150:pipe A] DSB 0 poll error` 和 `PHY A failed to request refclk`，属于显示相关的观察项；本次提交探针不受影响，后续 M2 显示/上屏阶段需要重点核对。
-- 尚未完成：`m0_compile_cs`（NIR→Xe ISA）和 `m0_compute_fill`（compute 执行并读回校验）。
+- 2026-12-20 后续：`m0_compile_cs` 与 `m0_compute_fill` 已在同一台 0x7D51 真机上通过，M0 三个验收用例全部 PASS。
