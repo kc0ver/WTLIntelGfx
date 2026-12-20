@@ -2,7 +2,7 @@
 
 > 2026-12-20。读了 WTLIntelGfx 自身（`tools/xgprobe.c`、`shim/`、`xkpi/`、`CHANGELOG.md`、`docs/HOW-IT-WORKS.md`、`userland/patches/libdrm-*.patch`）
 > 和 UniXNU 的 `NativeMetal`、`AirNir`、`LLM-Docs` 三个仓库。每条按「发现了什么 → 对哪个模块有用 → 要注意什么」记。
-> 这里的结论只来自读代码与仓库文档，还没有一条在 0x7D51 真机（macOS 26）上跑过，标了“需真机确认”的以实测为准。
+> 这里的结论来自读代码与仓库文档；**2026-12-20 仅 `backend/linux-i915` 的 `nx_i915_probe` 在 0x7D51 真机 Linux 上实测通过**（见 [m0-run.md](m0-run.md)），其余结论还没有在 0x7D51 的 macOS 26 上跑过，标了“需真机确认”的以实测为准。
 
 ## 1. AIR → NIR：复用 UniXNU/NativeMetal 的 `cpp/air-to-nir`
 
@@ -175,4 +175,4 @@ id dev = [[NSClassFromString(@"NVMTLDevice") alloc] initWithAcceleratorPort:svc]
 1. `native/air-to-nir`：以 NativeMetal `cpp/air-to-nir` 为底，统一 Mesa 提交（含 `HAVE_FUNC_ATTRIBUTE_PACKED=1`），去掉 ir3，输出 `nir_shader *` + 反射。
 2. `backend/xnu-i915`：按第 2、3 节实现 `nx_backend.h`（映射 `'N' 0x40`、ioctl 走 `drmXeGfxRawIoctl` 或补丁 libdrm）；先拿独立测试进程验证，再谈 WindowServer。
 3. M1 冒烟：改 `mtlprobe.m` 用 `NM_TEST_PLUGIN` 加载 `NXMTLDriver`（`NXDevice`），不装系统跑通 compute。
-4. 需要真机确认的：macOS 26 x86_64 上私有 SPI 的确切签名；`I915_PARAM_HAS_EXEC_SOFTPIN` 在 7D51 i915 上是否为 1；`NMXAccel` 的 `MetalPluginName` 无头保护行为。
+4. 需要真机确认的：macOS 26 x86_64 上私有 SPI 的确切签名；`NMXAccel` 的 `MetalPluginName` 无头保护行为。`I915_PARAM_HAS_EXEC_SOFTPIN` 已在 7D51 Linux i915 上确认为 `1`，`display version 14.00` 也已由 i915 启动日志确认（见 [m0-run.md](m0-run.md)）。
