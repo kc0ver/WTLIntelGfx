@@ -64,6 +64,7 @@ Xe-LPG → 显示（XeGfxIntelFB / NMIntelFB / XeGfxAGDC）
 - [docs/native/dependencies.md](docs/native/dependencies.md) — 需要从 Mesa 取哪些组件
 - [docs/native/upstream-map.md](docs/native/upstream-map.md) — 保留 / 裁剪 / 新增清单
 - [docs/native/conventions.md](docs/native/conventions.md) — 命名、目录、错误处理约定
+- [docs/native/findings.md](docs/native/findings.md) — 调研笔记：从 WTLIntelGfx 与 UniXNU 代码里可直接借用的东西
 - [AGENTS.md](AGENTS.md) — 给 AI 编码助手的项目约定
 - [docs/HOW-IT-WORKS.md](docs/HOW-IT-WORKS.md) — 上游的内核栈说明（仍然有效）
 

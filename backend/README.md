@@ -4,7 +4,7 @@
 
 | 目录 | 平台 | 用途 | 状态 |
 |---|---|---|---|
-| `linux-i915/` | Linux + i915 | M0 验证 harness：裸 `DRM_IOCTL_I915_GEM_*`，不依赖 XNU / libdrm | **可编译**（空 batch 提交能跑；compute 待 M0 后半段） |
+| `linux-i915/` | Linux + i915 | M0 验证 harness：裸 `DRM_IOCTL_I915_GEM_*`，不依赖 XNU / libdrm | **可编译**：softpin 探针（`MI_STORE_DWORD_IMM` + 读回校验），compute 待 M0 后半段 |
 | `xnu-i915/` | macOS + WTLIntelGfx 的 i915-on-XNU | M1 起：对接 `shim/`、`xkpi/`、`kexts/XeGfxAccel`，沿用上游 libdrm 补丁 | 只有说明（README） |
 
 ## 接口约定（v1，同步）
@@ -19,3 +19,12 @@
 
 `nx_submit.bos` 的顺序就是命令流里 BO 的编号：`xe-cmd` 写命令时用 `(bo_index, offset)` 记地址，后端在提交前用 `nx_bo_gpu_addr(bos[i])` 回填。
 Linux 的 `i915_gem_exec_object2` 数组就是这个顺序；XNU 侧沿用 i915 的同一套 ioctl，所以语义一致。
+
+## softpin（唯一提交路径）
+
+- `nx_bo_alloc` 时后端从自己的 ppGTT VA 池分一个 48-bit 地址（页对齐、互不重叠、不复用已释放地址，直到设备关闭），`nx_bo_gpu_addr()` 返回它并且**不再变化**。
+- `nx_submit_exec` 用 `EXEC_OBJECT_PINNED | EXEC_OBJECT_SUPPORTS_48B_ADDRESS`（被写的对象再加 `EXEC_OBJECT_WRITE`；v1 接口里还没暴露 write 标记，M0 后半段补），
+  `eb.flags = engine | I915_EXEC_NO_RELOC`，`eb.rsvd1 = ctx_id`。
+- batch 必须放在 `bos[]` 的最后一项（i915 的约定）；`cmd_dwords` 是 batch 的 dword 数。
+- `nx_ring` → 引擎位：`RENDER`/`COMPUTE` → Render（`1<<0`，GPGPU 走 render 引擎），`COPY` → BLT（`3<<0`）。
+- 为什么不用 relocation：Tiger Lake 之后的 i915 拒绝 relocations，XNU 上也没有 pread/pwrite 与 mmap(2)。配方见 [docs/native/findings.md](../docs/native/findings.md) §2，参考实现是 `backend/linux-i915` 和上游 `tools/xgprobe.c`。

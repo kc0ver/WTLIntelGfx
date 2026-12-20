@@ -5,7 +5,15 @@
 ## Mesa（MIT）
 
 上游 `userland/BUILD.md` 记录的 Mesa 提交：`bffd91947efc1932da99aca69fc540d6d4201b0c`（26.3.0-devel，2026-10-10）。
-先用同一个提交把流程跑通，需要更新的 Xe-LPG+ 修正再升级，升级前跑一遍 `tests/`。
+UniXNU/NativeMetal 的 `cpp/air-to-nir` 锁的是 `85fda3b36405bcaea8bffc64aa4f2651dc90770d`。
+
+**提交要统一**：既然 `native/air-to-nir` 复用 NativeMetal 的代码（见 [findings.md](findings.md) §1），就整个项目只用**一份** Mesa 源码——
+以 NativeMetal 锁的 `85fda3b36405bcaea8bffc64aa4f2651dc90770d` 为默认，`nir` / `intel/compiler` / `genxml` 全部从它构建；
+上游脚本里的 `bffd9194` 只作对照参考。升级前跑一遍 `tests/`。
+
+**编译宏**：任何包含 Mesa `compiler/nir/nir.h` 的编译单元必须带 `-DHAVE_FUNC_ATTRIBUTE_PACKED=1`（release 下与 `-DNDEBUG` 配套）。
+漏掉它时 `sizeof(nir_instr_type)` 会从 1 变 4（NativeMetal 的 `air_to_nir_internal.hpp` 有 `static_assert` 守着），
+表现是运行期悄悄踩坏 NIR 结构体。NIR 静态库与 `air-to-nir` 必须用同一套宏、同一个 `nir.h`。
 
 需要的目录：
 
@@ -33,6 +41,7 @@
 
 | 组件 | 来源 | 许可 | 说明 |
 |---|---|---|---|
+| `cpp/air-to-nir`（AIR→NIR 编译器） | UniXNU/NativeMetal（https://github.com/UniXNU/NativeMetal ） | BSD-2-Clause-Patent | 放进 `native/air-to-nir/` 复用，去掉其中的 ir3 后端；保留原 SPDX 与版权头。详见 [findings.md](findings.md) §1 |
 | libdrm（含 `libdrm-*.patch`） | `userland/patches/` | `libdrm-macos.patch` 为 PolyForm NC（NullMoth），`libdrm-xegfx.patch` 为 MIT | 上游已有构建脚本 `userland/scripts/build_libdrm.sh` |
 | GuC 固件 `mtl_guc_70.bin` | linux-firmware | Intel 许可 | 已在 `build/build_xegfx.sh` 链入 kext；不用改 |
 | Xcode CLT / SDK | 系统 | — | 插件与 kext 构建 |
@@ -41,6 +50,6 @@
 
 ## 许可注意
 
-- `native/` 新代码 BSD-2-Clause；链接的 Mesa 是 MIT，兼容。
+- `native/` 新代码 BSD-2-Clause；链接的 Mesa 是 MIT，兼容；来自 NativeMetal 的文件是 BSD-2-Clause-Patent，兼容（保留原文件头）。
 - 不要从 `plugin/`（PolyForm Noncommercial）、`translator/`（LGPL-3.0）拷贝代码到 `native/`。需要参考时只看思路，重写。
 - `userland/patches/libdrm-macos.patch` 是 PolyForm NC：保持原样即可，不要合并进 `native/`。

@@ -19,7 +19,7 @@
 | `harness/`、`tools/`（`igfx/`、`link.sh`、`kpi_check.py`、`shadow_check.py`、`install.sh` 等） | 内核栈构建、KPI 检查、安装脚本 |
 | `build/build_xegfx.sh`、`build/build_xegfxaccel.sh`、`build/build_xegfxintelfb.sh`、`build/build_xegfxagdc.sh`、`build/build_nmintelfb.sh`、`build/kext_flags.sh`、`build/*-pkg/` | 内核栈构建脚本 |
 | `userland/patches/libdrm-macos.patch`、`userland/patches/libdrm-xegfx.patch`、`userland/scripts/build_libdrm.sh`、`userland/scripts/env.sh` | libdrm 的 Darwin 补丁与构建脚本（新插件的用户态 ioctl 走这里） |
-| `userland/tools/{drmdiag.c,drmlist.c,mtlprobe.m,mtlbench.m,tri.vert,tri.frag}` | 诊断与 Metal 测试小工具（后续把 `mtlprobe` 改成原生路径的冒烟测试） |
+| `userland/tools/{drmdiag.c,drmlist.c,mtlprobe.m,mtlbench.m,tri.vert,tri.frag}`、`tools/xgprobe.c` | 诊断与 Metal 测试小工具；`xgprobe.c` 是 i915-on-XNU 上跑通的第一个 softpin 提交客户端，提交配方的参考实现；后续把 `mtlprobe` 改成原生路径的冒烟测试（`NM_TEST_PLUGIN` 模式，见 [findings.md](findings.md) §2、§4） |
 | `docs/xg_*.md`、`docs/areas/`、`docs/HOW-IT-WORKS.md` | 内核栈设计文档 |
 | `licenses/`、`LICENSE`、`NOTICE`、`README`（git 历史） | 许可与出处 |
 
@@ -48,8 +48,18 @@
 | `backend/xnu-i915/` | XNU 后端对接说明（M1 实现） |
 | `tests/` | 验收用例清单/脚本 |
 | `docs/native/` | 本文档组 |
+| `docs/native/findings.md` | 调研笔记：从 WTLIntelGfx 与 UniXNU/NativeMetal、AirNir、LLM-Docs 读出来的可复用结论与坑 |
 | `tools/nx/prune-legacy.sh` | 删除上方“参考”项 |
 | `AGENTS.md` | 给 AI 编码助手的约定 |
+
+## 计划引入的外部代码（UniXNU）
+
+| 来源 | 进哪 | 怎么用 |
+|---|---|---|
+| `UniXNU/NativeMetal` 的 `cpp/air-to-nir`（BSD-2-Clause-Patent） | `native/air-to-nir/` | 复用 AIR→NIR 前端（mtlb 解析、bitcode 读取、AIR 语义、C ABI 反射）；去掉 `ir3_pipeline.cpp` / `air_cache.cpp` 的 Adreno 部分。详见 [findings.md](findings.md) §1 |
+| `UniXNU/NativeMetal` 的 `cpp/pm4-a740`、`objc/`、`rust/metal-plan` | 只读参考 | 设计参考（七契约、IbWriter、租约退休、结果七分类），不拷代码 |
+| `UniXNU/LLM-Docs` 的 `native-metal/MACOS_METAL_BUNDLE_CONTRACT.md` | 只读参考 | Metal 私有 SPI 检查表（macOS 27.3 arm64e 数据，签名以 26 SDK 校验），见 [findings.md](findings.md) §5 |
+| `UniXNU/AirNir`（MIT） | 不引入 | 只有容器解析和 12 条指令的玩具前端，不采用 |
 
 ## 不做的事
 

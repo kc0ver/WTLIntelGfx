@@ -24,16 +24,23 @@
 
 ## 实现顺序（M1）
 
-1. 容器解析：metallib 头、入口点、每入口的 AIR 段（`nx_air_parse`）。
-2. compute 入口点：无参数 → 带 buffer 参数（`buffer(0)`）→ `stage_in` 不涉及。
-3. 用 Mesa 的 `nir_builder` / 直接构造 NIR；`nir_print` dump 出来对照。
-4. 之后是 vertex / fragment 的 stage in/out 与纹理/采样器。
+**先复用，再补缺**（见 [docs/native/findings.md](../../docs/native/findings.md) §1）：以 UniXNU/NativeMetal 的 `cpp/air-to-nir`（BSD-2-Clause-Patent，约 1.9 万行）为底，
+它已经覆盖 AIR 2.4–2.9 的 ALU、FP16、纹理/图像、原子、barrier、subgroup/quad、CFG、argument buffer 与函数常量，并在 macOS 27.3 系统 `.metallib` 上验证过（72.6% 通过，其余是诚实拒绝）。
+
+1. 搬入 `mtlb_parser.cpp`、`bitcode_reader.cpp`（零 libLLVM 的 LLVM Bitstream 读取器）、`air_metadata.cpp`、`air_to_nir.cpp` 及对应头文件；
+   保留原 SPDX 与版权头。`air_to_nir.cpp` 里只有 21 处提到 `ir3`，集中在 shader-compiler options 与两个 bindless 辅助上。
+2. 去掉 `air_to_nir_internal.hpp` 里的 `freedreno/*` include，把 `ir3_get_compiler_options()` 换成 `native/nir-to-xe` 提供的 `nir_shader_compiler_options`；
+   不搬 `ir3_pipeline.cpp`（Adreno 后端）与 `air_cache.cpp`。
+3. 写 `nx_air_to_nir()`（返回 `nir_shader *`）把 `NmAirReflection` 转成 `xe-plan` 的绑定表；容器解析改走 `nx_air_parse` / `nx_air_module`。
+4. 编译约定：包含 Mesa `nir.h` 的单元统一 `-DHAVE_FUNC_ATTRIBUTE_PACKED=1`（与 `-DNDEBUG` 配套），Mesa 源码与 `nir-to-xe` 用同一提交（NativeMetal 锁的 `85fda3b36405…`）。
+5. M1 验收范围：compute 入口点（无参数 → `buffer(0)`）；之后补 vertex / fragment 的 stage in/out 与纹理/采样器（上游已验证，接上绑定表即可）。
 
 ## 参考与许可
 
-- 思路可参考 NativeMetal 的 `cpp/air-to-nir`（先确认许可证再决定是否复用）。
-- `translator/`（metal2vulkan，LGPL-3.0）是 legacy：AIR 容器的解析思路可看，**代码不搬**。
-- 本目录代码 BSD-2-Clause。
+- 复用来源：UniXNU/NativeMetal 的 `cpp/air-to-nir`（https://github.com/UniXNU/NativeMetal ，BSD-2-Clause-Patent，与本目录 BSD-2-Clause 兼容）；每个搬入文件保留原文件头。
+- `UniXNU/AirNir` 是另一个独立的 kit（MIT），其 `Frontend.cpp` 只实现 12 条直线算术指令，**不采用**。
+- `translator/`（metal2vulkan，LGPL-3.0）是 legacy：只看“明确拒绝哪些 Metal 特性”的清单，**代码不搬**。
+- 本目录自有代码 BSD-2-Clause。
 
 ## 文件
 
