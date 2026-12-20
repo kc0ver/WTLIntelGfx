@@ -1,0 +1,139 @@
+# NativeXe 架构
+
+本文描述 `native/` 与 `backend/` 的分层、每层的职责和接口边界。里程碑与验收见 [milestones.md](milestones.md)，裁剪清单见 [upstream-map.md](upstream-map.md)。
+
+## 1. 目标与范围
+
+- **目标**：在 macOS 26 Tahoe（x86_64）上，让 Intel Arc 130T（`8086:7D51`，Xe-LPG+）走一条
+  `Metal → AIR → NIR → Xe-LPG ISA → genxml 命令流 → i915 → GuC → Xe-LPG`
+  的原生路径，**不经过 Vulkan / metal2vulkan / ANV / SPIR-V**。
+- **沿用**：WTLIntelGfx 已经跑通的 i915-on-XNU 内核栈（`shim/`、`xkpi/`、`kexts/`）、libdrm 补丁、framebuffer / AGDC 上屏链。
+- **非目标（初版）**：Metal 3 全集、光追、mesh shader、MetalFX、Metal Performance Shaders、其他 GPU 代际、ARM64。
+
+## 2. 组件与数据流
+
+```
+                        ┌──────────────────────────────┐
+                        │  native/metal                │  ObjC++（NX* 类）
+                        │  NXDevice : MTLIOAccelDevice │
+                        │  NXCommandQueue / CommandBuffer / Encoders
+                        └───────┬──────────────┬───────┘
+              .metallib (AIR)   │              │  Metal 编码状态（管线、绑定、render pass）
+                                ▼              ▼
+                 ┌──────────────────┐   ┌──────────────┐
+                 │ native/air-to-nir│   │ native/xe-plan│
+                 │ AIR 2.9 → NIR    │   │ 状态 → 计划    │
+                 └────────┬─────────┘   └──────┬───────┘
+                          ▼                    ▼
+                 ┌──────────────────┐   ┌──────────────┐
+                 │ native/nir-to-xe │   │ native/xe-cmd│  genxml pack
+                 │ NIR → Xe ISA     │──▶│ → 命令流      │
+                 └──────────────────┘   └──────┬───────┘
+                                               ▼
+                                    ┌────────────────────┐
+                                    │ backend (nx_backend.h) │
+                                    │ linux-i915 / xnu-i915  │
+                                    └────────────────────┘
+```
+
+依赖方向是单向的：`metal → (air-to-nir → nir-to-xe) / xe-plan → xe-cmd → backend`。
+所有层只通过头文件里的 C 接口交互；`native/` 里的代码不直接 `ioctl`，后端细节全部收在 `backend/`。
+
+### 2.1 native/metal —— Metal 设备插件
+
+- 形态：一个安装到 `/Library/GPUBundles/` 的 ObjC++ bundle，入口是 `NXDevice`（`MTLIOAccelDevice` 子类，实现 `MTLDevice` / `MTLDeviceSPI`）。
+  这个加载方式、`-initWithAcceleratorPort:` 的用法、以及 WindowServer 沙盒下经 accelerator 的 IOKit user client 走 ioctl 的通路，
+  都参考上游 `plugin/`（legacy，只读）；**不参考**它里面的 Vulkan 调用。
+- 职责：
+  - 实现 Metal 对象的**语义**：`MTLDevice`、`MTLCommandQueue`、`MTLCommandBuffer`、`MTLComputeCommandEncoder`、`MTLRenderCommandEncoder`、`MTLBlitCommandEncoder`、`MTLBuffer`、`MTLTexture`、`MTLSamplerState`、`MTLRenderPipelineState`、`MTLComputePipelineState`、`MTLLibrary`。
+  - 拿到 `.metallib` 的 AIR → 交给 `air-to-nir` → `nir-to-xe`；结果进 `NXShaderCache`（磁盘缓存，key = AIR 的 sha256 + devinfo 指纹 + 编译器版本）。
+  - 每个 encoder 收集状态到 `nx_plan`；`commit` 时把 plan 交给 `xe-plan` / `xe-cmd` 生成命令流，再 `nx_submit_exec`。
+  - `MTLIOAccelDevice` 的 accelerator port 转交给后端（xnu-i915）。
+- 边界：`native/metal` 不写寄存器，不认识 `3DSTATE_*`；它只说“Metal 要什么”。
+
+### 2.2 native/air-to-nir —— AIR → NIR
+
+- 输入：`.metallib` 里的 AIR 模块（当前目标是 AIR 2.9），以及每个入口点的 stage（vertex / fragment / kernel）与反射信息。
+- 输出：Mesa 的 `nir_shader *`（一个入口点一个）。
+- 内容：
+  - 容器解析（metallib 头、入口点列表、AIR bitcode 段）；
+  - AIR 指令 → NIR：ALU、比较、类型转换、纹理/图像采样、原子、`simdgroup`（→ subgroup ops）、`threadgroup` 内存（→ shared）、stage in/out、builtin；
+  - 资源映射：Metal 的 buffer / texture / sampler 绑定、argument buffer（先 tier 1）→ NIR 变量（uniform、storage、texture、sampler、image）+ push 常量布局。
+- 只依赖 `nx_air.h` 和 Mesa NIR 头文件，不依赖 Intel 后端。
+
+### 2.3 native/nir-to-xe —— NIR → Xe-LPG ISA
+
+- 职责：调用 Mesa `intel/compiler` 的 brw 后端（`nir_to_brw` 一系），把 `nir_shader` 编成 Xe-LPG 机器码。
+- 入口：`nx_compile(stage, devinfo, nir, &bin)`（见 `include/nx_compile.h`）。
+- 产物 `nx_shader_bin`：机器码 + 元数据（SIMD 宽度、dispatch width、GRF 寄存器数、SLM 大小、surface/sampler/push 常量数量）。
+- 设备描述：`nx_devinfo`（Arc 130T：`0x7D51`、graphics 12.70、7 Xe-core、112 EU）；`brw_compiler_create(devinfo)` 每个设备建一次。
+- 缓存：`NX_SHADER_CACHE`（默认 `~/Library/Caches/NativeXe/shader/`）。
+- 约束：不链接 `libLLVM`；只链接 Mesa 的编译器组件（见 [dependencies.md](dependencies.md)）。
+
+### 2.4 native/xe-plan —— Metal 状态 → 计划
+
+- 职责：把 Metal 的一次编码（一个 draw / dispatch / blit / clear / resolve）翻译成**设备无关的“计划”**：
+  - 用哪个管线（`nx_pipeline`）、哪些 surface state、sampler state、绑定表；
+  - 需要哪些 BO、偏移和 GPU 地址；
+  - 渲染通道的起止（load / store、clear / resolve）；
+  - 前后依赖（fence、barrier、等待）。
+- 第一版策略：**每次 draw 重发全量状态**（容易对，先不管开销）；优化留到 M4。
+- 对应 NativeMetal 的 `metal-plan`；Intel 这边要做的是把 Metal 的 render pass 映射成 `3DSTATE_*` 状态序列，而不是 tile-based 的 GMEM 规划。
+
+### 2.5 native/xe-cmd —— genxml 命令流
+
+- 职责：把 `xe-plan` 的计划写成 dword 命令流。
+- 打包函数来自 Mesa `src/intel/genxml/` 生成的 `genX_*_pack()` / 结构体，**不手写寄存器位域**。
+- 命令类别：
+  - 通用：`STATE_BASE_ADDRESS`、`PIPELINE_SELECT`、`MI_*`；
+  - compute：`MEDIA_VFE_STATE`、`MEDIA_CURBE_LOAD`、`MEDIA_INTERFACE_DESCRIPTOR_LOAD`、`GPGPU_WALKER`；
+  - 3D：`3DSTATE_VS/HS/DS/GS/PS`、`3DSTATE_VF*`、`3DSTATE_VERTEX_ELEMENTS`、`3DSTATE_VERTEX_BUFFERS`、`3DSTATE_INDEX_BUFFER`、`3DSTATE_SURFACE_STATE` / 绑定表、`3DSTATE_SAMPLER_STATE_POINTERS_*`、`3DSTATE_BLEND_STATE_POINTERS`、`3DSTATE_CC_STATE_POINTERS`、`3DSTATE_DEPTH_STENCIL_STATE_POINTERS`、`3DSTATE_*_RT`、`3DPRIMITIVE`；
+  - 地址回填：命令里的地址用 `nx_addr` 记录，提交前按 BO 的 GPU 地址 patch。
+- `nx_cmd_buf` 目前只有最基础的动态数组与 `MI_NOOP` / `MI_BATCH_BUFFER_END`。
+
+### 2.6 backend —— 提交后端
+
+接口在 `backend/include/nx_backend.h`：
+
+```c
+nx_device *nx_device_open(const char *node, char *err, size_t errlen);
+nx_bo     *nx_bo_alloc(nx_device *, const nx_bo_desc *);
+int        nx_submit_exec(nx_device *, const nx_submit *, int *fence_fd);
+int        nx_sync_wait(nx_device *, int fence_fd, uint64_t timeout_ns);
+```
+
+- `backend/linux-i915`：M0 harness。直接在 Linux 上打开 `/dev/dri/renderD128`，用 `DRM_IOCTL_I915_GEM_*` 裸 ioctl 做 BO、mmap、execbuffer、wait。
+- `backend/xnu-i915`：macOS 上对接 WTLIntelGfx 的 i915-on-XNU。用户态仍走 libdrm 的 i915 ioctl（用上游的 `userland/patches/libdrm-*.patch`）；
+  WindowServer 进程被沙盒禁止 `/dev/dri` 时，按上游补丁的做法改走 `XeGfxAccel` 的 IOKit user client。细节见 `backend/xnu-i915/README.md`。
+
+## 3. 内存模型
+
+- Xe-LPG 是核显：**没有独立显存**，所有 BO 都在系统内存里，i915 通过 GGTT/ppGTT 映射给 GPU。
+- `MTLStorageModeShared` / `Private` 都分配普通 BO；`MTLHeap` 先按最简单的“每次独立分配”实现。
+- 纹理布局：起步用线性（linear）；M4 再评估 Tile4 / Tile-Y。压缩（CCS）在 M4 之前不启用——要启用就必须 main + aux 成对分配。
+- IOSurface：present 用的 surface 从 `IOSurfaceRef` 的物理页/映射导入 BO；具体导入方式参考上游 `plugin/` 的 IOSurface 处理（只读参考，不照抄 Vulkan 部分）。
+- `nx_addr { gpu, offset }`：`xe-cmd` 里任何设备地址都先记成对的 BO + 偏移，提交前统一 patch。
+
+## 4. 同步
+
+- 粒度：`MTLCommandBuffer` 的 `commit` = 一次 `nx_submit_exec`；`waitUntilCompleted` = `nx_sync_wait`。
+- 第一版用“提交即等待”（同步提交）跑通功能；`MTLFence` / `MTLEvent` / `MTLSharedEvent` 留到 M3 之后再细化。
+- GPU 侧 barrier / cache 失效：在 `xe-plan` 的依赖阶段插入对应的 `PIPE_CONTROL`（由 `xe-cmd` 打包）。
+
+## 5. 显示与呈现（present）
+
+- 复用上游上屏链：`XeGfxIntelFB` / `NMIntelFB`（framebuffer）+ `XeGfxAGDC`（给 WindowServer 的 display pipe）。
+- 上游在 Arrow Lake-H（7D51）上已经能跑桌面，但帧是**拷贝**上屏（issue #14）；M2 先沿用拷贝路径，flip 之后再说。
+- WindowServer 合成走 `native/metal` 的 `NXDevice`；`NXTexture` 在 `IOSurface` 之上建立（`newTextureWithDescriptor:iosurface:plane:`）。
+
+## 6. 日志、调试与缓存
+
+- 日志：`nx_log` / `nx_trace`，环境变量 `NX_LOG`（如 `NX_LOG=info`、`NX_LOG=plan,cmd`）；默认不输出。
+- 着色器缓存：`NX_SHADER_CACHE=<dir>`，设 `NX_SHADER_CACHE=0` 关闭。
+- 所有环境变量与 boot-arg 风格一致（上游用 `xegfx.*`；这里统一 `NX_` 前缀的环境变量，避免和内核 boot-arg 混淆）。
+
+## 7. 明确不做（初版）
+
+- Vulkan 的任何东西（那是 legacy 路径）。
+- 光追、mesh shader、Metal 3 的全部特性、`simdgroup_matrix`（等 XMX/DPAS 路径验证后再开）。
+- 其他 GPU 代际（Meteor Lake、Lunar Lake、Arc 独显）与 ARM64。

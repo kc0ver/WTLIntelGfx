@@ -1,0 +1,105 @@
+# 里程碑
+
+每个里程碑都要有一条**可复现的验收命令/用例**。上一里程碑没过，不开始下一里程碑。
+用例清单在 [`tests/README.md`](../../tests/README.md)。
+
+## M0 — Linux i915 harness：提交 + compute 链路
+
+**目标**：不碰 XNU，在 Linux 上证明 `NIR → Xe ISA → genxml 命令流 → i915 execbuffer → GuC → 结果读回` 整条链能跑。
+
+内容：
+
+1. `backend/linux-i915`（已搭好骨架）：
+   - `I915Device::open`、`bo_create` / `bo_map` / `bo_close`、`submit_wait`；
+   - `main`：打开 `/dev/dri/renderD128` → 读 `DRM_I915_PARAM_REVISION` 等参数 → 提交 `MI_NOOP*8 + MI_BATCH_BUFFER_END` 并等待完成。
+2. `native/nir-to-xe`：在 Linux 上锁一份 Mesa 源码（见 [dependencies.md](dependencies.md)），用 `brw_compile_cs` 编一个手写 NIR 的 compute shader，打印元数据（SIMD、GRF 数、SLM）。
+3. `native/xe-cmd`：用 genxml packer 发出 compute 需要的状态包（`STATE_BASE_ADDRESS`、`MEDIA_VFE_STATE`、`MEDIA_CURBE_LOAD`、`MEDIA_INTERFACE_DESCRIPTOR_LOAD`、`GPGPU_WALKER`）。
+4. 新增用例 `m0_compute_fill`：shader 把输入 buffer 填充/变换后写入输出 buffer，CPU 读回校验。
+
+**验收**
+
+- `nx_i915_probe` 在 0x7D51 上 `submit_wait` 返回 0；
+- `m0_compute_fill` 读回的值与预期逐字节一致；
+- 中间产物（NIR dump、Xe ISA disasm、命令流 dump）能落盘。
+
+**风险**：Mesa 版本与 12.70/ARL-H 的 `devinfo` 匹配；GuC 提交必须是 i915 的默认路径（Linux 内核 ≥ 6.9 对 7D51 完整支持）。
+**回退方案**：若 i915 在 Linux 上对 7D51 有问题，换 `xe` 驱动先把着色器编译跑通，但提交 ABI 以 i915 为准（WTLIntelGfx 走 i915）。
+
+## M1 — macOS：Metal 设备插件跑通 compute
+
+**目标**：`NXDevice` 被 WindowServer / 测试 App 认成 Metal 设备，`MTLComputeCommandEncoder` 能跑 `m0_compute_fill` 同一个 shader。
+
+内容：
+
+1. `native/metal`：`NXDevice : MTLIOAccelDevice <MTLDevice>` 实现最小 `MTLDevice` / `MTLCommandQueue` / `MTLCommandBuffer` / `MTLComputeCommandEncoder` / `MTLBuffer` / `MTLLibrary`；
+2. `backend/xnu-i915`：实现 `nx_backend.h`（打开 render node、BO、submit），WindowServer 沙盒下走上游同款 IOKit user client 通道；
+3. `native/air-to-nir`：先支持最简单的 compute AIR（`kernel void`，无参数或只有 buffer 参数），接到 `nir-to-xe`；
+4. 新增用例 `m1_metal_compute`：`mtlprobe`/自写测试里用 `newLibraryWithSource` / 预编译 `.metallib` 填 buffer，`[buffer contents]` 读回。
+
+**验收**
+
+- 系统里能看到名为 `Intel Arc 130T (NativeXe)` 的 Metal 设备；
+- 计算读回正确，`NX_LOG=info` 能看到一次提交的 BO 列表与 fence。
+
+**风险**：`MTLIOAccelDevice` 的私有行为（accelerator port、resource pools）；上游 `plugin/` 里的处理方法可参考（只读）。
+**回退方案**：M1 的插件若在 WindowServer 下不稳，先用独立 App 进程验证（不依赖 WindowServer）。
+
+## M2 — 上屏：clear / 全屏三角形 → IOSurface → WindowServer
+
+**目标**：最简 render pass 走原生路径，画到 IOSurface，WindowServer 把结果显示在面板上。
+
+内容：
+
+1. `native/xe-plan` + `xe-cmd`：render pass（load / store、clear）、全屏三角形（VS + PS、`3DPRIMITIVE`）；
+2. `native/metal`：`MTLRenderCommandEncoder` 的 clear / draw / `endEncoding`；`NXTexture` 的 IOSurface 绑定；
+3. 上屏：沿用上游 framebuffer 链（先拷贝）。
+
+**验收**
+
+- 全屏 clear 为纯红，WindowServer 上屏可见；
+- 全屏三角形：像素计数与预期一致（如 64×64 画面中 512 个绿色像素）；
+- 用例：`m2_clear`、`m2_triangle`。
+
+**风险**：surface state / 绑定表布局与 ANV 不一致导致不画东西；先对着 ANV 的 `genX_gfx_state.c` 字节级比对一次。
+**回退方案**：先用 BLORP 式的“渲染清除”命令出图，再补 draw。
+
+## M3 — Render encoder 子集 + 桌面原生合成
+
+**目标**：WindowServer 桌面完整由原生路径合成（不是部分回退到软件）。
+
+内容：
+
+1. 顶点缓冲、索引、纹理、采样器、混合、深度/模板、MSAA（至少关闭时正确）；
+2. `NXCommandBuffer` 支持多 encoder 串行 + fence；`MTLBlitCommandEncoder` 的 copy/fill（可先用 render 模拟）；
+3. 把 WindowServer 的常规负载跑通：桌面、Dock、窗口文字。
+
+**验收**
+
+- 桌面完整显示、窗口拖动正常、无回退；
+- 用例：`m3_tex_draw`、`m3_desktop`；
+- 稳定性：连续跑 ≥ 1 小时不 panic（参考上游的 N 编号测试方式）。
+
+**风险**：Metal 的隐藏状态（`MTLDeviceSPI`、WindowServer 专用 SPI）；IOSurface 的 tiling/layout。
+**回退方案**：保留 `plugin/`（legacy）随时切回对照，找出是状态问题还是 Metal 语义问题。
+
+## M4 — 性能
+
+**目标**：桌面帧率 / CPU 占用接近上游 Vulkan 路径的水平。
+
+内容：
+
+1. Tile4 / Tile-Y 布局与 CCS 压缩（main + aux）；
+2. 增量状态：只重发变化的 `3DSTATE_*`（管线状态缓存）；
+3. 异步队列（compute / copy 引擎）与 fence 驱动的帧节拍；
+4. blit 引擎（copy）做 resolve / 拷贝；着色器缓存预热。
+
+**验收**
+
+- 桌面合成 GPU 帧率 ≥ 60 fps（面板 120 Hz 下稳定），CPU 占用不高于上游；
+- 用例：`m4_perf`（记录帧率与 CPU 时间）。
+
+**风险**：Tile4 / CCS 的 surface state 与 aux 生命周期；先别在 M4 之前碰压缩。
+
+## 明确不做
+
+光追、mesh shader、MetalFX、MPS、其他 GPU 代际、ARM64。要做另开里程碑。转轴：`simdgroup_matrix` 等 XMX/DPAS 路径验证后再评估。
