@@ -7,6 +7,8 @@
 
 #include "nx_air.h"
 
+struct nir_shader;   /* Mesa NIR；调用方自己包含 Mesa 的 nir/nir.h */
+
 #ifdef __cplusplus
 extern "C" {
 #endif
@@ -33,6 +35,12 @@ typedef struct nx_shader_bin {
     uint32_t surface_count;  /* 绑定表：surface 槽数 */
     uint32_t sampler_count;  /* 绑定表：sampler 槽数 */
     uint32_t push_count;     /* push 常量 dword 数 */
+    uint32_t threads;        /* 每个 thread group 的实际线程数（dispatch.threads） */
+    uint32_t right_mask;     /* COMPUTE_WALKER.ExecutionMask */
+    uint32_t local_size[3];  /* workgroup size */
+    uint32_t max_threads;    /* CFE_STATE.MaximumNumberofThreads */
+    uint32_t generate_local_id; /* brw_cs_prog_data.generate_local_id 位图 */
+    uint32_t walk_order;     /* brw_cs_prog_data.walk_order */
 } nx_shader_bin;
 
 void nx_devinfo_init_arc130t(nx_devinfo *d);
@@ -42,6 +50,16 @@ void nx_shader_bin_destroy(nx_shader_bin *b);
 int nx_compile(nx_air_stage stage, const nx_devinfo *dev, struct nir_shader *nir,
                nx_shader_bin *out, char *err, size_t errlen);
 
+/* M0 自测 shader：每个 invocation 从 InlineData 读入/输出指针，把 64 个 dword
+ * 从输入 buffer 复制到输出 buffer。调用方用 nx_nir_destroy 释放。 */
+int nx_build_m0_fill_shader(const nx_devinfo *dev, struct nir_shader **out,
+                            char *err, size_t errlen);
+void nx_nir_destroy(struct nir_shader *nir);
+
+/* 取 Xe-LPG 默认 MOCS（ISL isl_mocs(..., 0, false)），给 SBA/COMPUTE_WALKER 用。 */
+uint32_t nx_mocs_default(const nx_devinfo *dev);
+
 #ifdef __cplusplus
 }
 #endif
+

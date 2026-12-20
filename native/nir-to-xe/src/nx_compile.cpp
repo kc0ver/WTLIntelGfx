@@ -1,14 +1,9 @@
 // SPDX-License-Identifier: BSD-2-Clause
-// NativeXe — NIR -> Xe-LPG ISA（骨架，M0 实现）。
+// NativeXe — NIR -> Xe-LPG ISA（M0：接 Mesa intel/compiler 的 compute 路径）。
 //
-// 这里只做“适配”：把 nx_devinfo 变成 Mesa intel/compiler 需要的设备描述，
-// 按 stage 调 brw_compile_*，把 prog_data 里的元数据抄进 nx_shader_bin。
-// 真正的指令选择、寄存器分配都在 Mesa 的 intel/compiler 里。
-//
-// 以锁定的 Mesa 提交为准（见 docs/native/dependencies.md），不要凭记忆写函数签名：
-//   - struct brw_compiler *brw_compiler_create(void *mem_ctx, const struct intel_device_info *devinfo);
-//   - brw_compile_cs / brw_compile_vs / brw_compile_fs(...) -> const unsigned *bin
-//   - 元数据在 struct brw_stage_prog_data（如 dispatch_width、total_grf、slm_size ...）
+// 这里只做适配：nx_devinfo -> intel_device_info，调用 brw_compiler_create /
+// brw_compile，把 brw_cs_prog_data 的调度元数据抄进 nx_shader_bin。
+// 指令选择、寄存器分配、SIMD 选择都在 Mesa intel/compiler 内。
 
 #include "nx_compile.h"
 
@@ -16,6 +11,138 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+
+#include "compiler/nir/nir.h"
+#include "compiler/nir/nir_builder.h"
+#include "dev/intel_debug.h"
+#include "dev/intel_device_info.h"
+#include "intel/compiler/brw/brw_compiler.h"
+#include "intel/compiler/brw/brw_nir.h"
+#include "isl/isl.h"
+#include "util/ralloc.h"
+
+namespace {
+
+void nx_mesa_log(void *, unsigned *, const char *fmt, ...)
+{
+    /* Mesa 的优化/性能日志是可选回调；NativeXe 默认静默（NX_DUMP 由本文件自己写）。 */
+    (void)fmt;
+}
+
+struct NxCompiler {
+    void *mem_ctx = nullptr;
+    struct intel_device_info devinfo;
+    struct brw_compiler *compiler = nullptr;
+
+    NxCompiler() { memset(&devinfo, 0, sizeof(devinfo)); }
+    ~NxCompiler() { ralloc_free(mem_ctx); }
+    NxCompiler(const NxCompiler &) = delete;
+    NxCompiler &operator=(const NxCompiler &) = delete;
+
+    int init(const nx_devinfo *dev, char *err, size_t errlen)
+    {
+        if (!dev || dev->pci_vendor != 0x8086) {
+            if (err && errlen) snprintf(err, errlen, "nx_compile: unsupported device");
+            return -EINVAL;
+        }
+        if (!intel_get_device_info_from_pci_id(dev->pci_device, &devinfo)) {
+            if (err && errlen)
+                snprintf(err, errlen, "nx_compile: unknown PCI id 0x%04x", dev->pci_device);
+            return -ENODEV;
+        }
+        static bool debug_once = false;
+        if (!debug_once) {
+            /* Mesa 的 brw SIMD 选择读取全局 intel_simd；独立进程（非 ANV）要手动初始化。 */
+            process_intel_debug_variable();
+            debug_once = true;
+        }
+        mem_ctx = ralloc_context(NULL);
+        if (!mem_ctx) {
+            if (err && errlen) snprintf(err, errlen, "nx_compile: out of memory");
+            return -ENOMEM;
+        }
+        compiler = brw_compiler_create(mem_ctx, &devinfo);
+        if (compiler) {
+            /* brw_compiler_create 把日志回调留给驱动填；独立进程必须补上。 */
+            compiler->shader_debug_log = nx_mesa_log;
+            compiler->shader_perf_log = nx_mesa_log;
+        }
+        if (!compiler) {
+            if (err && errlen) snprintf(err, errlen, "nx_compile: brw_compiler_create failed");
+            return -ENOMEM;
+        }
+        return 0;
+    }
+};
+
+bool dump_wants(const char *what)
+{
+    const char *dump = getenv("NX_DUMP");
+    if (!dump || !*dump)
+        return false;
+    /* 兼容 NX_DUMP=<dir>：路径形式时视为打开全部 dump。 */
+    if (strchr(dump, '/'))
+        return true;
+    const size_t n = strlen(what);
+    for (const char *p = dump; (p = strstr(p, what)) != nullptr; p += n) {
+        const bool left = (p == dump || p[-1] == ',' || p[-1] == ' ');
+        const bool right = (p[n] == '\0' || p[n] == ',' || p[n] == ' ');
+        if (left && right)
+            return true;
+    }
+    return false;
+}
+
+void dump_full_path(const char *name, char *out, size_t outlen)
+{
+    const char *dump = getenv("NX_DUMP");
+    if (dump && strchr(dump, '/'))
+        snprintf(out, outlen, "%s/%s", dump, name);
+    else
+        snprintf(out, outlen, "%s", name);
+}
+
+void dump_nir(struct nir_shader *nir, const char *suffix)
+{
+    if (!dump_wants("nir"))
+        return;
+    char base[64], name[512];
+    snprintf(base, sizeof(base), "nx_shader%s.nir", suffix);
+    dump_full_path(base, name, sizeof(name));
+    FILE *fp = fopen(name, "w");
+    if (!fp) {
+        fprintf(stderr, "nx_compile: cannot write %s: %s\n", name, strerror(errno));
+        return;
+    }
+    nir_print_shader(nir, fp);
+    fclose(fp);
+    fprintf(stderr, "nx_compile: wrote %s\n", name);
+}
+
+void dump_asm(const nx_shader_bin *bin)
+{
+    if (!dump_wants("asm"))
+        return;
+    char path[512];
+    dump_full_path("nx_shader.asm", path, sizeof(path));
+    FILE *fp = fopen(path, "w");
+    if (!fp) {
+        fprintf(stderr, "nx_compile: cannot write %s: %s\n", path, strerror(errno));
+        return;
+    }
+    fprintf(fp, "; NativeXe raw Xe-LPG machine code (Mesa 26.2.5 does not ship a BRW disassembler)\n");
+    fprintf(fp, "; simd=%u threads=%u grf=%u slm=%u size=%zu bytes\n",
+            bin->simd, bin->threads, bin->reg_count, bin->slm_size, bin->size);
+    for (size_t i = 0; i + 4 <= bin->size; i += 4) {
+        uint32_t dw;
+        memcpy(&dw, bin->code + i, sizeof(dw));
+        fprintf(fp, "%04zx: %08x\n", i, dw);
+    }
+    fclose(fp);
+    fprintf(stderr, "nx_compile: wrote %s\n", path);
+}
+
+} // namespace
 
 extern "C" void nx_devinfo_init_arc130t(nx_devinfo *d)
 {
@@ -28,6 +155,20 @@ extern "C" void nx_devinfo_init_arc130t(nx_devinfo *d)
     d->l3_size = 0;
 }
 
+extern "C" uint32_t nx_mocs_default(const nx_devinfo *dev)
+{
+    if (!dev || dev->pci_vendor != 0x8086)
+        return 1;
+    struct intel_device_info devinfo;
+    memset(&devinfo, 0, sizeof(devinfo));
+    if (!intel_get_device_info_from_pci_id(dev->pci_device, &devinfo))
+        return 1;
+    struct isl_device isl_dev;
+    memset(&isl_dev, 0, sizeof(isl_dev));
+    isl_device_init(&isl_dev, &devinfo);
+    return isl_mocs(&isl_dev, 0, false);
+}
+
 extern "C" void nx_shader_bin_destroy(nx_shader_bin *b)
 {
     if (!b)
@@ -36,14 +177,147 @@ extern "C" void nx_shader_bin_destroy(nx_shader_bin *b)
     memset(b, 0, sizeof(*b));
 }
 
+extern "C" void nx_nir_destroy(struct nir_shader *nir)
+{
+    ralloc_free(nir);
+}
+
+extern "C" int nx_build_m0_fill_shader(const nx_devinfo *dev, struct nir_shader **out,
+                                       char *err, size_t errlen)
+{
+    if (!dev || !out) {
+        if (err && errlen) snprintf(err, errlen, "nx_build_m0_fill_shader: bad argument");
+        return -EINVAL;
+    }
+    *out = nullptr;
+
+    NxCompiler c;
+    int ret = c.init(dev, err, errlen);
+    if (ret)
+        return ret;
+
+    nir_builder b = nir_builder_init_simple_shader(
+        MESA_SHADER_COMPUTE, &c.compiler->nir_options[MESA_SHADER_COMPUTE],
+        "nx_m0_fill");
+    if (!b.shader) {
+        if (err && errlen) snprintf(err, errlen, "nx_build_m0_fill_shader: nir_shader_create failed");
+        return -ENOMEM;
+    }
+
+    /* NIR 的 options 指针必须比 compiler 上下文活得久，拷一份挂到 shader 上。 */
+    nir_shader_compiler_options *opts =
+        ralloc(b.shader, nir_shader_compiler_options);
+    if (!opts) {
+        ralloc_free(b.shader);
+        if (err && errlen) snprintf(err, errlen, "nx_build_m0_fill_shader: out of memory");
+        return -ENOMEM;
+    }
+    *opts = *b.shader->options;
+    b.shader->options = opts;
+
+    b.shader->info.workgroup_size[0] = 64;
+    b.shader->info.workgroup_size[1] = 1;
+    b.shader->info.workgroup_size[2] = 1;
+
+    /* InlineData[0..1] = 输入 buffer GPU VA，InlineData[2..3] = 输出 buffer GPU VA。 */
+    nir_def *in_base =
+        nir_load_inline_data_intel(&b, 1, 64, nir_imm_int(&b, 0));
+    nir_def *out_base =
+        nir_load_inline_data_intel(&b, 1, 64, nir_imm_int(&b, 8));
+
+    nir_def *lid = nir_load_local_invocation_id(&b);
+    nir_def *x = nir_channel(&b, lid, 0);
+    nir_def *byte_off = nir_u2u64(&b, nir_imul(&b, x, nir_imm_int(&b, 4)));
+
+    nir_def *src = nir_iadd(&b, in_base, byte_off);
+    nir_def *val = nir_load_global(&b, 1, 32, src);
+    nir_def *dst = nir_iadd(&b, out_base, byte_off);
+    nir_store_global(&b, val, dst);
+
+    *out = b.shader;
+    return 0;
+}
+
 extern "C" int nx_compile(nx_air_stage stage, const nx_devinfo *dev, struct nir_shader *nir,
                           nx_shader_bin *out, char *err, size_t errlen)
 {
-    (void)stage;
-    (void)dev;
-    (void)nir;
-    (void)out;
-    if (err && errlen)
-        snprintf(err, errlen, "nx_compile: not implemented (M0)");
-    return -ENOSYS;
+    if (!dev || !nir || !out) {
+        if (err && errlen) snprintf(err, errlen, "nx_compile: bad argument");
+        return -EINVAL;
+    }
+    memset(out, 0, sizeof(*out));
+
+    if (stage != NX_AIR_STAGE_KERNEL ||
+        (nir->info.stage != MESA_SHADER_COMPUTE && nir->info.stage != MESA_SHADER_KERNEL)) {
+        if (err && errlen) snprintf(err, errlen, "nx_compile: M0 only supports compute/kernel");
+        return -ENOTSUP;
+    }
+
+    dump_nir(nir, "");
+
+    NxCompiler c;
+    int ret = c.init(dev, err, errlen);
+    if (ret)
+        return ret;
+
+    struct brw_cs_prog_key key;
+    memset(&key, 0, sizeof(key));
+    struct brw_cs_prog_data prog_data;
+    memset(&prog_data, 0, sizeof(prog_data));
+
+    /* ANV 前端在 brw_compile 之前做的一步：决定是否让硬件生成 local id，并
+     * 把 load_local_invocation_id 换成 hardware local id（Xe-LPG 必须）。 */
+    brw_nir_lower_cs_intrinsics(nir, &c.devinfo, &prog_data);
+
+    struct brw_compile_cs_params params;
+    memset(&params, 0, sizeof(params));
+    params.base.mem_ctx = c.mem_ctx;
+    params.base.nir = nir;
+    params.base.key = &key.base;
+    params.base.prog_data = &prog_data.base;
+
+    const unsigned *assembly = brw_compile(c.compiler, &params.base);
+    if (!assembly) {
+        if (err && errlen) {
+            snprintf(err, errlen, "nx_compile: brw_compile failed: %s",
+                     params.base.error_str ? params.base.error_str : "(no message)");
+        }
+        return -EINVAL;
+    }
+
+    dump_nir(nir, ".lowered");
+
+    const unsigned program_size = prog_data.base.program_size;
+    if (program_size == 0 || (program_size & 3)) {
+        if (err && errlen) snprintf(err, errlen, "nx_compile: invalid program_size %u", program_size);
+        return -EIO;
+    }
+    out->code = (uint8_t *)malloc(program_size);
+    if (!out->code) {
+        if (err && errlen) snprintf(err, errlen, "nx_compile: out of memory");
+        return -ENOMEM;
+    }
+    memcpy(out->code, assembly, program_size);
+    out->size = program_size;
+
+    const struct intel_cs_dispatch_info dispatch =
+        brw_cs_get_dispatch_info(&c.devinfo, &prog_data, NULL);
+    out->simd = dispatch.simd_size;
+    out->dispatch_width = dispatch.simd_size;
+    out->threads = dispatch.threads;
+    out->right_mask = dispatch.right_mask;
+    out->reg_count = prog_data.base.grf_used;
+    out->slm_size = prog_data.base.total_shared;
+    out->surface_count = 0;
+    out->sampler_count = prog_data.uses_sampler ? 1 : 0;
+    out->push_count = (prog_data.base.push_sizes[0] + prog_data.base.push_sizes[1] +
+                       prog_data.base.push_sizes[2] + prog_data.base.push_sizes[3]) / 4;
+    for (unsigned i = 0; i < 3; i++)
+        out->local_size[i] = prog_data.local_size[i];
+    out->max_threads = c.devinfo.max_cs_threads * c.devinfo.subslice_total;
+    out->generate_local_id = prog_data.generate_local_id;
+    out->walk_order = (uint32_t)prog_data.walk_order;
+
+    dump_asm(out);
+    return 0;
 }
