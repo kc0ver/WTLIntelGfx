@@ -26,11 +26,33 @@
 
 | 文件 | 内容 |
 |---|---|
-| `include/nx_cmd.h` | `nx_cmd_buf` 的基础接口 |
+| `include/nx_cmd.h` | `nx_cmd_buf` 的基础接口 + M2 的 `nx_cmd_state_mem` / `nx_cmd_render_target` / `nx_cmd_pipeline_3d` / `nx_cmd_draw_3d` / `nx_cmd_render_draw` / `nx_cmd_render_end` |
 | `src/nx_cmd_buffer.cpp` | 动态数组 + `nx_cmd_noop` / `nx_cmd_batch_end`（**已实现**） |
-| `CMakeLists.txt` | 占位构建（本模块目前不依赖 Mesa） |
+| `src/nx_state_compute.cpp` | M1：compute 状态包（`PIPE_CONTROL` → `STATE_BASE_ADDRESS` → `PIPELINE_SELECT(GPGPU)` → `CFE_STATE` → `COMPUTE_WALKER` → 尾部 flush） |
+| `src/nx_state_render.cpp` | M2：3D render pass 全量状态序列（见下） |
+| `CMakeLists.txt` | 占位构建（本模块目前不依赖 Mesa；实际由 `native/metal/build.sh` 编译） |
+
+## M2 的 3D 状态序列（`nx_cmd_render_draw`）
+
+`PIPE_CONTROL` → `PIPELINE_SELECT(3D)` → `STATE_BASE_ADDRESS` → 失效 PC →
+`3DSTATE_BINDING_TABLE_POOL_ALLOC` → `MI_LOAD_REGISTER_IMM(L3ALLOC)` → 4× `3DSTATE_URB_ALLOC_*` →
+`3DSTATE_CONSTANT_ALL` / `MULTISAMPLE` / `SAMPLE_MASK` → `3DSTATE_VS/HS/TE/DS/STREAMOUT/GS` →
+`3DSTATE_CLIP/SF/RASTER/SBE/WM/PS/PS_EXTRA` → blend / CC 指针 + `WM_DEPTH_STENCIL` / `DEPTH_BOUNDS` →
+viewport / scissor 指针 → `3DSTATE_VERTEX_ELEMENTS` + `VF_STATISTICS/VF_SGVS/VF_SGVS_2/VF_INSTANCING/VF/VF_TOPOLOGY` →
+`3DSTATE_BINDING_TABLE_POINTERS_VS/HS/DS/GS/PS` → `3DSTATE_DRAWING_RECTANGLE` →
+`3DSTATE_PRIMITIVE_REPLICATION` → ISL depth/stencil/HiZ 空状态 → `3DPRIMITIVE` → 尾部 `PIPE_CONTROL`
+（RT/depth/HDC/untyped + `DCFlush`/`TileCacheFlush`/`FlushLLC`/`L3FabricFlush`）。
+
+状态内存（`nx_cmd_state_mem`，16 KB 页对齐 BO）布局：surface state `0x0`、CC_VIEWPORT `0x40`、
+BLEND_STATE `0x80`（entry `0x84`）、COLOR_CALC_STATE `0x100`、SCISSOR_RECT `0x140`、
+SF_CLIP_VIEWPORT `0x180`、绑定表 `0x1000`（entry[0] = 0）。RT surface state 由 ISL `isl_surf_fill_state_s` 生成
+（`isl_view.swizzle = ISL_SWIZZLE_IDENTITY`）。
+
+两个必踩的坑（已修）：`3DSTATE_DRAWING_RECTANGLE` 不设就裁剪到 (0,0)..(0,0)；FS 编译时
+`brw_fs_prog_key.nr_color_regions` 为 0 会让 `brw_emit_fb_writes` 走 null RT 丢弃全部像素输出（见 `native/nir-to-xe`）。
 
 ## 现在能做什么
 
-`nx_cmd_buf` 的分配、追加、`MI_NOOP`（0x00000000）、`MI_BATCH_BUFFER_END`（0x05000000）。
-genxml 的 `nx_state_*.cpp` 与地址回填在 M0 里加。
+`nx_cmd_buf` 的分配、追加、`MI_NOOP`（0x00000000）、`MI_BATCH_BUFFER_END`（0x05000000）；
+`nx_cmd_emit_compute`（M1）与 `nx_cmd_render_draw` / `nx_cmd_render_end`（M2，2026-12-22 真机 PASS）。
+M2 每次 draw 全量重发状态；增量状态缓存与 `xe-plan` 接入留到 M3/M4。

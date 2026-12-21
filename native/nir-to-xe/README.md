@@ -3,7 +3,8 @@
 ## 吃什么 / 吐什么
 
 - 吃：一个 `nir_shader *`（由 `air-to-nir` 产出）+ `nx_devinfo`（目标设备）。
-- 吐：`nx_shader_bin`：Xe-LPG 机器码 + 元数据（SIMD、dispatch width、GRF 数、SLM、surface/sampler/push 常量数量）。
+- 吐：`nx_shader_bin`：Xe-LPG 机器码 + 元数据（SIMD、dispatch width、GRF 数、SLM、surface/sampler/push 常量数量；
+  M2 起 VS/FS 另带 `nx_vs_meta` / `nx_ps_meta`，给 `xe-cmd` 打包 `3DSTATE_VS` / `SBE` / `WM` / `PS`）。
 
 ## 实现方式
 
@@ -27,8 +28,13 @@
 
 | 文件 | 内容 |
 |---|---|
-| `include/nx_compile.h` | `nx_devinfo`、`nx_shader_bin`、`nx_compile()`、`nx_compile_nir_options()` |
-| `src/nx_compile.cpp` | Mesa `brw_compiler_create` / `brw_preprocess_nir` / `brw_nir_lower_cs_intrinsics` / `brw_compile` 适配；`nx_lower_mem_to_inline()` 把直绑 buffer 的 SSBO/UBO 访问改写成 InlineData GPU VA 全局 load/store；`NX_DUMP` 落盘 NIR/机器码 |
+| `include/nx_compile.h` | `nx_devinfo`、`nx_shader_bin`（含 `nx_vs_meta` / `nx_ps_meta`）、`nx_compile()`、`nx_compile_nir_options()` |
+| `src/nx_compile.cpp` | Mesa `brw_compiler_create` / `brw_preprocess_nir` / `brw_nir_lower_cs_intrinsics` / `brw_compile` 适配；M2 起按 stage 走 `brw_compile_vs` / `brw_compile_fs`；`nx_lower_mem_to_inline()` 把直绑 buffer 的 SSBO/UBO 访问改写成 InlineData GPU VA 全局 load/store（仅 compute）；`NX_DUMP` 落盘 NIR/机器码 |
 | `CMakeLists.txt` | 占位构建（实际由 `backend/linux-i915/Makefile` 或 `native/metal/build.sh` 编译） |
+
+**M2 实测（2026-12-22 真机）**：VS（`fullscreen_vs` 256B，SIMD8，`uses_vertexid` + `uses_firstvertex`）与
+FS（`red_fs` / `green_fs` 112B，SIMD8+SIMD16）经该路径编译并 GPU 出图，`m2_clear` / `m2_triangle` PASS。
+两个必踩的坑：FS 的 `brw_fs_prog_key.nr_color_regions` 必须置 1（否则 `brw_emit_fb_writes` 走 `use_null_rt`
+丢弃全部 RT 写，PS 只有 96B）；同时设 `params.max_polygons = 1`。M3 多 RT 时要由 pipeline 决定该值。
 
 **M1 实测**：macOS 26 上用 Mesa 26.2.5 静态库编译 `CoreImage/default.metallib` 的 compute 入口点通过；M0 fill shader 仍输出 `336 bytes / SIMD16`；真机 `m1_metal_compute` 经该路径编出 `272 bytes / SIMD16` 并 GPU 执行读回 1024/1024 正确（`docs/native/m1-run.md`）。注意 `nx_compile` 在 `brw_compile` 前必须先 `nir_shader_gather_info` + `brw_preprocess_nir`（见 `docs/native/findings.md` §9.1）。

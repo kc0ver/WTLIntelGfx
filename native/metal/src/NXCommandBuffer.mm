@@ -353,8 +353,38 @@
 
 - (id<MTLRenderCommandEncoder>)renderCommandEncoderWithDescriptor:(MTLRenderPassDescriptor *)renderPassDescriptor
 {
-    (void)renderPassDescriptor;
-    return nil;
+    if (!renderPassDescriptor) {
+        _error = nx_make_error(@"NativeXe: nil render pass descriptor");
+        return nil;
+    }
+    MTLRenderPassColorAttachmentDescriptor *ca = renderPassDescriptor.colorAttachments[0];
+    id<MTLTexture> tex = ca ? ca.texture : nil;
+    if (![tex isKindOfClass:[NXTexture class]]) {
+        NSString *msg = @"NativeXe: render pass color attachment 0 is not an NXTexture";
+        nx_log_msg("%s", msg.UTF8String);
+        _error = nx_make_error(msg);
+        return nil;
+    }
+    if (renderPassDescriptor.depthAttachment.texture ||
+        renderPassDescriptor.stencilAttachment.texture) {
+        NSString *msg = @"NativeXe: depth/stencil attachments not supported in M2";
+        nx_log_msg("%s", msg.UTF8String);
+        _error = nx_make_error(msg);
+        return nil;
+    }
+    NXRenderCommandEncoder *e = [NXRenderCommandEncoder new];
+    e->_commandBuffer = self;
+    e->_device = _device;
+    e->_colorTexture = (NXTexture *)tex;
+    e->_loadAction = ca.loadAction;
+    e->_storeAction = ca.storeAction;
+    e->_clearColor = ca.clearColor;
+    e->_haveViewport = NO;
+    e->_numDraws = 0;
+    if (!_encoders)
+        _encoders = [NSMutableArray new];
+    [_encoders addObject:e];
+    return e;
 }
 
 - (id<MTLBlitCommandEncoder>)blitCommandEncoder { return nil; }
@@ -372,12 +402,26 @@
 {
     if (_status >= MTLCommandBufferStatusCommitted)
         return;
+    /* encoder 创建阶段失败（例如 texture 不是 NXTexture）已经记下错误：
+     * 不能让 command buffer 静默走到 Completed。 */
+    if (_error) {
+        _status = MTLCommandBufferStatusError;
+        if (_completedHandler)
+            _completedHandler(self);
+        return;
+    }
     _status = MTLCommandBufferStatusCommitted;
     uint64_t t0 = clock_gettime_nsec_np(CLOCK_UPTIME_RAW);
     _gpuStartTime = (double)t0 / 1e9;
     NSError *err = nil;
-    for (NXComputeCommandEncoder *enc in _encoders) {
-        int ret = [enc nx_executeWithError:&err];
+    for (id enc in _encoders) {
+        int ret;
+        if ([enc isKindOfClass:[NXComputeCommandEncoder class]])
+            ret = [(NXComputeCommandEncoder *)enc nx_executeWithError:&err];
+        else if ([enc isKindOfClass:[NXRenderCommandEncoder class]])
+            ret = [(NXRenderCommandEncoder *)enc nx_executeWithError:&err];
+        else
+            continue;
         if (ret != 0) {
             _error = err ?: nx_make_error([NSString stringWithFormat:@"NativeXe: submit failed (%d)", ret]);
             _status = MTLCommandBufferStatusError;

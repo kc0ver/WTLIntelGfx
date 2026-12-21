@@ -34,8 +34,20 @@ $NX_OUT/m1_metal_compute   # 系统级；进程内加 NX_TEST_PLUGIN=$NX_OUT/met
 
 | 用例 | 做什么 | 通过标准 |
 |---|---|---|
-| `m2_clear` | render pass clear 到 IOSurface（纯红），上屏 | WindowServer 显示纯红；像素读回 `0xFFFF0000` |
-| `m2_triangle` | 全屏三角形（红底绿三角） | 64×64 画面中恰好 512 个绿色像素（参考上游 `vkdraw` 的期望值） |
+| `m2_clear` | render pass clear 到 IOSurface（纯红）+ 自有 BO RGBA8 clear（纯绿，`getBytes` 读回） | **离屏 PASS（2026-12-22，0x7D51 真机）**：`iosurface clear: first=0xffff0000, 0 of 4096 pixels wrong`、`own texture clear: first=0xff00ff00, 0 of 4096 pixels wrong`、`m2_clear: PASS`。**WindowServer 上屏未验证**（AGDC 未起，`debug.xegfx_agdc=-1`） |
+| `m2_triangle` | 64×64 clear 黑 + 绿色三角形（顶点 (0,0)/(64,0)/(0,16) 像素坐标） | **离屏 PASS（2026-12-22）**：`pixels: green=512 black=3584 other=0`、`m2_triangle: PASS`（每行绿色宽度 `62-4y`，y=0..15） |
+
+M2 构建与运行（需要已加载 XeGfx 内核栈；进程内 `dlopen` 模式不需要改系统 bundle）：
+
+```bash
+NX_OUT=/tmp/NativeXe-build bash tests/build_m2.sh
+NX_TEST_PLUGIN=$NX_OUT/metal/NXMTLDriver NX_LOG=info $NX_OUT/m2_clear
+NX_TEST_PLUGIN=$NX_OUT/metal/NXMTLDriver NX_LOG=info $NX_OUT/m2_triangle
+```
+
+M2 尚未完成的验收项：WindowServer 上屏可见、`'XGDR'` 转发通路、把新 `NXMTLDriver.bundle` 装进
+`/Library/GPUBundles/`（系统里仍是 M1 版）。覆盖系统 bundle 前需要先补齐 `MTLRenderCommandEncoder`
+剩余协议方法（现在只实现约 20/120 个），否则新启动应用可能因未实现选择器崩溃。
 
 ## M3 — render encoder 子集 / 桌面
 

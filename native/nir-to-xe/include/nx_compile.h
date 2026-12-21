@@ -25,6 +25,51 @@ typedef struct nx_devinfo {
     uint32_t l3_size;        /* 字节；0 = 未知（需要时从 i915 查） */
 } nx_devinfo;
 
+/* M2：3D 阶段（VS / FS）给 xe-cmd 打包 3DSTATE_VS / SBE / WM / PS 的元数据，
+ * 全部由 nx_compile 从 Mesa brw_vs_prog_data / brw_fs_prog_data 抄出。 */
+typedef struct nx_vs_meta {
+    uint32_t simd8_dispatch;      /* 3DSTATE_VS.SIMD8DispatchEnable */
+    uint32_t dispatch_grf_start;  /* DispatchGRFStartRegisterForURBData */
+    uint32_t urb_read_length;     /* VertexURBEntryReadLength */
+    uint32_t urb_entry_size;      /* 64B 单位，URB 分配用 */
+    uint32_t uses_vertexid;
+    uint32_t uses_instanceid;
+    uint32_t uses_firstvertex;
+    uint32_t uses_baseinstance;
+    uint32_t uses_drawid;
+    uint32_t clip_distance_mask;
+    uint32_t cull_distance_mask;
+    uint32_t max_threads_minus1;  /* devinfo.max_vs_threads - 1 */
+    uint32_t input_count;         /* 顶点输入（[[stage_in]] 属性）数；M2 为 0 */
+} nx_vs_meta;
+
+typedef struct nx_ps_meta {
+    uint32_t dispatch_8;
+    uint32_t dispatch_16;
+    uint32_t dispatch_32;
+    uint32_t dispatch_multi;      /* 3DSTATE_PS.DualSIMD8DispatchEnable（M2 为 0） */
+    uint32_t grf_start_8;
+    uint32_t grf_start_16;
+    uint32_t grf_start_32;
+    uint32_t prog_offset_8;
+    uint32_t prog_offset_16;
+    uint32_t prog_offset_32;
+    uint32_t num_varying_inputs;
+    uint32_t flat_inputs;
+    uint32_t uses_vmask;
+    uint32_t uses_omask;
+    uint32_t computed_depth_mode;
+    uint32_t computed_stencil;
+    uint32_t persample_dispatch;
+    uint32_t uses_pos_offset;
+    uint32_t uses_src_depth;
+    uint32_t uses_src_w;
+    uint32_t uses_kill;
+    uint32_t pulls_bary;
+    uint32_t barycentric_interp_modes;
+    uint32_t max_threads_per_psd_minus1; /* devinfo.max_threads_per_psd - 1 */
+} nx_ps_meta;
+
 /* 编译产物。nx_compile 负责分配，nx_shader_bin_destroy 释放。 */
 typedef struct nx_shader_bin {
     uint8_t *code;           /* Xe 机器码 */
@@ -42,6 +87,8 @@ typedef struct nx_shader_bin {
     uint32_t max_threads;    /* CFE_STATE.MaximumNumberofThreads */
     uint32_t generate_local_id; /* brw_cs_prog_data.generate_local_id 位图 */
     uint32_t walk_order;     /* brw_cs_prog_data.walk_order */
+    nx_vs_meta vs;           /* M2：仅 vertex stage 有效 */
+    nx_ps_meta ps;           /* M2：仅 fragment stage 有效 */
 } nx_shader_bin;
 
 void nx_devinfo_init_arc130t(nx_devinfo *d);

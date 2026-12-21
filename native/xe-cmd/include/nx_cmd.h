@@ -5,6 +5,8 @@
 #include <stddef.h>
 #include <stdint.h>
 
+#include "nx_compile.h"
+
 #ifdef __cplusplus
 extern "C" {
 #endif
@@ -49,6 +51,63 @@ typedef struct nx_cmd_compute {
  *   PIPE_CONTROL(post-flush)。
  * 成功返回 0；失败返回负 errno。 */
 int nx_cmd_emit_compute(nx_cmd_buf *c, const nx_cmd_compute *s);
+
+/* ---- M2：3D render pass（单 color attachment、linear、1x MSAA、无深度/混合/纹理）---- */
+
+#define NX_CMD_RT_RGBA8 1   /* ISL_FORMAT_R8G8B8A8_UNORM */
+#define NX_CMD_RT_BGRA8 2   /* ISL_FORMAT_B8G8R8A8_UNORM */
+
+/* GPU 可见的状态内存（surface state、dynamic state、绑定表）由调用方提供：
+ * 一块 16KB、页对齐、WC 映射的 BO；map 与 gpu_addr 指向同一块内存。 */
+#define NX_CMD_STATE_MEM_SIZE 16384
+typedef struct nx_cmd_state_mem {
+    void *map;
+    uint64_t gpu_addr;
+    uint32_t pci_device;    /* 0x7D51（Arc 130T，供 intel_device_info / ISL） */
+} nx_cmd_state_mem;
+
+typedef struct nx_cmd_render_target {
+    uint64_t addr;          /* color surface base GPU VA（页对齐） */
+    uint32_t width;         /* pixels */
+    uint32_t height;
+    uint32_t pitch;         /* bytes per row（IOSurface 的 bpr 或 BO 对齐后的行距） */
+    uint32_t format;        /* NX_CMD_RT_* */
+    uint32_t mocs;
+} nx_cmd_render_target;
+
+typedef struct nx_cmd_pipeline_3d {
+    uint64_t vs_addr;       /* VS code BO GPU VA */
+    size_t vs_size;
+    nx_vs_meta vs;
+    uint64_t ps_addr;       /* FS code BO GPU VA */
+    size_t ps_size;
+    nx_ps_meta ps;
+} nx_cmd_pipeline_3d;
+
+typedef struct nx_cmd_draw_3d {
+    const nx_cmd_state_mem *state;
+    nx_cmd_render_target rt;
+    nx_cmd_pipeline_3d pipe;
+    uint32_t x, y, width, height;   /* viewport/scissor（像素），M2 传整张 RT */
+    uint32_t vertex_count;          /* 3 */
+    uint32_t instance_count;        /* 1 */
+    uint32_t first_vertex;          /* 0 */
+    uint32_t topology;              /* 0 = triangle list */
+    uint32_t flip_y;                /* 1 = Metal NDC（+Y 向上）：viewport m11 取负 */
+} nx_cmd_draw_3d;
+
+/* 发一次完整 3D 绘制（M2 每次全量重发状态）：
+ *   PIPE_CONTROL(pre) -> PIPELINE_SELECT(3D) -> PIPE_CONTROL -> STATE_BASE_ADDRESS ->
+ *   失效 PIPE_CONTROL -> 3DSTATE_BINDING_TABLE_POOL_ALLOC + 失效 -> L3ALLOC/URB ->
+ *   3DSTATE_VS/HS/TE/DS/STREAMOUT/GS/CLIP/SF/RASTER/SBE/WM/PS/PS_EXTRA/BLEND/CC/...
+ *   -> 3DSTATE_VERTEX_ELEMENTS/VF -> 绑定表指针 -> 3DPRIMITIVE -> PIPE_CONTROL(post flush)。
+ * 同时把 surface state / dynamic state / 绑定表写进 state->map。
+ * 成功返回 0；失败返回负 -errno。 */
+int nx_cmd_render_draw(nx_cmd_buf *c, const nx_cmd_draw_3d *d);
+
+/* 结束 render pass 的收尾刷新（当前 nx_cmd_render_draw 已在每次 draw 末尾发过，
+ * 留作 M3 多 draw 后只发一次 flush 的入口）。 */
+int nx_cmd_render_end(nx_cmd_buf *c);
 
 #ifdef __cplusplus
 }

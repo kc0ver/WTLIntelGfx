@@ -52,6 +52,12 @@
 
 ## M2 — 上屏：clear / 全屏三角形 → IOSurface → WindowServer
 
+**当前状态（2026-12-22）：离屏渲染路径全部真机通过，待验证上屏/WindowServer。** 修复 4 个问题后（`nx_compile.cpp` `key.nr_color_regions = 1`、`nx_state_render.cpp` 补 `3DSTATE_DRAWING_RECTANGLE` / `3DSTATE_PRIMITIVE_REPLICATION` / `3DSTATE_BINDING_TABLE_POINTERS_VS/HS/DS/GS`、`isl_view.swizzle = ISL_SWIZZLE_IDENTITY` 及尾部 `TileCacheFlushEnable`/`FlushLLC`/`DCFlushEnable`/`L3FabricFlush`，以及 `tests/m2_clear.m` 小端 BGRA8 红色预期值 `0xFFFF0000u`），进程内插件真机实测：
+- `m2_clear`：`iosurface clear: first=0xffff0000, 0 of 4096 pixels wrong`、`own texture clear: first=0xff00ff00, 0 of 4096 pixels wrong`、`PASS`；
+- `m2_triangle`：`pixels: green=512 black=3584 other=0 first=0xff00ff00`、`PASS`；
+- M1 回归：`m1_backend_submit` 与 `m1_metal_compute` 均 `PASS`。
+**未完成项**：`NXMTLDriver.bundle` 尚未重新安装到 `/Library/GPUBundles/`；WindowServer 上屏与 `'XGDR'` 转发通路待验证（当前启动 `debug.xegfx_agdc=-1`）。
+
 **目标**：最简 render pass 走原生路径，画到 IOSurface，WindowServer 把结果显示在面板上。
 
 内容：

@@ -39,7 +39,7 @@ MESA_INC="-I$MS/include -I$MS/src -I$MS/src/compiler -I$MS/src/compiler/nir -I$M
   -I$MB/src/intel/genxml"
 
 OBJS=""
-for f in NXDevice NXCommandQueue NXCommandBuffer; do
+for f in NXDevice NXCommandQueue NXCommandBuffer NXTexture NXRender; do
   $CXX $OBJC $NX_INC -c "$R/native/metal/src/$f.mm" -o "$O/obj/$f.o"
   OBJS="$OBJS $O/obj/$f.o"
 done
@@ -49,7 +49,7 @@ for f in mtlb_parser bitcode_reader air_metadata air_reader air_to_nir; do
 done
 $CXX $COMMON $NX_INC $MESA_INC -c "$R/native/nir-to-xe/src/nx_compile.cpp" -o "$O/obj/nx_compile.o"
 OBJS="$OBJS $O/obj/nx_compile.o"
-for f in nx_state_compute nx_cmd_buffer; do
+for f in nx_state_compute nx_state_render nx_cmd_buffer; do
   $CXX $COMMON $NX_INC $MESA_INC -c "$R/native/xe-cmd/src/$f.cpp" -o "$O/obj/$f.o"
   OBJS="$OBJS $O/obj/$f.o"
 done

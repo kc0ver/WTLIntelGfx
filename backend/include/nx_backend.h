@@ -23,6 +23,9 @@ nx_device *nx_device_open(const char *node, char *err, size_t errlen);
 void nx_device_close(nx_device *d);
 
 nx_bo *nx_bo_alloc(nx_device *d, size_t size, char *err, size_t errlen);
+/* 把调用进程一段页对齐、页大小整数倍的用户内存直接包成 BO（i915 GEM_USERPTR）：
+ * 典型用法是 IOSurface 的页，GPU 写入后 CPU/WindowServer 直接可见。 */
+nx_bo *nx_bo_import_host(nx_device *d, void *addr, size_t size, char *err, size_t errlen);
 void nx_bo_free(nx_device *d, nx_bo *bo);
 /* CPU 映射；失败 NULL。i915 后端用 GEM_MMAP_OFFSET(WC) + mmap（XNU 上是 'N' 0x40）。 */
 void *nx_bo_map(nx_bo *bo);

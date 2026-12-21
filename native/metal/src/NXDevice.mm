@@ -328,9 +328,105 @@ id nx_fail(NSError **out, NSString *msg)
 
 - (id)newDefaultLibrary { return nil; }
 - (id)newDefaultLibraryWithBundle:(NSBundle *)bundle error:(NSError **)err { (void)bundle; return nx_fail(err, @"not implemented (M1)"); }
-- (id)newTextureWithDescriptor:(MTLTextureDescriptor *)descriptor { (void)descriptor; return nil; }
+- (id)newTextureWithDescriptor:(MTLTextureDescriptor *)descriptor
+{
+    NXTexture *t = [[NXTexture alloc] initWithDevice:self descriptor:descriptor];
+    if (!t)
+        nx_log_msg("newTextureWithDescriptor: failed (fmt=%lu %lux%lu)",
+                   (unsigned long)descriptor.pixelFormat,
+                   (unsigned long)descriptor.width, (unsigned long)descriptor.height);
+    return t;
+}
+- (id<MTLTexture>)newTextureWithDescriptor:(MTLTextureDescriptor *)descriptor
+                                 iosurface:(IOSurfaceRef)surface
+                                     plane:(NSUInteger)plane
+{
+    NXTexture *t = [[NXTexture alloc] initWithDevice:self descriptor:descriptor
+                                           iosurface:surface plane:plane];
+    if (!t)
+        nx_log_msg("newTextureWithDescriptor:iosurface:plane: failed");
+    return t;
+}
 - (id)newSamplerStateWithDescriptor:(MTLSamplerDescriptor *)descriptor { (void)descriptor; return nil; }
-- (id)newRenderPipelineStateWithDescriptor:(MTLRenderPipelineDescriptor *)descriptor error:(NSError **)err { (void)descriptor; return nx_fail(err, @"render pipeline is M2"); }
+- (id<MTLRenderPipelineState>)newRenderPipelineStateWithDescriptor:(MTLRenderPipelineDescriptor *)descriptor
+                                                              error:(NSError **)err
+{
+    if (!descriptor)
+        return nx_fail(err, @"NativeXe: nil render pipeline descriptor");
+    id<MTLFunction> vf = descriptor.vertexFunction;
+    id<MTLFunction> ff = descriptor.fragmentFunction;
+    if (![vf isKindOfClass:[NXFunction class]] || ![ff isKindOfClass:[NXFunction class]])
+        return nx_fail(err, @"NativeXe: vertex/fragment function is not from this device");
+    MTLRenderPipelineColorAttachmentDescriptor *ca = descriptor.colorAttachments[0];
+    MTLPixelFormat fmt = ca ? ca.pixelFormat : MTLPixelFormatInvalid;
+    if (fmt != MTLPixelFormatBGRA8Unorm && fmt != MTLPixelFormatRGBA8Unorm)
+        return nx_fail(err, [NSString stringWithFormat:@"NativeXe: unsupported pipeline color format %lu",
+                             (unsigned long)fmt]);
+    if (descriptor.rasterSampleCount > 1)
+        return nx_fail(err, @"NativeXe: MSAA render pipeline not supported in M2");
+
+    NXRenderPipelineState *ps = [NXRenderPipelineState new];
+    ps->_device = self;
+    ps->_vertexFunction = (NXFunction *)vf;
+    ps->_fragmentFunction = (NXFunction *)ff;
+    ps->_pixelFormat = fmt;
+    ps->_label = [descriptor.label copy];
+    if ([ps nx_compileWithError:err] != 0)
+        return nil;
+    return ps;
+}
+- (NXRenderPipelineState *)nx_clearPipelineForFormat:(MTLPixelFormat)format
+                                               color:(MTLClearColor)color
+                                               error:(NSError **)err
+{
+    if (format != MTLPixelFormatBGRA8Unorm && format != MTLPixelFormatRGBA8Unorm)
+        return nx_fail(err, @"NativeXe: unsupported clear format");
+    if (!_clearPipelineCache)
+        _clearPipelineCache = [NSMutableDictionary new];
+
+    const float c[4] = { (float)color.red, (float)color.green,
+                         (float)color.blue, (float)color.alpha };
+    uint32_t bits[4] = {};
+    memcpy(bits, c, sizeof(bits));
+    NSString *key = [NSString stringWithFormat:@"%lu:%08x%08x%08x%08x",
+                     (unsigned long)format, bits[0], bits[1], bits[2], bits[3]];
+    NXRenderPipelineState *cached = _clearPipelineCache[key];
+    if (cached)
+        return cached;
+
+    NSString *src = [NSString stringWithFormat:
+        @"#include <metal_stdlib>\n"
+         "using namespace metal;\n"
+         "struct NxClearOut { float4 pos [[position]]; };\n"
+         "vertex NxClearOut nx_clear_vs(uint vid [[vertex_id]]) {\n"
+         "    float2 p = float2((vid == 1) ? 3.0 : -1.0, (vid == 2) ? 3.0 : -1.0);\n"
+         "    NxClearOut o; o.pos = float4(p, 0.0, 1.0); return o;\n"
+         "}\n"
+         "fragment float4 nx_clear_fs() {\n"
+         "    return float4(%.9g, %.9g, %.9g, %.9g);\n"
+         "}\n", c[0], c[1], c[2], c[3]];
+
+    NSError *e = nil;
+    id<MTLLibrary> lib = [self newLibraryWithSource:src options:nil error:&e];
+    if (!lib)
+        return nx_fail(err, [NSString stringWithFormat:@"NativeXe: clear shader compile failed: %@",
+                             e ? e.localizedDescription : @"?"]);
+    id<MTLFunction> vf = [lib newFunctionWithName:@"nx_clear_vs"];
+    id<MTLFunction> ff = [lib newFunctionWithName:@"nx_clear_fs"];
+    if (![vf isKindOfClass:[NXFunction class]] || ![ff isKindOfClass:[NXFunction class]])
+        return nx_fail(err, @"NativeXe: clear library missing entry points");
+
+    NXRenderPipelineState *ps = [NXRenderPipelineState new];
+    ps->_device = self;
+    ps->_vertexFunction = (NXFunction *)vf;
+    ps->_fragmentFunction = (NXFunction *)ff;
+    ps->_pixelFormat = format;
+    ps->_label = @"NativeXe clear";
+    if ([ps nx_compileWithError:err] != 0)
+        return nil;
+    _clearPipelineCache[key] = ps;
+    return ps;
+}
 - (id)newDepthStencilStateWithDescriptor:(MTLDepthStencilDescriptor *)descriptor { (void)descriptor; return nil; }
 
 @end

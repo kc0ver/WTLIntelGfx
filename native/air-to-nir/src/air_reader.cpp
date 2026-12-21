@@ -2,8 +2,8 @@
 // NativeXe — AIR / .metallib 容器与入口点（基于 UniXNU/NativeMetal 的
 // mtlb_parser / bitcode_reader / air_metadata，BSD-2-Clause-Patent）。
 //
-// M1 只启用 compute 路径；vertex / fragment 的 lowering 代码已随 NativeMetal
-// 一起移植，但还没有在 Xe-LPG 上验证，后续里程碑再打开。
+// M1 只验证了 compute 路径；M2 打开 vertex / fragment（AIR lowering 代码随
+// NativeMetal 一起移植，Xe-LPG 3D 路径从 M2 开始验证）。
 
 #include "nx_air.h"
 
@@ -149,8 +149,10 @@ nx_air_to_nir_ex(nx_air_module *m, size_t i,
         nx_set_err(err, errlen, "nx_air_to_nir: AIR entry point not found");
         return NULL;
     }
-    if (entry->stage != nm::air::AirStage::Compute) {
-        nx_set_err(err, errlen, "nx_air_to_nir: only compute kernels are enabled in M1");
+    if (entry->stage != nm::air::AirStage::Compute &&
+        entry->stage != nm::air::AirStage::Vertex &&
+        entry->stage != nm::air::AirStage::Fragment) {
+        nx_set_err(err, errlen, "nx_air_to_nir: unsupported AIR stage");
         return NULL;
     }
 

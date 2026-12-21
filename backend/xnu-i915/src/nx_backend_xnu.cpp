@@ -50,6 +50,7 @@ struct nx_bo {
     uint64_t gpu_va;
     size_t size;        // 页对齐后的实际大小
     void *map;          // nx_bo_map 成功后保持到 nx_bo_free
+    bool userptr;       // GEM_USERPTR：map 是调用方的页，不能 munmap
 };
 
 struct nx_device {
@@ -153,11 +154,44 @@ extern "C" nx_bo *nx_bo_alloc(nx_device *d, size_t size, char *err, size_t errle
     return bo;
 }
 
+extern "C" nx_bo *nx_bo_import_host(nx_device *d, void *addr, size_t size, char *err, size_t errlen)
+{
+    if (!d || !addr || size == 0 ||
+        ((uintptr_t)addr & 4095ull) != 0 || (size & 4095ull) != 0) {
+        nx_err(err, errlen, "nx_bo_import_host: addr/size must be page aligned");
+        return NULL;
+    }
+    drm_i915_gem_userptr up{};
+    up.user_ptr = (uint64_t)(uintptr_t)addr;
+    up.user_size = size;
+    up.flags = 0;   /* 同步 userptr；XNU shim 只支持 flags=0（UNSYNCHRONIZED 返回 ENOTSUPP） */
+    if (nx_xnu_ioctl(d->fd, DRM_IOCTL_I915_GEM_USERPTR, &up) != 0) {
+        nx_err(err, errlen, "nx_bo_import_host: GEM_USERPTR(%zu): %s", size, strerror(errno));
+        return NULL;
+    }
+    nx_bo *bo = static_cast<nx_bo *>(calloc(1, sizeof(*bo)));
+    if (!bo) {
+        drm_gem_close cls{};
+        cls.handle = up.handle;
+        (void)nx_xnu_ioctl(d->fd, DRM_IOCTL_GEM_CLOSE, &cls);
+        nx_err(err, errlen, "nx_bo_import_host: out of memory");
+        return NULL;
+    }
+    bo->dev = d;
+    bo->handle = up.handle;
+    bo->size = size;
+    bo->gpu_va = d->next_va;
+    bo->map = addr;
+    bo->userptr = true;
+    d->next_va += nx_align_up(size, kNxVaAlign);
+    return bo;
+}
+
 extern "C" void nx_bo_free(nx_device *d, nx_bo *bo)
 {
     if (!bo)
         return;
-    if (bo->map && d && d->fd >= 0) {
+    if (bo->map && !bo->userptr && d && d->fd >= 0) {
         nx_drm_munmap mun{};
         mun.addr = (uint64_t)(uintptr_t)bo->map;
         mun.size = bo->size;
@@ -242,6 +276,9 @@ extern "C" int nx_submit_exec(nx_device *d, const nx_submit *s, char *err, size_
         objs[i].handle = s->bos[i]->handle;
         objs[i].offset = s->bos[i]->gpu_va;
         objs[i].flags = EXEC_OBJECT_PINNED | EXEC_OBJECT_SUPPORTS_48B_ADDRESS;
+        /* 除末尾 batch 外都按可写上报：GPU 写入要刷新到 LLC/系统内存（IOSurface 零拷贝读回）。 */
+        if (i + 1 < s->n_bos)
+            objs[i].flags |= EXEC_OBJECT_WRITE;
     }
 
     uint64_t engine;

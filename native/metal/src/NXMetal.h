@@ -7,6 +7,7 @@
 #pragma once
 #import <Foundation/Foundation.h>
 #import <Metal/Metal.h>
+#import <IOSurface/IOSurface.h>
 #include <mach/mach.h>
 
 #include "nx_air.h"
@@ -22,9 +23,14 @@
 
 @class NXDevice;
 @class NXCommandQueue;
+@class NXCommandBuffer;
 @class NXComputePipelineState;
 @class NXComputeCommandEncoder;
 @class NXBuffer;
+@class NXTexture;
+@class NXRenderPipelineState;
+@class NXRenderCommandEncoder;
+struct nx_shader_bin;
 
 static inline NSError *nx_make_error(NSString *msg)
 {
@@ -45,8 +51,15 @@ id nx_fail(NSError **out, NSString *msg);
     nx_device *_dev;
     mach_port_t _accelPort;
     nx_devinfo _devinfo;
+    NSMutableDictionary *_clearPipelineCache;
 }
 - (id)nx_newLibraryWithData:(NSData *)bytes error:(NSError **)err;
+- (id<MTLTexture>)newTextureWithDescriptor:(MTLTextureDescriptor *)descriptor
+                                 iosurface:(IOSurfaceRef)surface
+                                     plane:(NSUInteger)plane;
+- (NXRenderPipelineState *)nx_clearPipelineForFormat:(MTLPixelFormat)format
+                                               color:(MTLClearColor)color
+                                               error:(NSError **)err;
 @end
 
 // Metal buffer：一块 GEM BO + WC CPU 映射。
@@ -82,6 +95,76 @@ id nx_fail(NSError **out, NSString *msg);
 }
 @end
 
+// texture：自有 BO（linear）或直接导入 IOSurface 的页（GEM_USERPTR，GPU 写入后 CPU 直接可见）。
+@interface NXTexture : NSObject <MTLTexture> {
+@public
+    NXDevice *_device;
+    nx_bo *_bo;
+    void *_cpu;
+    IOSurfaceRef _surface;
+    NSUInteger _width, _height;
+    NSUInteger _bytesPerRow;
+    NSUInteger _allocSize;
+    MTLPixelFormat _pixelFormat;
+    MTLTextureUsage _usage;
+    MTLStorageMode _storageMode;
+    MTLTextureType _textureType;
+    NSInteger _textureTypeRaw;
+    NSString *_label;
+}
+- (instancetype)initWithDevice:(NXDevice *)dev
+                    descriptor:(MTLTextureDescriptor *)desc;
+- (instancetype)initWithDevice:(NXDevice *)dev
+                    descriptor:(MTLTextureDescriptor *)desc
+                     iosurface:(IOSurfaceRef)surface
+                         plane:(NSUInteger)plane;
+@end
+
+// MTLRenderPipelineState：VS + FS 两个 AIR 入口点经 nx_compile 编成 Xe-LPG，各占一个 code BO。
+@interface NXRenderPipelineState : NSObject <MTLRenderPipelineState> {
+@public
+    NXDevice *_device;
+    NXFunction *_vertexFunction;
+    NXFunction *_fragmentFunction;
+    nx_shader_bin _vs_bin;
+    nx_shader_bin _fs_bin;
+    nx_bo *_vs_bo;
+    nx_bo *_fs_bo;
+    MTLPixelFormat _pixelFormat;
+    NSString *_label;
+    BOOL _compiled;
+}
+- (int)nx_compileWithError:(NSError **)err;
+@end
+
+// command buffer 里收集的一次 draw。
+typedef struct nx_mtl_draw {
+    MTLPrimitiveType primitiveType;
+    NSUInteger vertexStart;
+    NSUInteger vertexCount;
+    NSUInteger instanceCount;
+} nx_mtl_draw;
+
+// render encoder：clear（loadAction=Clear）+ draw 收集，commit 时逐笔发 nx_cmd_render_draw。
+@interface NXRenderCommandEncoder : NSObject <MTLRenderCommandEncoder> {
+@public
+    NXCommandBuffer *_commandBuffer;
+    NXDevice *_device;
+    NXRenderPipelineState *_pipeline;
+    NXTexture *_colorTexture;
+    MTLLoadAction _loadAction;
+    MTLStoreAction _storeAction;
+    MTLClearColor _clearColor;
+    MTLViewport _viewport;
+    BOOL _haveViewport;
+    nx_mtl_draw _draws[64];
+    unsigned _numDraws;
+    BOOL _ended;
+    NSString *_label;
+}
+- (int)nx_executeWithError:(NSError **)err;
+@end
+
 // compute pipeline：AIR 在该 pipeline 第一次需要时编成 Xe-LPG 机器码并放进 code BO。
 @interface NXComputePipelineState : NSObject <MTLComputePipelineState> {
 @public
@@ -104,12 +187,12 @@ id nx_fail(NSError **out, NSString *msg);
 }
 @end
 
-// 一个 command buffer 可以带多个 compute encoder（M1 只实现 compute）。
+// 一个 command buffer 可以带多个 encoder（compute / render），按顺序提交。
 @interface NXCommandBuffer : NSObject <MTLCommandBuffer> {
 @public
     NXCommandQueue *_queue;
     NXDevice *_device;
-    NSMutableArray<NXComputeCommandEncoder *> *_encoders;
+    NSMutableArray *_encoders;
     MTLCommandBufferStatus _status;
     NSError *_error;
     NSString *_label;

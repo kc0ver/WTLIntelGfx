@@ -353,10 +353,24 @@ extern "C" int nx_compile(nx_air_stage stage, const nx_devinfo *dev, struct nir_
     }
     memset(out, 0, sizeof(*out));
 
-    if (stage != NX_AIR_STAGE_KERNEL ||
-        (nir->info.stage != MESA_SHADER_COMPUTE && nir->info.stage != MESA_SHADER_KERNEL)) {
-        if (err && errlen) snprintf(err, errlen, "nx_compile: M0 only supports compute/kernel");
+    mesa_shader_stage want = MESA_SHADER_COMPUTE;
+    switch (stage) {
+    case NX_AIR_STAGE_VERTEX:   want = MESA_SHADER_VERTEX; break;
+    case NX_AIR_STAGE_FRAGMENT: want = MESA_SHADER_FRAGMENT; break;
+    case NX_AIR_STAGE_KERNEL:
+        if (nir->info.stage != MESA_SHADER_COMPUTE && nir->info.stage != MESA_SHADER_KERNEL) {
+            if (err && errlen) snprintf(err, errlen, "nx_compile: stage mismatch for compute");
+            return -EINVAL;
+        }
+        want = nir->info.stage;
+        break;
+    default:
+        if (err && errlen) snprintf(err, errlen, "nx_compile: unknown stage");
         return -ENOTSUP;
+    }
+    if (stage != NX_AIR_STAGE_KERNEL && nir->info.stage != want) {
+        if (err && errlen) snprintf(err, errlen, "nx_compile: stage mismatch");
+        return -EINVAL;
     }
 
     dump_nir(nir, "");
@@ -366,42 +380,164 @@ extern "C" int nx_compile(nx_air_stage stage, const nx_devinfo *dev, struct nir_
     if (ret)
         return ret;
 
-    /* AIR 直绑 buffer（NIR SSBO/UBO）-> InlineData GPU VA 的全局访问。 */
-    ret = nx_lower_mem_to_inline(nir, err, errlen);
-    if (ret)
-        return ret;
+    if (stage == NX_AIR_STAGE_KERNEL) {
+        /* AIR 直绑 buffer（NIR SSBO/UBO）-> InlineData GPU VA 的全局访问。 */
+        ret = nx_lower_mem_to_inline(nir, err, errlen);
+        if (ret)
+            return ret;
+    }
     nir_shader_gather_info(nir, nir_shader_get_entrypoint(nir));
     struct brw_nir_compiler_opts nir_opts = {};
     brw_preprocess_nir(c.compiler, nir, &nir_opts);
 
-    struct brw_cs_prog_key key;
-    memset(&key, 0, sizeof(key));
-    struct brw_cs_prog_data prog_data;
-    memset(&prog_data, 0, sizeof(prog_data));
+    char errbuf[256] = {};
+    struct brw_stage_prog_data *stage_prog_data = nullptr;
+    const unsigned *assembly = nullptr;
 
-    /* ANV 前端在 brw_compile 之前做的一步：决定是否让硬件生成 local id，并
-     * 把 load_local_invocation_id 换成 hardware local id（Xe-LPG 必须）。 */
-    brw_nir_lower_cs_intrinsics(nir, &c.devinfo, &prog_data);
+    if (stage == NX_AIR_STAGE_KERNEL) {
+        struct brw_cs_prog_key key;
+        memset(&key, 0, sizeof(key));
+        struct brw_cs_prog_data prog_data;
+        memset(&prog_data, 0, sizeof(prog_data));
 
-    struct brw_compile_cs_params params;
-    memset(&params, 0, sizeof(params));
-    params.base.mem_ctx = c.mem_ctx;
-    params.base.nir = nir;
-    params.base.key = &key.base;
-    params.base.prog_data = &prog_data.base;
+        /* ANV 前端在 brw_compile 之前做的一步：决定是否让硬件生成 local id，并
+         * 把 load_local_invocation_id 换成 hardware local id（Xe-LPG 必须）。 */
+        brw_nir_lower_cs_intrinsics(nir, &c.devinfo, &prog_data);
 
-    const unsigned *assembly = brw_compile(c.compiler, &params.base);
-    if (!assembly) {
-        if (err && errlen) {
-            snprintf(err, errlen, "nx_compile: brw_compile failed: %s",
-                     params.base.error_str ? params.base.error_str : "(no message)");
+        struct brw_compile_cs_params params;
+        memset(&params, 0, sizeof(params));
+        params.base.mem_ctx = c.mem_ctx;
+        params.base.nir = nir;
+        params.base.key = &key.base;
+        params.base.prog_data = &prog_data.base;
+        params.base.error_str = errbuf;
+
+        assembly = brw_compile(c.compiler, &params.base);
+        stage_prog_data = &prog_data.base;
+        if (!assembly) {
+            if (err && errlen)
+                snprintf(err, errlen, "nx_compile: brw_compile(cs) failed: %s",
+                         errbuf[0] ? errbuf : "(no message)");
+            return -EINVAL;
         }
-        return -EINVAL;
+        dump_nir(nir, ".lowered");
+
+        const struct intel_cs_dispatch_info dispatch =
+            brw_cs_get_dispatch_info(&c.devinfo, &prog_data, NULL);
+        out->simd = dispatch.simd_size;
+        out->dispatch_width = dispatch.simd_size;
+        out->threads = dispatch.threads;
+        out->right_mask = dispatch.right_mask;
+        out->slm_size = prog_data.base.total_shared;
+        out->sampler_count = prog_data.uses_sampler ? 1 : 0;
+        out->push_count = (prog_data.base.push_sizes[0] + prog_data.base.push_sizes[1] +
+                           prog_data.base.push_sizes[2] + prog_data.base.push_sizes[3]) / 4;
+        for (unsigned i = 0; i < 3; i++)
+            out->local_size[i] = prog_data.local_size[i];
+        out->max_threads = c.devinfo.max_cs_threads * c.devinfo.subslice_total;
+        out->generate_local_id = prog_data.generate_local_id;
+        out->walk_order = (uint32_t)prog_data.walk_order;
+    } else if (stage == NX_AIR_STAGE_VERTEX) {
+        struct brw_vs_prog_key key;
+        memset(&key, 0, sizeof(key));
+        struct brw_vs_prog_data prog_data;
+        memset(&prog_data, 0, sizeof(prog_data));
+
+        struct brw_compile_vs_params params;
+        memset(&params, 0, sizeof(params));
+        params.base.mem_ctx = c.mem_ctx;
+        params.base.nir = nir;
+        params.base.key = &key.base;
+        params.base.prog_data = &prog_data.base.base;
+        params.base.error_str = errbuf;
+
+        assembly = brw_compile(c.compiler, &params.base);
+        stage_prog_data = &prog_data.base.base;
+        if (!assembly) {
+            if (err && errlen)
+                snprintf(err, errlen, "nx_compile: brw_compile(vs) failed: %s",
+                         errbuf[0] ? errbuf : "(no message)");
+            return -EINVAL;
+        }
+        dump_nir(nir, ".lowered");
+
+        out->simd = 8;
+        out->dispatch_width = 8;
+        out->slm_size = prog_data.base.base.total_shared;
+        out->push_count = (prog_data.base.base.push_sizes[0] + prog_data.base.base.push_sizes[1] +
+                           prog_data.base.base.push_sizes[2] + prog_data.base.base.push_sizes[3]) / 4;
+        nx_vs_meta &vs = out->vs;
+        vs.simd8_dispatch = prog_data.base.dispatch_mode == INTEL_DISPATCH_MODE_SIMD8;
+        vs.dispatch_grf_start = prog_data.base.base.dispatch_grf_start_reg;
+        vs.urb_read_length = prog_data.base.urb_read_length;
+        vs.urb_entry_size = prog_data.base.urb_entry_size;
+        vs.uses_vertexid = prog_data.uses_vertexid;
+        vs.uses_instanceid = prog_data.uses_instanceid;
+        vs.uses_firstvertex = prog_data.uses_firstvertex;
+        vs.uses_baseinstance = prog_data.uses_baseinstance;
+        vs.uses_drawid = prog_data.uses_drawid;
+        vs.clip_distance_mask = prog_data.base.clip_distance_mask;
+        vs.cull_distance_mask = prog_data.base.cull_distance_mask;
+        vs.max_threads_minus1 = c.devinfo.max_vs_threads - 1;
+        vs.input_count = __builtin_popcountll(prog_data.inputs_read);
+    } else { /* NX_AIR_STAGE_FRAGMENT */
+        struct brw_fs_prog_key key;
+        memset(&key, 0, sizeof(key));
+        /* M2：单 color attachment；为 0 时 brw_emit_fb_writes 会走 use_null_rt 丢弃所有像素输出。 */
+        key.nr_color_regions = 1;
+        struct brw_fs_prog_data prog_data;
+        memset(&prog_data, 0, sizeof(prog_data));
+
+        struct brw_compile_fs_params params;
+        memset(&params, 0, sizeof(params));
+        params.base.mem_ctx = c.mem_ctx;
+        params.base.nir = nir;
+        params.base.key = &key.base;
+        params.base.prog_data = &prog_data.base;
+        params.base.error_str = errbuf;
+        params.max_polygons = 1;
+
+        assembly = brw_compile(c.compiler, &params.base);
+        stage_prog_data = &prog_data.base;
+        if (!assembly) {
+            if (err && errlen)
+                snprintf(err, errlen, "nx_compile: brw_compile(fs) failed: %s",
+                         errbuf[0] ? errbuf : "(no message)");
+            return -EINVAL;
+        }
+        dump_nir(nir, ".lowered");
+
+        out->simd = prog_data.dispatch_16 ? 16 : prog_data.dispatch_32 ? 32 : 8;
+        out->dispatch_width = out->simd;
+        out->slm_size = prog_data.base.total_shared;
+        nx_ps_meta &ps = out->ps;
+        ps.dispatch_8 = prog_data.dispatch_8;
+        ps.dispatch_16 = prog_data.dispatch_16;
+        ps.dispatch_32 = prog_data.dispatch_32;
+        ps.dispatch_multi = prog_data.dispatch_multi;
+        ps.grf_start_8 = prog_data.base.dispatch_grf_start_reg;
+        ps.grf_start_16 = prog_data.dispatch_grf_start_reg_16;
+        ps.grf_start_32 = prog_data.dispatch_grf_start_reg_32;
+        ps.prog_offset_8 = 0;
+        ps.prog_offset_16 = prog_data.prog_offset_16;
+        ps.prog_offset_32 = prog_data.prog_offset_32;
+        ps.num_varying_inputs = prog_data.num_varying_inputs;
+        ps.flat_inputs = prog_data.flat_inputs;
+        ps.uses_vmask = prog_data.uses_vmask;
+        ps.uses_omask = prog_data.uses_omask;
+        ps.computed_depth_mode = prog_data.computed_depth_mode;
+        ps.computed_stencil = prog_data.computed_stencil;
+        ps.persample_dispatch = prog_data.persample_dispatch;
+        ps.uses_pos_offset = prog_data.uses_pos_offset;
+        ps.uses_src_depth = prog_data.uses_src_depth;
+        ps.uses_src_w = prog_data.uses_src_w;
+        ps.uses_kill = prog_data.uses_kill;
+        ps.pulls_bary = prog_data.pulls_bary;
+        ps.barycentric_interp_modes = prog_data.barycentric_interp_modes;
+        ps.max_threads_per_psd_minus1 = c.devinfo.max_threads_per_psd - 1;
     }
 
-    dump_nir(nir, ".lowered");
-
-    const unsigned program_size = prog_data.base.program_size;
+    const unsigned program_size = stage_prog_data->program_size;
     if (program_size == 0 || (program_size & 3)) {
         if (err && errlen) snprintf(err, errlen, "nx_compile: invalid program_size %u", program_size);
         return -EIO;
@@ -413,24 +549,7 @@ extern "C" int nx_compile(nx_air_stage stage, const nx_devinfo *dev, struct nir_
     }
     memcpy(out->code, assembly, program_size);
     out->size = program_size;
-
-    const struct intel_cs_dispatch_info dispatch =
-        brw_cs_get_dispatch_info(&c.devinfo, &prog_data, NULL);
-    out->simd = dispatch.simd_size;
-    out->dispatch_width = dispatch.simd_size;
-    out->threads = dispatch.threads;
-    out->right_mask = dispatch.right_mask;
-    out->reg_count = prog_data.base.grf_used;
-    out->slm_size = prog_data.base.total_shared;
-    out->surface_count = 0;
-    out->sampler_count = prog_data.uses_sampler ? 1 : 0;
-    out->push_count = (prog_data.base.push_sizes[0] + prog_data.base.push_sizes[1] +
-                       prog_data.base.push_sizes[2] + prog_data.base.push_sizes[3]) / 4;
-    for (unsigned i = 0; i < 3; i++)
-        out->local_size[i] = prog_data.local_size[i];
-    out->max_threads = c.devinfo.max_cs_threads * c.devinfo.subslice_total;
-    out->generate_local_id = prog_data.generate_local_id;
-    out->walk_order = (uint32_t)prog_data.walk_order;
+    out->reg_count = stage_prog_data->grf_used;
 
     dump_asm(out);
     return 0;

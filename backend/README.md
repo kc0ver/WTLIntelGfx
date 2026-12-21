@@ -11,6 +11,9 @@
 
 - `nx_device_open(node, err, errlen)`：`node` 为 `NULL` 时用 `/dev/dri/renderD128`。
 - `nx_bo_alloc(d, size, err, errlen)` / `nx_bo_free(d, bo)` / `nx_bo_map(bo)` / `nx_bo_gpu_addr(bo)` / `nx_bo_size(bo)`。
+- `nx_bo_import_host(d, addr, size, err, errlen)`（M2）：把调用进程一段**页对齐、页大小整数倍**的用户内存直接包成 BO
+  （`I915_GEM_USERPTR`，`flags=0`；XNU shim 上 `I915_USERPTR_UNSYNCHRONIZED` 返回 `ENOTSUPP`）。
+  典型用法是 IOSurface 的页：GPU 写入后 CPU / WindowServer 直接可见，释放时不会 munmap 调用方的页。
 - `nx_submit_exec(d, &nx_submit{ cmd, cmd_dwords, bos, n_bos, ring }, err, errlen)`：**提交并等待完成**（第一版同步）。
   之后 M3 再加 fence：`out_fence_fd` + `nx_sync_wait`。
 - 错误：返回 `0` 或负 `-errno`。
@@ -23,7 +26,8 @@ Linux 的 `i915_gem_exec_object2` 数组就是这个顺序；XNU 侧沿用 i915 
 ## softpin（唯一提交路径）
 
 - `nx_bo_alloc` 时后端从自己的 ppGTT VA 池分一个 48-bit 地址（页对齐、互不重叠、不复用已释放地址，直到设备关闭），`nx_bo_gpu_addr()` 返回它并且**不再变化**。
-- `nx_submit_exec` 用 `EXEC_OBJECT_PINNED | EXEC_OBJECT_SUPPORTS_48B_ADDRESS`（被写的对象再加 `EXEC_OBJECT_WRITE`；v1 接口里还没暴露 write 标记，M0 后半段补），
+- `nx_submit_exec` 用 `EXEC_OBJECT_PINNED | EXEC_OBJECT_SUPPORTS_48B_ADDRESS`（**除末尾 batch 外都再加 `EXEC_OBJECT_WRITE`**，
+  保证 GPU 写入刷新到 LLC/系统内存，IOSurface 零拷贝读回可见），
   `eb.flags = engine | I915_EXEC_NO_RELOC`，`eb.rsvd1 = ctx_id`。
 - batch 必须放在 `bos[]` 的最后一项（i915 的约定）；`cmd_dwords` 是 batch 的 dword 数。
 - `nx_ring` → 引擎位：`RENDER`/`COMPUTE` → Render（`1<<0`，GPGPU 走 render 引擎），`COPY` → BLT（`3<<0`）。
