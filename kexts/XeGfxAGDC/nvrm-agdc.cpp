@@ -287,16 +287,35 @@ static void nvdaAgdcDropFB(void) { if (gAgdcFBRef) { gAgdcFBRef->release(); gAgd
 static void nvdaAgdcTargets(IOService **pci, IOService **fb)
 {
     *pci = nullptr; *fb = nullptr;
+    /* copyMatchingService() 只返回任意一个 IONDRVFramebuffer：机器上同时存在 Intel GPU 的
+     * framebuffer 和固件/UEFI 的 .Display_boot 时，拿到后者就找不到 IOPCIDevice 祖先，
+     * 直接放弃并让 gAgdcState 停在 -1。这里遍历全部匹配项，取第一个祖先是 IOPCIDevice
+     * 且（XeGfx 下）vendor-id 正确的 framebuffer。 */
     OSDictionary *m = IOService::serviceMatching(AGDC_FB_CLASS); if (!m) return;
-    IOService *f = IOService::copyMatchingService(m); m->release(); if (!f) return;
-    IOService *p = f->getProvider(); int hops = 0;
-    while (p && !p->metaCast("IOPCIDevice") && hops++ < 8) p = p->getProvider();
-    if (!p || !p->metaCast("IOPCIDevice")) { f->release(); return; }
+    OSIterator *it = IOService::getMatchingServices(m); m->release(); if (!it) return;
+    IOService *hit = nullptr, *hitPci = nullptr;
+    unsigned seen = 0, noPci = 0, wrongVendor = 0;
+    OSObject *o;
+    while ((o = it->getNextObject())) {
+        IOService *f = OSDynamicCast(IOService, o); if (!f) continue;
+        seen++;
+        IOService *p = f->getProvider(); int hops = 0;
+        while (p && !p->metaCast("IOPCIDevice") && hops++ < 8) p = p->getProvider();
+        if (!p || !p->metaCast("IOPCIDevice")) { noPci++; continue; }
 #ifdef NMX_XEGFX
-    { OSData *v = OSDynamicCast(OSData, p->getProperty("vendor-id"));
-      if (!v || v->getLength() < 2 || *(const uint16_t *)v->getBytesNoCopy() != AGDC_VENDOR_ID) { f->release(); return; } }
+        { OSData *v = OSDynamicCast(OSData, p->getProperty("vendor-id"));
+          if (!v || v->getLength() < 2 || *(const uint16_t *)v->getBytesNoCopy() != AGDC_VENDOR_ID) { wrongVendor++; continue; } }
 #endif
-    gAgdcFBRef = f; *fb = f; *pci = p;
+        f->retain(); hit = f; hitPci = p; break;
+    }
+    it->release();
+    if (!hit) {
+        FBLOG("AGDC targets: no usable framebuffer (seen %u, without PCI parent %u, wrong vendor %u)", seen, noPci, wrongVendor);
+        return;
+    }
+    FBLOG("AGDC targets: framebuffer id %#llx under PCI device %s (seen %u, skipped %u)",
+          hit->getRegistryEntryID(), hitPci->getName(), seen, noPci + wrongVendor);
+    gAgdcFBRef = hit; *fb = hit; *pci = hitPci;
 }
 
 static int gAgdcScanLogged = 0;
