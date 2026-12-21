@@ -102,7 +102,23 @@ NX_TEST_PLUGIN=$PWD/out/metal/NXMTLDriver ./out/m2_triangle
 - 坐标系：`flip_y = 1` 时 `SF_CLIP_VIEWPORT.m11 = -h/2`（Metal NDC +Y 向上）。
 - clear 实现：按 clear color 生成 MSL → 系统 Metal 编译器 → AIR → Xe，走一次全屏三角形 draw。
 
-## 6. 环境备忘
+## 6. AGDC kext 重建须知（重要）
+
+仓库里的 `kexts/XeGfxAGDC/` 是**未打本地补丁的基线**；系统里已装的 `XeGfxAGDC.kext` 等于
+基线 + `/Users/xiake/Desktop/xegfx/research/cnk/gpu/patches/wtlintelgfx/` 里三个补丁的 XeGfxAGDC 部分：
+
+- `0001-local-zero-copy-intel-flip-…patch`（`nvrm-agdc.cpp`）
+- `0008-local-agdc-k5-bgra-and-colour-stages.patch`（`nvrm-agdc-k5.h` + `nvrm-agdc.cpp`）
+- `0016-local-agdc-planescaler-bgra-and-nvmtl-live-telemetry.patch`（`nvrm-agdc-k5.h`）
+
+只编仓库基线会**丢掉 K5 BGRA(0x10001) / colour stages(1/2/4)** 等能力（`arm-gpu.sh` 会写
+`debug.xegfx_agdc_k5_bgra=1 debug.xegfx_agdc_k5_colour=1`），CoreDisplay 会退回每帧一次全屏 GPUPass。
+正确做法：`git apply -p1 --include='kexts/XeGfxAGDC/*' <patch>`（三个补丁按 0001 → 0008 → 0016 顺序），
+再叠上本仓库 `nvdaAgdcTargets()` 的遍历修复，然后按 §7 的参数编译。校验方式：
+`comm -23 <(strings -a 已装二进制 | sort -u) <(strings -a 新二进制 | sort -u)` 里不应再出现
+`xegfx_agdc_k5_bgra` / `xegfx_agdc_k5_colour` / `xegfxagdcnobgra` 等特性字符串。
+
+## 7. 环境备忘
 
 - `/tmp` 依赖（重启会丢）：Mesa 26.2.5 源码 + `/tmp/mesa-build` 静态库、`/tmp/nx-py312`（meson/ninja/mako/pyyaml）、
   `/tmp/nx-pybin/python3`；下载走代理 `http://127.0.0.1:7897`；重建用 `native/metal/build-mesa-macos.sh`。
