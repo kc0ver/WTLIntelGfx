@@ -284,31 +284,51 @@ static void nvdaAgdcDropTable(void)
     if (n) snprintf(gAgdcFBMap, sizeof gAgdcFBMap, "released (the last table had %u slot(s))", n);
 }
 static void nvdaAgdcDropFB(void) { if (gAgdcFBRef) { gAgdcFBRef->release(); gAgdcFBRef = nullptr; } nvdaAgdcDropTable(); }
+/* 本地补丁 0001 把 AGDC_FB_CLASS 改成 "XeGfxIntelFramebuffer"，但这台机器上 XeGfxIntelFB 发布的
+ * framebuffer 类名是 "IONDRVFramebuffer"（ioreg 里根本没有 XeGfxIntelFramebuffer 服务），
+ * 只按 AGDC_FB_CLASS 匹配会一个节点都找不到，gAgdcState 就停在 -1。两个类都试，并保留
+ * 「祖先必须是 IOPCIDevice 且（XeGfx 下）vendor-id 正确」的过滤。 */
+static unsigned nvdaAgdcFBClassCount(void)
+{
+#ifdef NMX_XEGFX
+    return 2;
+#else
+    return 1;
+#endif
+}
+static const char *nvdaAgdcFBClass(unsigned i)
+{
+#ifdef NMX_XEGFX
+    return i == 0 ? AGDC_FB_CLASS : "IONDRVFramebuffer";
+#else
+    return AGDC_FB_CLASS;
+#endif
+}
+
 static void nvdaAgdcTargets(IOService **pci, IOService **fb)
 {
     *pci = nullptr; *fb = nullptr;
-    /* copyMatchingService() 只返回任意一个 IONDRVFramebuffer：机器上同时存在 Intel GPU 的
-     * framebuffer 和固件/UEFI 的 .Display_boot 时，拿到后者就找不到 IOPCIDevice 祖先，
-     * 直接放弃并让 gAgdcState 停在 -1。这里遍历全部匹配项，取第一个祖先是 IOPCIDevice
-     * 且（XeGfx 下）vendor-id 正确的 framebuffer。 */
-    OSDictionary *m = IOService::serviceMatching(AGDC_FB_CLASS); if (!m) return;
-    OSIterator *it = IOService::getMatchingServices(m); m->release(); if (!it) return;
     IOService *hit = nullptr, *hitPci = nullptr;
     unsigned seen = 0, noPci = 0, wrongVendor = 0;
-    OSObject *o;
-    while ((o = it->getNextObject())) {
-        IOService *f = OSDynamicCast(IOService, o); if (!f) continue;
-        seen++;
-        IOService *p = f->getProvider(); int hops = 0;
-        while (p && !p->metaCast("IOPCIDevice") && hops++ < 8) p = p->getProvider();
-        if (!p || !p->metaCast("IOPCIDevice")) { noPci++; continue; }
+    for (unsigned ci = 0; ci < nvdaAgdcFBClassCount() && !hit; ci++) {
+        const char *cls = nvdaAgdcFBClass(ci);
+        OSDictionary *m = IOService::serviceMatching(cls); if (!m) continue;
+        OSIterator *it = IOService::getMatchingServices(m); m->release(); if (!it) continue;
+        OSObject *o;
+        while ((o = it->getNextObject())) {
+            IOService *f = OSDynamicCast(IOService, o); if (!f) continue;
+            seen++;
+            IOService *p = f->getProvider(); int hops = 0;
+            while (p && !p->metaCast("IOPCIDevice") && hops++ < 8) p = p->getProvider();
+            if (!p || !p->metaCast("IOPCIDevice")) { noPci++; continue; }
 #ifdef NMX_XEGFX
-        { OSData *v = OSDynamicCast(OSData, p->getProperty("vendor-id"));
-          if (!v || v->getLength() < 2 || *(const uint16_t *)v->getBytesNoCopy() != AGDC_VENDOR_ID) { wrongVendor++; continue; } }
+            { OSData *v = OSDynamicCast(OSData, p->getProperty("vendor-id"));
+              if (!v || v->getLength() < 2 || *(const uint16_t *)v->getBytesNoCopy() != AGDC_VENDOR_ID) { wrongVendor++; continue; } }
 #endif
-        f->retain(); hit = f; hitPci = p; break;
+            f->retain(); hit = f; hitPci = p; break;
+        }
+        it->release();
     }
-    it->release();
     if (!hit) {
         FBLOG("AGDC targets: no usable framebuffer (seen %u, without PCI parent %u, wrong vendor %u)", seen, noPci, wrongVendor);
         return;
@@ -324,25 +344,28 @@ static void nvdaAgdcScan(IOService *pci)
 {
     nvdaAgdcDropTable(); gAgdcScanLogged = 0;
     IOService *tab[kAgdcMaxFB] = {}; unsigned seen = 0, noidx = 0, range = 0, dup = 0, other = 0, hole = 0;
-    OSDictionary *m = IOService::serviceMatching(AGDC_FB_CLASS);
-    OSIterator *it = m ? IOService::getMatchingServices(m) : nullptr; OSSafeReleaseNULL(m);
-    if (!it) { snprintf(gAgdcFBMap, sizeof gAgdcFBMap, "n=0 (no iterator: the earlier one-head reply)"); FBLOG("AGDC: slot table %s", gAgdcFBMap); return; }
-    OSObject *o;
-    while (seen < 16 && (o = it->getNextObject())) {
-        seen++;
-        IOService *f = OSDynamicCast(IOService, o); if (!f) continue;
-        unsigned long long rid = f->getRegistryEntryID();
-        IOService *p = f->getProvider(); int hops = 0;
-        while (p && !p->metaCast("IOPCIDevice") && hops++ < 8) p = p->getProvider();
-        if (p != pci) { other++; SCANLOG("framebuffer id %#llx is under another PCI device: not ours to report", rid); continue; }
-        OSObject *io = f->copyProperty("IOFBDependentIndex"); OSNumber *num = OSDynamicCast(OSNumber, io);
-        long long ix = num ? (long long)num->unsigned32BitValue() : -1; OSSafeReleaseNULL(io);
-        if (ix < 0) { noidx++; SCANLOG("framebuffer id %#llx has no IOFBDependentIndex number: left out", rid); continue; }
-        if (ix >= kAgdcMaxFB) { range++; SCANLOG("framebuffer id %#llx IOFBDependentIndex %lld >= %d: left out", rid, ix, (int)kAgdcMaxFB); continue; }
-        if (tab[ix]) { dup++; SCANLOG("IOFBDependentIndex %lld claimed twice: id %#llx kept, id %#llx left out", ix, (unsigned long long)tab[ix]->getRegistryEntryID(), rid); continue; }
-        f->retain(); tab[ix] = f;
+    for (unsigned ci = 0; ci < nvdaAgdcFBClassCount(); ci++) {
+        OSDictionary *m = IOService::serviceMatching(nvdaAgdcFBClass(ci));
+        OSIterator *it = m ? IOService::getMatchingServices(m) : nullptr; OSSafeReleaseNULL(m);
+        if (!it) continue;
+        OSObject *o;
+        while (seen < 16 && (o = it->getNextObject())) {
+            seen++;
+            IOService *f = OSDynamicCast(IOService, o); if (!f) continue;
+            unsigned long long rid = f->getRegistryEntryID();
+            IOService *p = f->getProvider(); int hops = 0;
+            while (p && !p->metaCast("IOPCIDevice") && hops++ < 8) p = p->getProvider();
+            if (p != pci) { other++; SCANLOG("framebuffer id %#llx is under another PCI device: not ours to report", rid); continue; }
+            OSObject *io = f->copyProperty("IOFBDependentIndex"); OSNumber *num = OSDynamicCast(OSNumber, io);
+            long long ix = num ? (long long)num->unsigned32BitValue() : -1; OSSafeReleaseNULL(io);
+            if (ix < 0) { noidx++; SCANLOG("framebuffer id %#llx has no IOFBDependentIndex number: left out", rid); continue; }
+            if (ix >= kAgdcMaxFB) { range++; SCANLOG("framebuffer id %#llx IOFBDependentIndex %lld >= %d: left out", rid, ix, (int)kAgdcMaxFB); continue; }
+            if (tab[ix]) { dup++; SCANLOG("IOFBDependentIndex %lld claimed twice: id %#llx kept, id %#llx left out", ix, (unsigned long long)tab[ix]->getRegistryEntryID(), rid); continue; }
+            f->retain(); tab[ix] = f;
+        }
+        it->release();
     }
-    it->release();
+    if (seen == 0) { snprintf(gAgdcFBMap, sizeof gAgdcFBMap, "n=0 (no framebuffer node matched)"); FBLOG("AGDC: slot table %s", gAgdcFBMap); return; }
     unsigned n = 0; while (n < kAgdcMaxFB && tab[n]) n++;
     for (unsigned i = n; i < kAgdcMaxFB; i++) if (tab[i]) {
         hole++; SCANLOG("slot %u (id %#llx) sits beyond a hole at slot %u: left out", i, (unsigned long long)tab[i]->getRegistryEntryID(), n);
