@@ -13,10 +13,22 @@
 
 ## M1 — macOS：Metal 插件 compute
 
-| 用例 | 做什么 | 通过标准 |
-|---|---|---|
-| `m1_device` | 系统枚举 Metal 设备 | `NXDevice` 出现（name `Intel Arc 130T (NativeXe)`） |
-| `m1_metal_compute` | `MTLComputeCommandEncoder` 跑 `m0_compute_fill` 的同一个 shader，`MTLBuffer` 读回；进程内加载：改 `mtlprobe.m` 为 `NX_TEST_PLUGIN=<bundle>`：`dlopen` → `[[NXDevice alloc] initWithAcceleratorPort:]`（`NMXAccel`） | 逐字节一致；`NX_LOG=info` 可见一次提交的 BO 与 fence；不装 `/Library/GPUBundles` 也能跑 |
+| 用例 | 做什么 | 通过标准 | 工具 |
+|---|---|---|---|
+| `m1_compile_air` | CPU 侧把 `.metallib` 的 compute 入口点走完 AIR→NIR→Xe-LPG | **CPU 验证通过（2026-12-21，macOS 26）**：系统 `CoreImage/default.metallib` 的 `convert_rgb8_to_rgba8_buffer` 输出 `COMPILED ... size=1376 simd=16 threads=4 grf=128 slm=0`；`convert_rgb8_to_rgba8_texture` 输出 `size=2592` | `$NX_OUT/m1_compile_air <metallib> [function]` |
+| `m1_backend_submit` | `backend/xnu-i915` 打开 render node、softpin 提交 `MI_STORE_DWORD_IMM` 并 `GEM_WAIT` 读回 | **PASS（2026-12-21，0x7D51 真机，见 [m1-run.md](../docs/native/m1-run.md)）**：`readback: 0x4e580001 ok`、`submit_wait: ok`，退出码 0 | `$NX_OUT/m1_backend_submit`（构建见下） |
+| `m1_device` | 系统枚举 Metal 设备 | **PASS（2026-12-21，0x7D51 真机，见 [m1-run.md](../docs/native/m1-run.md)）**：`Metal devices: 1`、`Intel Arc 130T (NativeXe) \| registryID 0x7d51 \| lowPower 0 \| headless 0`、`m1_device: PASS`；需先装入切换后的 `XeGfxAccel`（`tools/nx/install-m1-plugin.sh` + 重启 + `arm-gpu.sh --no-ws`） | `$NX_OUT/m1_metal_compute`（不设 `NX_TEST_PLUGIN`） |
+| `m1_metal_compute` | `MTLComputeCommandEncoder` 跑同一个 fill shader，`MTLBuffer` 读回；可走系统 `MTLCopyAllDevices`，也可进程内 `dlopen(NXMTLDriver)` → `[[NXDevice alloc] initWithAcceleratorPort:]`（`NMXAccel`） | **PASS（2026-12-21，0x7D51 真机）**：系统级（不设 `NX_TEST_PLUGIN`）与进程内两种模式均 `0 of 1024 wrong`、`m1_metal_compute: PASS`；`NX_LOG=info` 可见 BO 列表与 `GEM_WAIT`；连续 3 次通过 | `$NX_OUT/m1_metal_compute`（系统级）；`NX_TEST_PLUGIN=$NX_OUT/metal/NXMTLDriver NX_LOG=info $NX_OUT/m1_metal_compute`（进程内）；可选 `NX_TEST_METALLIB=<file.metallib>` |
+
+M1 构建（先按 `docs/native/dependencies.md` 建好 Mesa 静态库）：
+
+```bash
+NX_OUT=/tmp/NativeXe-build bash tests/build_m1.sh
+$NX_OUT/m1_compile_air /System/Library/Frameworks/CoreImage.framework/Versions/A/Resources/default.metallib convert_rgb8_to_rgba8_buffer
+# 以下两条需要管理员权限加载 XeGfx 内核栈（/dev/dri/renderD128 + NMXAccel）
+$NX_OUT/m1_backend_submit
+$NX_OUT/m1_metal_compute   # 系统级；进程内加 NX_TEST_PLUGIN=$NX_OUT/metal/NXMTLDriver
+```
 
 ## M2 — 上屏
 
@@ -43,4 +55,4 @@
 - 每个用例都接受 `NX_LOG=info,plan,cmd`、`NX_DUMP=<dir>` 输出中间结果（NIR、命令流）。
 - 结果以读回 buffer / 像素为准，不看“看起来正常”。
 - 用例失败时写清楚：哪一层（编译 / 打包 / 提交 / 结果）、哪个 BO、期望值 vs 实际值。
-- `m0_*` 在 Linux 用 i915；M1 起的 `m*_*` 在 macOS 26 / `8086:7D51` 真机上跑，同步语义先按“提交即等待 + 写 IOSurface 的 command buffer commit 时等待完成”。
+- `m0_*` 在 Linux 用 i915；M1 起的 `m*_*` 在 macOS 26 / `8086:7D51` 真机上跑，同步语义先按“提交即等待 + 写 IOSurface 的 command buffer commit 时等待完成”。`m1_compile_air` 是纯 CPU 用例，可在加载内核栈之前运行；`m1_backend_submit` / `m1_metal_compute` 需要已加载 XeGfx（未加载时分别报 `/dev/dri` 不存在 / `no NMXAccel service`）。系统级 `m1_metal_compute` 需要已执行 `tools/nx/install-m1-plugin.sh` 并重启 + `arm-gpu.sh --no-ws`；进程内模式只需 `/dev/dri/renderD128` 与 `NMXAccel` 服务。

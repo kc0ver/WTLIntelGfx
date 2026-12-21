@@ -1,26 +1,43 @@
 // SPDX-License-Identifier: BSD-2-Clause
-// NativeXe — NXCommandQueue（骨架）。
+// NativeXe — NXCommandQueue（M1：单队列、同步提交）。
 
 #import "NXMetal.h"
 
-@interface NXCommandQueue ()
-@property (readwrite, strong) id<MTLDevice> device;
-@end
-
 @implementation NXCommandQueue
 
-- (id<MTLCommandBuffer>)commandBuffer {
-    // TODO(M1): 把 device 与后端句柄传进 NXCommandBuffer。
-    return [NXCommandBuffer new];
+- (id<MTLDevice>)device { return _device; }
+- (NSString *)label { return _label; }
+- (void)setLabel:(NSString *)label { _label = [label copy]; }
+
+- (id<MTLCommandBuffer>)commandBuffer
+{
+    NXCommandBuffer *cb = [NXCommandBuffer new];
+    cb->_queue = self;
+    cb->_device = _device;
+    cb->_encoders = [NSMutableArray new];
+    cb->_status = MTLCommandBufferStatusNotEnqueued;
+    cb->_retainedReferences = YES;
+    return cb;
 }
 
-- (id<MTLCommandBuffer>)commandBufferWithUnretainedReferences {
-    return [self commandBuffer];
+- (id<MTLCommandBuffer>)commandBufferWithDescriptor:(MTLCommandBufferDescriptor *)descriptor
+{
+    NXCommandBuffer *cb = (NXCommandBuffer *)[self commandBuffer];
+    if (descriptor) {
+        cb->_retainedReferences = descriptor.retainedReferences;
+    }
+    return cb;
 }
 
-- (void)insertDebugCaptureBoundary {
+- (id<MTLCommandBuffer>)commandBufferWithUnretainedReferences
+{
+    NXCommandBuffer *cb = (NXCommandBuffer *)[self commandBuffer];
+    cb->_retainedReferences = NO;
+    return cb;
 }
 
-// TODO(M1): MTLCommandQueue 其余必需方法。
+- (void)insertDebugCaptureBoundary
+{
+}
 
 @end

@@ -1,54 +1,511 @@
 // SPDX-License-Identifier: BSD-2-Clause
-// NativeXe — NXDevice：Metal 设备插件入口（骨架，M1 实现）。
-//
-// 加载方式沿用上游 plugin/ 的做法（只读参考，不照抄 Vulkan 部分）：
-//   - 产物是一个 bundle（NXMTLDriver），安装到 /Library/GPUBundles/ 下；
-//   - macOS 通过 -initWithAcceleratorPort: 创建 NXDevice；
-//   - accelerator port 交给 backend/xnu-i915（经 XeGfxAccel 的 IOKit user client 走 ioctl）。
+// NativeXe — NXDevice / NXLibrary / NXFunction / NXComputePipelineState（M1 compute）。
 
 #import "NXMetal.h"
+
 #import <IOKit/IOKitLib.h>
 #import <os/log.h>
+#include <objc/message.h>
+#include <objc/runtime.h>
 
-#include "nx_backend.h"
+#include <errno.h>
+#include <stdarg.h>
+#include <stdint.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
 
-@implementation NXDevice {
-    nx_device *_dev;   // backend/xnu-i915 的句柄；NULL = 未打开（M1 之前一直是 NULL）
+int nx_log_enabled(void)
+{
+    static int cached = -1;
+    if (cached < 0) {
+        const char *v = getenv("NX_LOG");
+        cached = (v && *v && strcmp(v, "0") != 0) ? 1 : 0;
+    }
+    return cached;
 }
 
-+ (void)load {
+void nx_log_msg(const char *fmt, ...)
+{
+    if (!nx_log_enabled())
+        return;
+    va_list ap;
+    va_start(ap, fmt);
+    fprintf(stderr, "NativeXe: ");
+    vfprintf(stderr, fmt, ap);
+    fputc('\n', stderr);
+    va_end(ap);
+}
+
+id nx_fail(NSError **out, NSString *msg)
+{
+    nx_log_msg("error: %s", msg.UTF8String ?: "?");
+    if (out)
+        *out = nx_make_error(msg);
+    return nil;
+}
+
+@implementation NXDevice
+
++ (void)load
+{
     os_log(OS_LOG_DEFAULT, "NativeXe: NXDevice +load (pid %d)", getpid());
 }
 
-- (instancetype)initWithAcceleratorPort:(mach_port_t)port {
+- (instancetype)initWithAcceleratorPort:(mach_port_t)port
+{
     self = [super initWithAcceleratorPort:port];
     if (!self)
         return nil;
+    _accelPort = port;
+    nx_devinfo_init_arc130t(&_devinfo);
 
-    // TODO(M1): 把 port 交给 backend/xnu-i915，打开 nx_device：
-    //   char err[256];
-    //   _dev = nx_device_open(NULL, err, sizeof err);
-    // 在那之前一切 Metal 操作都因为没有后端而失败。
-    _dev = NULL;
+    char err[256] = {};
+    _dev = nx_device_open(NULL, err, sizeof(err));
+    if (!_dev) {
+        nx_log_msg("initWithAcceleratorPort: backend open failed: %s", err);
+        return nil;
+    }
+    nx_log_msg("device ready: Intel Arc 130T (NativeXe), chipset 0x%04x", 0x7d51);
     return self;
 }
 
-- (NSString *)name {
-    return @"Intel Arc 130T (NativeXe)";
+- (void)dealloc
+{
+    if (_dev)
+        nx_device_close(_dev);
+    _dev = NULL;
 }
 
-// TODO(M1): MTLDevice 的其余必需方法。先只做 compute 需要的：
-//   -newBufferWithLength:options:
-//   -newLibraryWithData:error:
-//   -newComputePipelineStateWithFunction:error:
-//   -newRenderPipelineStateWithDescriptor:error:      (M2)
-//   -newTextureWithDescriptor:                         (M2)
-//   -newSamplerStateWithDescriptor:                    (M3)
+- (NSString *)name { return @"Intel Arc 130T (NativeXe)"; }
+- (uint64_t)registryID { return 0x7d51; }
+- (BOOL)isLowPower { return NO; }
+- (BOOL)isHeadless { return NO; }
+- (BOOL)hasUnifiedMemory { return YES; }
+- (uint64_t)recommendedMaxWorkingSetSize { return (uint64_t)8 << 30; }
+- (NSUInteger)maxBufferLength { return (NSUInteger)1 << 32; }
+- (MTLSize)maxThreadsPerThreadgroup { return MTLSizeMake(1024, 1024, 64); }
+- (MTLReadWriteTextureTier)readWriteTextureSupport { return MTLReadWriteTextureTier1; }
+- (MTLArgumentBuffersTier)argumentBuffersSupport { return MTLArgumentBuffersTier1; }
+- (BOOL)isDepth24Stencil8PixelFormatSupported { return YES; }
+- (BOOL)isRemovable { return NO; }
 
-- (id<MTLCommandQueue>)newCommandQueue {
+- (BOOL)supportsFamily:(MTLGPUFamily)gpuFamily
+{
+    switch (gpuFamily) {
+    case MTLGPUFamilyCommon1:
+    case MTLGPUFamilyCommon2:
+    case MTLGPUFamilyCommon3:
+    case MTLGPUFamilyMac2:
+        return YES;
+    default:
+        return NO;
+    }
+}
+
+- (BOOL)supportsFeatureSet:(MTLFeatureSet)featureSet
+{
+    return featureSet <= MTLFeatureSet_macOS_GPUFamily1_v4;
+}
+
+- (id<MTLCommandQueue>)newCommandQueue
+{
     NXCommandQueue *q = [NXCommandQueue new];
-    q.device = self;
+    q->_device = self;
     return q;
 }
+
+- (id<MTLCommandQueue>)newCommandQueueWithMaxCommandBufferCount:(NSUInteger)maxCount
+{
+    (void)maxCount;
+    return [self newCommandQueue];
+}
+
+- (id<MTLCommandQueue>)newCommandQueueWithDescriptor:(MTLCommandQueueDescriptor *)descriptor
+{
+    (void)descriptor;
+    return [self newCommandQueue];
+}
+
+- (id<MTLBuffer>)newBufferWithLength:(NSUInteger)length options:(MTLResourceOptions)options
+{
+    if (!_dev || length == 0)
+        return nil;
+    return [[NXBuffer alloc] initWithDevice:self length:length options:options];
+}
+
+- (id<MTLBuffer>)newBufferWithBytes:(const void *)pointer length:(NSUInteger)length
+                            options:(MTLResourceOptions)options
+{
+    id<MTLBuffer> b = [self newBufferWithLength:length options:options];
+    if (b && pointer)
+        memcpy([b contents], pointer, length);
+    return b;
+}
+
+- (id<MTLBuffer>)newBufferWithBytesNoCopy:(void *)pointer length:(NSUInteger)length
+                                  options:(MTLResourceOptions)options
+                              deallocator:(void (^)(void *, NSUInteger))deallocator
+{
+    // M1 先拷贝一份（不共享调用方页）；deallocator 暂不调用。
+    (void)deallocator;
+    return [self newBufferWithBytes:pointer length:length options:options];
+}
+
+- (id<MTLLibrary>)nx_newLibraryWithData:(NSData *)bytes error:(NSError **)err
+{
+    if (!bytes || bytes.length < 4)
+        return nx_fail(err, @"NativeXe: empty metallib");
+    char e[512] = {};
+    nx_air_module *m = nx_air_parse(bytes.bytes, bytes.length, e, sizeof(e));
+    if (!m)
+        return nx_fail(err, [NSString stringWithFormat:@"NativeXe: AIR parse failed: %s", e]);
+    NXLibrary *lib = [NXLibrary new];
+    lib->_device = self;
+    lib->_module = m;
+    lib->_data = [bytes copy];
+    nx_log_msg("library: %zu functions from %lu bytes", nx_air_function_count(m),
+               (unsigned long)bytes.length);
+    return lib;
+}
+
+- (id<MTLLibrary>)newLibraryWithData:(dispatch_data_t)data error:(NSError **)err
+{
+    NSData *bytes = [NSData dataWithData:(NSData *)data];
+    return [self nx_newLibraryWithData:bytes error:err];
+}
+
+- (id<MTLLibrary>)newLibraryWithURL:(NSURL *)url error:(NSError **)err
+{
+    NSData *bytes = url.isFileURL ? [NSData dataWithContentsOfURL:url]
+                                  : [NSData dataWithContentsOfFile:url.path];
+    if (!bytes)
+        return nx_fail(err, [NSString stringWithFormat:@"NativeXe: cannot read %@", url]);
+    return [self nx_newLibraryWithData:bytes error:err];
+}
+
+- (id<MTLLibrary>)newLibraryWithFile:(NSString *)filepath error:(NSError **)err
+{
+    NSData *bytes = [NSData dataWithContentsOfFile:filepath];
+    if (!bytes)
+        return nx_fail(err, [NSString stringWithFormat:@"NativeXe: cannot read %@", filepath]);
+    return [self nx_newLibraryWithData:bytes error:err];
+}
+
+- (id<MTLLibrary>)newLibraryWithSource:(NSString *)source options:(MTLCompileOptions *)options
+                                 error:(NSError **)err
+{
+    if (err)
+        *err = nil;
+    if (!source)
+        return nx_fail(err, @"NativeXe: nil source");
+    /* 用 MTLIOAccelDevice（super）的系统 Metal 编译器把 MSL 编成 MTLB 容器，
+     * 再取出 libraryDataContents 交给 AIR→NIR。与上游 plugin/NVMTLDevice.m 同法。 */
+    struct objc_super sup = { self, class_getSuperclass(object_getClass(self)) };
+    NSError *super_err = nil;
+    id apple = ((id (*)(struct objc_super *, SEL, id, id, NSError **))objc_msgSendSuper)(
+        &sup, @selector(newLibraryWithSource:options:error:), source, options, &super_err);
+    if (!apple) {
+        if (err && super_err) {
+            *err = super_err;
+            return nil;
+        }
+        return nx_fail(err, super_err ? super_err.localizedDescription
+                                      : @"NativeXe: system Metal source compiler failed");
+    }
+    SEL sel = sel_registerName("libraryDataContents");
+    if (![apple respondsToSelector:sel])
+        return nx_fail(err, @"NativeXe: compiler result has no libraryDataContents");
+    NSData *mtlb = ((id (*)(id, SEL))objc_msgSend)(apple, sel);
+    if (![mtlb isKindOfClass:[NSData class]] || mtlb.length < 4)
+        return nx_fail(err, @"NativeXe: compiler result is not a metallib");
+    return [self nx_newLibraryWithData:mtlb error:err];
+}
+
+- (void)newLibraryWithSource:(NSString *)source options:(MTLCompileOptions *)options
+           completionHandler:(MTLNewLibraryCompletionHandler)completionHandler
+{
+    NSError *e = nil;
+    id<MTLLibrary> lib = [self newLibraryWithSource:source options:options error:&e];
+    if (completionHandler) {
+        dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
+            completionHandler(lib, e);
+        });
+    }
+}
+
+- (id<MTLComputePipelineState>)newComputePipelineStateWithFunction:(id<MTLFunction>)computeFunction
+                                                              error:(NSError **)err
+{
+    if (![computeFunction isKindOfClass:[NXFunction class]])
+        return nx_fail(err, @"NativeXe: function is not from this device");
+    NXComputePipelineState *ps = [NXComputePipelineState new];
+    ps->_function = (NXFunction *)computeFunction;
+    ps->_device = self;
+    const uint32_t default_ls[3] = { 64, 1, 1 };
+    if ([ps nx_ensureCompiledForLocalSize:default_ls error:err] != 0)
+        return nil;
+    return ps;
+}
+
+- (id<MTLComputePipelineState>)newComputePipelineStateWithFunction:(id<MTLFunction>)computeFunction
+                                                             options:(MTLPipelineOption)options
+                                                          reflection:(MTLAutoreleasedComputePipelineReflection *)reflection
+                                                               error:(NSError **)err
+{
+    (void)options;
+    if (reflection)
+        *reflection = nil;
+    return [self newComputePipelineStateWithFunction:computeFunction error:err];
+}
+
+- (void)newComputePipelineStateWithFunction:(id<MTLFunction>)computeFunction
+                          completionHandler:(MTLNewComputePipelineStateCompletionHandler)completionHandler
+{
+    NSError *e = nil;
+    id<MTLComputePipelineState> ps = [self newComputePipelineStateWithFunction:computeFunction error:&e];
+    if (completionHandler) {
+        dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
+            completionHandler(ps, e);
+        });
+    }
+}
+
+- (void)newComputePipelineStateWithFunction:(id<MTLFunction>)computeFunction
+                                    options:(MTLPipelineOption)options
+                          completionHandler:(MTLNewComputePipelineStateWithReflectionCompletionHandler)completionHandler
+{
+    (void)options;
+    NSError *e = nil;
+    id<MTLComputePipelineState> ps = [self newComputePipelineStateWithFunction:computeFunction error:&e];
+    if (completionHandler) {
+        dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
+            completionHandler(ps, nil, e);
+        });
+    }
+}
+
+// ---- MTLDevice 私有 SPI：系统 Metal 编译器（_MTLGetMTLCompilerLLVMVersionForDevice）
+// 会查询这些选择器；值按 Arc 130T（Xe-LPG+）如实填写，M1 只用到编译必要的部分。 ----
+- (NSUInteger)featureProfile { return 10002; }
+- (NSUInteger)doubleFPConfig { return 0; }
+- (NSUInteger)singleFPConfig { return 0; }
+- (NSUInteger)halfFPConfig { return 0; }
+- (NSUInteger)getTimestampFrequency { return 1000000000ULL; }
+- (BOOL)metalAssertionsEnabled { return NO; }
+- (void)setMetalAssertionsEnabled:(BOOL)enabled { (void)enabled; }
+- (NSUInteger)minimumTextureBufferAlignmentForPixelFormat:(MTLPixelFormat)format { (void)format; return 256; }
+- (MTLSize)tileSizeWithTextureType:(MTLTextureType)type pixelFormat:(MTLPixelFormat)format
+                       sampleCount:(NSUInteger)samples
+{
+    (void)type; (void)format; (void)samples;
+    return MTLSizeMake(32, 32, 1);
+}
+- (MTLSize)sparseTileSizeWithTextureType:(MTLTextureType)type pixelFormat:(MTLPixelFormat)format
+                             sampleCount:(NSUInteger)samples
+{
+    (void)type; (void)format; (void)samples;
+    return MTLSizeMake(32, 32, 1);
+}
+- (MTLSize)sparseTileSizeWithTextureType:(MTLTextureType)type pixelFormat:(MTLPixelFormat)format
+                             sampleCount:(NSUInteger)samples sparsePageSize:(MTLSparsePageSize)pageSize
+{
+    (void)type; (void)format; (void)samples; (void)pageSize;
+    return MTLSizeMake(32, 32, 1);
+}
+- (BOOL)areRasterOrderGroupsSupported { return NO; }
+- (BOOL)supports32BitFloatFiltering { return YES; }
+- (uint64_t)maxTransferRate { return 0; }
+- (MTLDeviceLocation)location { return MTLDeviceLocationBuiltIn; }
+- (NSUInteger)locationNumber { return 0; }
+- (NSUInteger)resourcePatchingTypeForResourceType:(NSUInteger)type { (void)type; return 0; }
+- (void)reserveResourceIndicesForResourceType:(NSUInteger)type indices:(NSUInteger *)indices
+                                   indexCount:(NSUInteger)count
+{
+    (void)type; (void)indices; (void)count;
+}
+- (void)receive:(id)obj { (void)obj; }
+
+- (id)newDefaultLibrary { return nil; }
+- (id)newDefaultLibraryWithBundle:(NSBundle *)bundle error:(NSError **)err { (void)bundle; return nx_fail(err, @"not implemented (M1)"); }
+- (id)newTextureWithDescriptor:(MTLTextureDescriptor *)descriptor { (void)descriptor; return nil; }
+- (id)newSamplerStateWithDescriptor:(MTLSamplerDescriptor *)descriptor { (void)descriptor; return nil; }
+- (id)newRenderPipelineStateWithDescriptor:(MTLRenderPipelineDescriptor *)descriptor error:(NSError **)err { (void)descriptor; return nx_fail(err, @"render pipeline is M2"); }
+- (id)newDepthStencilStateWithDescriptor:(MTLDepthStencilDescriptor *)descriptor { (void)descriptor; return nil; }
+
+@end
+
+@implementation NXLibrary
+
+- (void)dealloc
+{
+    if (_module)
+        nx_air_module_destroy(_module);
+    _module = NULL;
+}
+
+- (NSString *)label { return _label; }
+- (void)setLabel:(NSString *)label { _label = [label copy]; }
+- (id<MTLDevice>)device { return _device; }
+- (MTLLibraryType)type { return MTLLibraryTypeExecutable; }
+- (MTLLanguageVersion)languageVersion { return MTLLanguageVersion2_4; }
+
+- (NSArray<NSString *> *)functionNames
+{
+    size_t n = nx_air_function_count(_module);
+    NSMutableArray<NSString *> *a = [NSMutableArray arrayWithCapacity:n];
+    for (size_t i = 0; i < n; i++) {
+        const char *s = nx_air_function_name(_module, i);
+        if (s)
+            [a addObject:[NSString stringWithUTF8String:s]];
+    }
+    return a;
+}
+
+- (id<MTLFunction>)newFunctionWithName:(NSString *)functionName
+{
+    if (!functionName)
+        return nil;
+    size_t n = nx_air_function_count(_module);
+    for (size_t i = 0; i < n; i++) {
+        const char *s = nx_air_function_name(_module, i);
+        if (!s || strcmp(s, functionName.UTF8String) != 0)
+            continue;
+        NXFunction *fn = [NXFunction new];
+        fn->_library = self;
+        fn->_index = i;
+        fn->_name = [functionName copy];
+        nx_air_stage st = nx_air_function_stage(_module, i);
+        fn->_type = (st == NX_AIR_STAGE_VERTEX) ? MTLFunctionTypeVertex
+                 : (st == NX_AIR_STAGE_FRAGMENT) ? MTLFunctionTypeFragment
+                                                 : MTLFunctionTypeKernel;
+        return fn;
+    }
+    return nil;
+}
+
+- (id<MTLFunction>)newFunctionWithName:(NSString *)name constantValues:(MTLFunctionConstantValues *)constantValues
+                                 error:(NSError **)err
+{
+    (void)constantValues;
+    id<MTLFunction> fn = [self newFunctionWithName:name];
+    if (!fn)
+        return nx_fail(err, [NSString stringWithFormat:@"function not found: %@", name]);
+    return fn;
+}
+
+- (void)newFunctionWithName:(NSString *)name constantValues:(MTLFunctionConstantValues *)constantValues
+          completionHandler:(void (^)(id<MTLFunction> function, NSError *error))completionHandler
+{
+    NSError *e = nil;
+    id<MTLFunction> fn = [self newFunctionWithName:name constantValues:constantValues error:&e];
+    if (completionHandler) {
+        dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
+            completionHandler(fn, e);
+        });
+    }
+}
+
+@end
+
+@implementation NXFunction
+
+- (NSString *)name { return _name; }
+- (MTLFunctionType)functionType { return _type; }
+- (NSString *)label { return _name; }
+- (id<MTLDevice>)device { return _library->_device; }
+- (NSArray *)functionConstants { return @[]; }
+- (NSUInteger)functionConstantCount { return 0; }
+
+@end
+
+@implementation NXComputePipelineState
+
+- (void)dealloc
+{
+    if (_compiled) {
+        if (_code_bo && _device && _device->_dev)
+            nx_bo_free(_device->_dev, _code_bo);
+        _code_bo = NULL;
+        _compiled = NO;
+    }
+    nx_shader_bin_destroy(&_bin);
+}
+
+- (int)nx_ensureCompiledForLocalSize:(const uint32_t *)ls error:(NSError **)err
+{
+    if (_compiled && _local_size[0] == ls[0] && _local_size[1] == ls[1] && _local_size[2] == ls[2])
+        return 0;
+    if (!_function || !_function->_library || !_function->_library->_module || !_device || !_device->_dev) {
+        nx_fail(err, @"NativeXe: pipeline has no function/device");
+        return -EINVAL;
+    }
+
+    nx_air_options o{};
+    for (int d = 0; d < 3; d++)
+        o.local_size[d] = ls[d] ? ls[d] : 1u;
+
+    const struct nir_shader_compiler_options *nir_opts = nx_compile_nir_options(NX_AIR_STAGE_KERNEL);
+    if (!nir_opts) {
+        nx_fail(err, @"NativeXe: nx_compile_nir_options failed");
+        return -ENODEV;
+    }
+    char e[512] = {};
+    struct nir_shader *nir = nx_air_to_nir_ex(_function->_library->_module, _function->_index,
+                                              nir_opts, &o, e, sizeof(e));
+    if (!nir) {
+        nx_fail(err, [NSString stringWithFormat:@"NativeXe: AIR->NIR: %s", e]);
+        return -EINVAL;
+    }
+
+    nx_shader_bin newbin{};
+    int ret = nx_compile(NX_AIR_STAGE_KERNEL, &_device->_devinfo, nir, &newbin, e, sizeof(e));
+    nx_nir_destroy(nir);
+    if (ret != 0) {
+        nx_fail(err, [NSString stringWithFormat:@"NativeXe: NIR->Xe: %s", e]);
+        return ret;
+    }
+
+    nx_bo *newbo = nx_bo_alloc(_device->_dev, newbin.size, e, sizeof(e));
+    if (!newbo) {
+        nx_shader_bin_destroy(&newbin);
+        nx_fail(err, [NSString stringWithFormat:@"NativeXe: code BO alloc: %s", e]);
+        return -ENOMEM;
+    }
+    void *p = nx_bo_map(newbo);
+    if (!p) {
+        nx_bo_free(_device->_dev, newbo);
+        nx_shader_bin_destroy(&newbin);
+        nx_fail(err, @"NativeXe: code BO map failed");
+        return -EIO;
+    }
+    memcpy(p, newbin.code, newbin.size);
+    __sync_synchronize();
+
+    if (_compiled) {
+        nx_shader_bin_destroy(&_bin);
+        if (_code_bo)
+            nx_bo_free(_device->_dev, _code_bo);
+    }
+    _bin = newbin;
+    _code_bo = newbo;
+    for (int d = 0; d < 3; d++)
+        _local_size[d] = ls[d];
+    _compiled = YES;
+    nx_log_msg("pipeline '%s': %zu bytes, simd=%u threads=%u grf=%u slm=%u ls=%ux%ux%u code_va=0x%llx",
+               _function->_name.UTF8String, _bin.size, _bin.simd, _bin.threads, _bin.reg_count,
+               _bin.slm_size, _local_size[0], _local_size[1], _local_size[2],
+               (unsigned long long)nx_bo_gpu_addr(_code_bo));
+    return 0;
+}
+
+- (NSString *)label { return _label; }
+- (void)setLabel:(NSString *)label { _label = [label copy]; }
+- (id<MTLDevice>)device { return _device; }
+- (NSUInteger)maxTotalThreadsPerThreadgroup { return _compiled && _bin.max_threads ? _bin.max_threads : 1024; }
+- (NSUInteger)threadExecutionWidth { return _compiled && _bin.simd ? _bin.simd : 16; }
+- (NSUInteger)staticThreadgroupMemoryLength { return _compiled ? _bin.slm_size : 0; }
+- (NSUInteger)imageblockMemoryLengthForDimensions:(MTLSize)dim { (void)dim; return 0; }
+- (BOOL)isGuarded { return NO; }
 
 @end

@@ -5,7 +5,7 @@
 
 ## M0 — Linux i915 harness：提交 + compute 链路
 
-**当前状态（2026-12-20）：M0 完成。** `m0_submit`、`m0_compile_cs`、`m0_compute_fill` 全部在 `8086:7D51` 真机 Linux 通过：`m0_submit` 读回 `0x4e580001`、`submit_wait: ok`；`m0_compile_cs` 输出 `code_size 336 bytes / SIMD16 / GRF 128 / SLM 0`；`m0_compute_fill` 真机跑通 64-invocation compute 并逐字节读回 256 字节（`m0_compute_fill: ok`，`fill_exit=0`）。完整记录见 [m0-run.md](m0-run.md)。M1 尚未开始。
+**当前状态（2026-12-20）：M0 完成。** `m0_submit`、`m0_compile_cs`、`m0_compute_fill` 全部在 `8086:7D51` 真机 Linux 通过：`m0_submit` 读回 `0x4e580001`、`submit_wait: ok`；`m0_compile_cs` 输出 `code_size 336 bytes / SIMD16 / GRF 128 / SLM 0`；`m0_compute_fill` 真机跑通 64-invocation compute 并逐字节读回 256 字节（`m0_compute_fill: ok`，`fill_exit=0`）。完整记录见 [m0-run.md](m0-run.md)。M1 见下。
 
 **目标**：不碰 XNU，在 Linux 上证明 `NIR → Xe ISA → genxml 命令流 → i915 execbuffer → GuC → 结果读回` 整条链能跑。
 
@@ -30,6 +30,8 @@
 **回退方案**：若 i915 在 Linux 上对 7D51 有问题，换 `xe` 驱动先把着色器编译跑通，但提交 ABI 以 i915 为准（WTLIntelGfx 走 i915）。
 
 ## M1 — macOS：Metal 设备插件跑通 compute
+
+**当前状态（2026-12-21）：M1 全部真机通过。** `backend/xnu-i915`、`native/metal`、`native/air-to-nir`（compute 子集）、`native/nir-to-xe` 已实现并在 `8086:7D51` / macOS 26.7.3 上实测：`m1_backend_submit` 读回 `0x4e580001`；`m1_compile_air` 把系统 `CoreImage/default.metallib` 的 compute kernel 编成 Xe-LPG（`1376 bytes / SIMD16 / GRF 128`）；`m1_metal_compute` 经 `NXDevice`/`MTLComputeCommandEncoder` 跑 fill shader，1024/1024 dword 全部正确（`0 of 1024 wrong`），`NX_LOG=info` 输出 BO 列表与 `GEM_WAIT`，连续 3 次 PASS。**系统级 `m1_device` 也已通过**：`kexts/XeGfxAccel/accel/xe/Info.plist` 已切到 `../../../Library/GPUBundles/NXMTLDriver` / `NXDevice`，经 `tools/nx/install-m1-plugin.sh` 安装并重建 AuxKC，重启 + `arm-gpu.sh --no-ws` 后，不设 `NX_TEST_PLUGIN` 运行 `out/m1_metal_compute` 输出 `Metal devices: 1`、`Intel Arc 130T (NativeXe)`、`m1_device: PASS`、`m1_metal_compute: PASS`。完整记录见 [m1-run.md](m1-run.md)。**未完成项**：WindowServer 沙盒下的 `'XGDR'` 转发通路留到 M2 验证；系统级插件切换后的旧 `NVMTLDriver.bundle` 仍留在 `/Library/GPUBundles/`（未删，可回滚）。
 
 **目标**：`NXDevice` 被 WindowServer / 测试 App 认成 Metal 设备，`MTLComputeCommandEncoder` 能跑 `m0_compute_fill` 同一个 shader。
 

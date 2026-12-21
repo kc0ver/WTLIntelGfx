@@ -5,7 +5,7 @@
 | 目录 | 平台 | 用途 | 状态 |
 |---|---|---|---|
 | `linux-i915/` | Linux + i915 | M0 验证 harness：裸 `DRM_IOCTL_I915_GEM_*`，不依赖 XNU / libdrm | **可编译**：softpin 探针（`MI_STORE_DWORD_IMM` + 读回校验），compute 待 M0 后半段 |
-| `xnu-i915/` | macOS + WTLIntelGfx 的 i915-on-XNU | M1 起：对接 `shim/`、`xkpi/`、`kexts/XeGfxAccel`，沿用上游 libdrm 补丁 | 只有说明（README） |
+| `xnu-i915/` | macOS + WTLIntelGfx 的 i915-on-XNU | M1 起：对接 `shim/`、`xkpi/`、`kexts/XeGfxAccel`，自写薄层 `nx_xnu_ioctl`（`'N' 0x40` + `'XGDR'`） | **真机 PASS（2026-12-21，0x7D51）**：`nx_backend.h` 的 open/alloc/map/submit；`m1_backend_submit` 读回 `0x4e580001` |
 
 ## 接口约定（v1，同步）
 

@@ -8,6 +8,7 @@
 #include "nx_air.h"
 
 struct nir_shader;   /* Mesa NIR；调用方自己包含 Mesa 的 nir/nir.h */
+struct nir_shader_compiler_options;
 
 #ifdef __cplusplus
 extern "C" {
@@ -45,6 +46,10 @@ typedef struct nx_shader_bin {
 
 void nx_devinfo_init_arc130t(nx_devinfo *d);
 void nx_shader_bin_destroy(nx_shader_bin *b);
+
+/* 取 Intel brw 后端给指定 stage 的 NIR compiler options（供 air-to-nir 生成 NIR 用）。
+ * 指针在进程生命周期内有效；不支持/初始化失败返回 NULL。 */
+const struct nir_shader_compiler_options *nx_compile_nir_options(nx_air_stage stage);
 
 /* NIR -> Xe-LPG ISA。成功返回 0。失败返回 -errno，并在 err 写原因。 */
 int nx_compile(nx_air_stage stage, const nx_devinfo *dev, struct nir_shader *nir,

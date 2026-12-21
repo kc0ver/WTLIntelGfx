@@ -23,10 +23,12 @@
 - 不链接 `libLLVM`、不链接 ANV（`src/vulkan/`）。
 - 平台无关（Linux harness 与 macOS 插件用同一份代码）。
 
-## 文件
+## 文件（M0/M1 实现）
 
 | 文件 | 内容 |
 |---|---|
-| `include/nx_compile.h` | `nx_devinfo`、`nx_shader_bin`、`nx_compile()` |
-| `src/nx_compile.cpp` | 空实现（`-ENOSYS`） |
-| `CMakeLists.txt` | 占位构建 |
+| `include/nx_compile.h` | `nx_devinfo`、`nx_shader_bin`、`nx_compile()`、`nx_compile_nir_options()` |
+| `src/nx_compile.cpp` | Mesa `brw_compiler_create` / `brw_preprocess_nir` / `brw_nir_lower_cs_intrinsics` / `brw_compile` 适配；`nx_lower_mem_to_inline()` 把直绑 buffer 的 SSBO/UBO 访问改写成 InlineData GPU VA 全局 load/store；`NX_DUMP` 落盘 NIR/机器码 |
+| `CMakeLists.txt` | 占位构建（实际由 `backend/linux-i915/Makefile` 或 `native/metal/build.sh` 编译） |
+
+**M1 实测**：macOS 26 上用 Mesa 26.2.5 静态库编译 `CoreImage/default.metallib` 的 compute 入口点通过；M0 fill shader 仍输出 `336 bytes / SIMD16`；真机 `m1_metal_compute` 经该路径编出 `272 bytes / SIMD16` 并 GPU 执行读回 1024/1024 正确（`docs/native/m1-run.md`）。注意 `nx_compile` 在 `brw_compile` 前必须先 `nir_shader_gather_info` + `brw_preprocess_nir`（见 `docs/native/findings.md` §9.1）。

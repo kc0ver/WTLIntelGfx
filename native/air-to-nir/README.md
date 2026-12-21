@@ -22,7 +22,7 @@
 | buffer / argument buffer 绑定 | uniform / storage 变量 + 显式绑定号；uniform buffer 拆成 NIR 的 UBO 成员访问 |
 | push 常量 | 一块 uniform 变量（Metal 的 setBytes / push constants） |
 
-## 实现顺序（M1）
+## 实现顺序（M1，已完成 compute 子集）
 
 **先复用，再补缺**（见 [docs/native/findings.md](../../docs/native/findings.md) §1）：以 UniXNU/NativeMetal 的 `cpp/air-to-nir`（BSD-2-Clause-Patent，约 1.9 万行）为底，
 它已经覆盖 AIR 2.4–2.9 的 ALU、FP16、纹理/图像、原子、barrier、subgroup/quad、CFG、argument buffer 与函数常量，并在 macOS 27.3 系统 `.metallib` 上验证过（72.6% 通过，其余是诚实拒绝）。
@@ -42,11 +42,15 @@
 - `translator/`（metal2vulkan，LGPL-3.0）是 legacy：只看“明确拒绝哪些 Metal 特性”的清单，**代码不搬**。
 - 本目录自有代码 BSD-2-Clause。
 
-## 文件
+## 文件（M1 实现）
 
 | 文件 | 内容 |
 |---|---|
-| `include/nx_air.h` | 对外接口 |
-| `src/air_reader.cpp` | 容器解析（空实现） |
-| `src/air_to_nir.cpp` | AIR → NIR（空实现） |
-| `CMakeLists.txt` | 占位构建 |
+| `include/nx_air.h` | 对外接口：`nx_air_parse` / `nx_air_to_nir_ex`（带 Intel NIR options 与 local_size） |
+| `include/air_to_nir/*` + `src/{mtlb_parser,bitcode_reader,air_metadata,air_to_nir}.cpp` | NativeMetal AIR 2.4–2.9 前端（保留 BSD-2-Clause-Patent 文件头）；去掉 `ir3` / `air_cache` / Adreno 后端 |
+| `src/air_to_nir_internal.hpp` | 去掉 `freedreno/*`，NIR options 由调用方传入（Mesa 26.2.5 同一份头文件/ABI） |
+| `src/air_reader.cpp` | `nx_air_module` 容器、入口点枚举、NativeMetal lowering 包装；M1 只开放 compute，`bindless=false`、`allow_fp16=false`、`local_size` 来自 `nx_air_options` |
+| `src/air_imageblock.inc` | NativeMetal imageblock 辅助宏（原样保留，M1 未启用） |
+| `CMakeLists.txt` | 占位构建（实际由 `native/metal/build.sh` 编译） |
+
+**实测（2026-12-21）**：用系统 `CoreImage/default.metallib` 的 `convert_rgb8_to_rgba8_buffer` 经 `nx_air_to_nir_ex` → `nx_compile` 编出 `1376 bytes / SIMD16 / GRF 128`（`tests/m1_compile_air`）。

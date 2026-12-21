@@ -54,7 +54,7 @@
 ### 2.2 native/air-to-nir —— AIR → NIR
 
 - 输入：`.metallib` 里的 AIR 模块（当前目标是 AIR 2.9），以及每个入口点的 stage（vertex / fragment / kernel）与反射信息。
-- 输出：Mesa 的 `nir_shader *`（一个入口点一个）。
+- 输出：Mesa 的 `nir_shader *`（一个入口点一个）。M1 只开放 compute 入口；`nx_air_to_nir_ex(m, i, nir_options, &nx_air_options{local_size}, err, errlen)` 是插件实际使用的接口，bindless 描述符路径在 M1 关闭。
 - 内容：
   - 容器解析（metallib 头、入口点列表、AIR bitcode 段）；
   - AIR 指令 → NIR：ALU、比较、类型转换、纹理/图像采样、原子、`simdgroup`（→ subgroup ops）、`threadgroup` 内存（→ shared）、stage in/out、builtin；
@@ -66,7 +66,8 @@
 ### 2.3 native/nir-to-xe —— NIR → Xe-LPG ISA
 
 - 职责：调用 Mesa `intel/compiler` 的 brw 后端（`nir_to_brw` 一系），把 `nir_shader` 编成 Xe-LPG 机器码。
-- 入口：`nx_compile(stage, devinfo, nir, &bin)`（见 `include/nx_compile.h`）。
+- 入口：`nx_compile(stage, devinfo, nir, &bin)`（见 `include/nx_compile.h`）；另提供 `nx_compile_nir_options(stage)` 给 `air-to-nir` 取 Intel brw 后端的 `nir_shader_compiler_options`。
+- 编译前先跑 `nir_shader_gather_info` + `brw_preprocess_nir`，再做 `brw_nir_lower_cs_intrinsics` 与 `brw_compile`；M1 的 `nx_lower_mem_to_inline()` 把直绑 buffer 的 SSBO/UBO 访问改写成 `InlineData` 里的 GPU VA 全局访问。
 - 产物 `nx_shader_bin`：机器码 + 元数据（SIMD 宽度、dispatch width、GRF 寄存器数、SLM 大小、surface/sampler/push 常量数量）。
 - 设备描述：`nx_devinfo`（Arc 130T：`0x7D51`、graphics 12.70、7 Xe-core、112 EU）；`brw_compiler_create(devinfo)` 每个设备建一次。
 - 缓存：`NX_SHADER_CACHE`（默认 `~/Library/Caches/NativeXe/shader/`）。
@@ -106,7 +107,7 @@ int        nx_submit_exec(nx_device *d, const nx_submit *s, char *err, size_t er
 - `backend/linux-i915`：M0 harness。打开 `/dev/dri/renderD128`，用裸 ioctl 做 BO、`GEM_MMAP_OFFSET(WC)` + `mmap`、`GEM_CONTEXT_CREATE`、
   `EXECBUFFER2`（softpin：`EXEC_OBJECT_PINNED | EXEC_OBJECT_SUPPORTS_48B_ADDRESS`，batch 放对象表最后，`flags = engine | I915_EXEC_NO_RELOC`，`rsvd1 = ctx_id`）、`GEM_WAIT`。
   这是上游 `tools/xgprobe.c` 在 XNU 上验证过、并已改成探针的配方（探针做 `MI_STORE_DWORD_IMM` 后 CPU 读回校验）。
-- `backend/xnu-i915`：macOS 上对接 WTLIntelGfx 的 i915-on-XNU。Tiger Lake 之后 i915 拒绝 relocations / pread / pwrite，kext 也不能给设备节点做 `mmap(2)`：
+- `backend/xnu-i915`：macOS 上对接 WTLIntelGfx 的 i915-on-XNU（M1 已实现 `nx_backend.h`，`src/nx_backend_xnu.cpp` + `src/nx_xnu_ioctl.cpp`）。Tiger Lake 之后 i915 拒绝 relocations / pread / pwrite，kext 也不能给设备节点做 `mmap(2)`：
   映射统一走 `DRM_IOCTL_I915_GEM_MMAP_OFFSET`（WC）+ `'N' 0x40` ioctl（`{offset,size,prot,flags,addr}`），munmap 走 `'N' 0x41`，GTT 类型不可用；
   ioctl 走补丁版 libdrm 的 `drmXeGfxOpen` / `drmXeGfxRawIoctl`（WindowServer 沙盒里转成 `NMXAccel` 服务的 `'XGDR'` user client，method 0，in = {minor, request, arg}，out = errno）。细节见 `backend/xnu-i915/README.md` 与 [findings.md](findings.md) §2–§3。
 
@@ -115,6 +116,7 @@ int        nx_submit_exec(nx_device *d, const nx_submit *s, char *err, size_t er
 - Xe-LPG 是核显：**没有独立显存**，所有 BO 都在系统内存里，i915 通过 GGTT/ppGTT 映射给 GPU。
 - `MTLStorageModeShared` / `Private` 都分配普通 BO；`MTLHeap` 先按最简单的“每次独立分配”实现。
 - 纹理布局：起步用线性（linear）；M4 再评估 Tile4 / Tile-Y。压缩（CCS）在 M4 之前不启用——要启用就必须 main + aux 成对分配。
+- M1 直绑 buffer：不使用 surface state / 绑定表；`setBuffer:offset:atIndex:` 的 BO GPU VA 放进 `COMPUTE_WALKER.InlineData`（每槽 64-bit，最多 4 个），`nx_compile` 把 NIR 的 SSBO/UBO 访问改写成全局 load/store。超过 4 个 buffer、纹理/采样器、`setBytes:` 返回 `-ENOTSUP`。
 - IOSurface：present 用的 surface 从 `IOSurfaceRef` 的物理页/映射导入 BO；具体导入方式参考上游 `plugin/` 的 IOSurface 处理（只读参考，不照抄 Vulkan 部分）。
 - `nx_addr { gpu, offset }`：`xe-cmd` 里任何设备地址都先记成对的 BO + 偏移，提交前统一 patch。
 - **地址由后端在分配时固定（softpin）**：`nx_bo_gpu_addr()` 返回后端 VA 池分给该 BO 的 48-bit ppGTT 地址，分配后不变；提交时对象带 `EXEC_OBJECT_PINNED` 与 `I915_EXEC_NO_RELOC`，所以 `xe-cmd` 可以在编码时就写入最终 GPU 地址，不存在“内核首次提交才随机分配偏移”的 relocation 流程。
@@ -137,11 +139,12 @@ int        nx_submit_exec(nx_device *d, const nx_submit *s, char *err, size_t er
 
 ## 6. 日志、调试与缓存
 
-- 日志：`nx_log` / `nx_trace`，环境变量 `NX_LOG`（如 `NX_LOG=info`、`NX_LOG=plan,cmd`）；默认不输出。
+- 日志：`nx_log_msg`（`native/metal/src/NXDevice.mm`），环境变量 `NX_LOG`（如 `NX_LOG=info`、`NX_LOG=all`；`NX_LOG=info` 打印每次提交的 BO 列表与 fence 状态）；默认不输出。
 - 着色器缓存：`NX_SHADER_CACHE=<dir>`，设 `NX_SHADER_CACHE=0` 关闭。
 - 所有环境变量与 boot-arg 风格一致（上游用 `xegfx.*`；这里统一 `NX_` 前缀的环境变量，避免和内核 boot-arg 混淆）。
-- 进程内测试：仿照上游 `mtlprobe.m` 的 `NM_TEST_PLUGIN=<bundle 路径>` 模式——`dlopen` 后直接 `[[NXDevice alloc] initWithAcceleratorPort:]`（服务 `NMXAccel`），
-  不装 `/Library/GPUBundles`、不重启 WindowServer 即可跑 `m1_metal_compute`（见 [findings.md](findings.md) §4）。
+- 进程内测试：`NX_TEST_PLUGIN=<NXMTLDriver 路径>`（兼容 `NM_TEST_PLUGIN`）——`dlopen` 后直接 `[[NXDevice alloc] initWithAcceleratorPort:]`（服务 `NMXAccel`），
+  不装 `/Library/GPUBundles`、不重启 WindowServer 即可跑 `m1_metal_compute`；`NX_TEST_METALLIB=<path>` 可跳过 MSL 源码编译器直接加载 `.metallib`。
+- 系统级发现：需要 `kexts/XeGfxAccel/accel/xe/Info.plist` 的 `MetalPluginName` 指向 `../../../Library/GPUBundles/NXMTLDriver`、`MetalPluginClassName` 改为 `NXDevice`（M1 先做进程内；改内核栈属于后续明确任务）。
 
 ## 7. 明确不做（初版）
 

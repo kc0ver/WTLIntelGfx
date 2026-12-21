@@ -12,6 +12,9 @@
 #include <stdlib.h>
 #include <string.h>
 
+#include <algorithm>
+#include <new>
+
 #include "compiler/nir/nir.h"
 #include "compiler/nir/nir_builder.h"
 #include "dev/intel_debug.h"
@@ -142,6 +145,84 @@ void dump_asm(const nx_shader_bin *bin)
     fprintf(stderr, "nx_compile: wrote %s\n", path);
 }
 
+
+/* M1：把 AIR 直绑 buffer 产生的 NIR SSBO/UBO 访问改写成 InlineData 里的
+ * GPU VA + 全局 load/store。绑定槽 k 对应 InlineData[2k..2k+1]（最多 4 个 buffer），
+ * 与 Metal 侧 NXComputeCommandEncoder 填的 inline data 布局一致。
+ * TODO(M2)：纹理/采样器和超过 4 个 buffer 走真正的绑定表/描述符。 */
+int nx_lower_mem_to_inline(struct nir_shader *nir, char *err, size_t errlen)
+{
+    bool any = false;
+    nir_foreach_function_impl(impl, nir) {
+        nir_foreach_block_safe(block, impl) {
+            nir_foreach_instr_safe(instr, block) {
+                if (instr->type != nir_instr_type_intrinsic)
+                    continue;
+                nir_intrinsic_instr *ii = nir_instr_as_intrinsic(instr);
+                const bool is_load_ssbo = ii->intrinsic == nir_intrinsic_load_ssbo;
+                const bool is_store_ssbo = ii->intrinsic == nir_intrinsic_store_ssbo;
+                const bool is_load_ubo = ii->intrinsic == nir_intrinsic_load_ubo;
+                if (!is_load_ssbo && !is_store_ssbo && !is_load_ubo)
+                    continue;
+
+                nir_src *desc_src = is_store_ssbo ? &ii->src[1] : &ii->src[0];
+                nir_src *off_src = is_store_ssbo ? &ii->src[2] : &ii->src[1];
+                nir_const_value *cv = nir_src_as_const_value(*desc_src);
+                if (!cv) {
+                    if (err && errlen)
+                        snprintf(err, errlen, "nx_compile: non-constant buffer descriptor index");
+                    return -ENOTSUP;
+                }
+                const uint32_t slot = cv->u32;
+                if (slot >= 4) {
+                    if (err && errlen)
+                        snprintf(err, errlen, "nx_compile: M1 inline data supports 4 buffers, got slot %u", slot);
+                    return -ENOTSUP;
+                }
+
+                nir_builder b = nir_builder_at(nir_before_instr(instr));
+                nir_def *base = nir_load_inline_data_intel(&b, 1, 64,
+                                                           nir_imm_int(&b, (int)(slot * 8u)));
+                nir_def *off = off_src->ssa;
+                if (!off) {
+                    if (err && errlen)
+                        snprintf(err, errlen, "nx_compile: buffer access has no offset");
+                    return -EINVAL;
+                }
+                if (off->bit_size < 64u)
+                    off = nir_u2u64(&b, off);
+                nir_def *addr = nir_iadd(&b, base, off);
+
+                const unsigned align = std::max(4u, nir_intrinsic_align_mul(ii));
+                if (is_load_ssbo || is_load_ubo) {
+                    struct _nir_load_global_indices idx{};
+                    idx.access = nir_intrinsic_access(ii);
+                    idx.align_mul = align;
+                    idx.align_offset = 0;
+                    nir_def *val = _nir_build_load_global(&b, ii->def.num_components,
+                                                          ii->def.bit_size, addr, idx);
+                    nir_def_replace(&ii->def, val);
+                } else {
+                    struct _nir_store_global_indices idx{};
+                    idx.write_mask = nir_intrinsic_write_mask(ii);
+                    idx.access = nir_intrinsic_access(ii);
+                    idx.align_mul = align;
+                    idx.align_offset = 0;
+                    nir_def *val = ii->src[0].ssa;
+                    _nir_build_store_global(&b, val, addr, idx);
+                    nir_instr_remove(instr);
+                }
+                any = true;
+            }
+        }
+    }
+    if (any) {
+        nir->info.num_ssbos = 0;
+        nir->info.num_ubos = 0;
+    }
+    return 0;
+}
+
 } // namespace
 
 extern "C" void nx_devinfo_init_arc130t(nx_devinfo *d)
@@ -153,6 +234,31 @@ extern "C" void nx_devinfo_init_arc130t(nx_devinfo *d)
     d->xe_cores = 7;          /* Arc 130T：7 Xe-core */
     d->eu_count = 112;        /* 7 × 16 EU */
     d->l3_size = 0;
+}
+
+extern "C" const struct nir_shader_compiler_options *
+nx_compile_nir_options(nx_air_stage stage)
+{
+    static NxCompiler *g = nullptr;
+    if (!g) {
+        nx_devinfo dev;
+        nx_devinfo_init_arc130t(&dev);
+        char err[256] = {};
+        NxCompiler *c = new (std::nothrow) NxCompiler();
+        if (!c)
+            return nullptr;
+        if (c->init(&dev, err, sizeof(err)) != 0) {
+            delete c;
+            return nullptr;
+        }
+        g = c;
+    }
+    switch (stage) {
+    case NX_AIR_STAGE_VERTEX: return &g->compiler->nir_options[MESA_SHADER_VERTEX];
+    case NX_AIR_STAGE_FRAGMENT: return &g->compiler->nir_options[MESA_SHADER_FRAGMENT];
+    case NX_AIR_STAGE_KERNEL: return &g->compiler->nir_options[MESA_SHADER_COMPUTE];
+    }
+    return nullptr;
 }
 
 extern "C" uint32_t nx_mocs_default(const nx_devinfo *dev)
@@ -259,6 +365,14 @@ extern "C" int nx_compile(nx_air_stage stage, const nx_devinfo *dev, struct nir_
     int ret = c.init(dev, err, errlen);
     if (ret)
         return ret;
+
+    /* AIR 直绑 buffer（NIR SSBO/UBO）-> InlineData GPU VA 的全局访问。 */
+    ret = nx_lower_mem_to_inline(nir, err, errlen);
+    if (ret)
+        return ret;
+    nir_shader_gather_info(nir, nir_shader_get_entrypoint(nir));
+    struct brw_nir_compiler_opts nir_opts = {};
+    brw_preprocess_nir(c.compiler, nir, &nir_opts);
 
     struct brw_cs_prog_key key;
     memset(&key, 0, sizeof(key));

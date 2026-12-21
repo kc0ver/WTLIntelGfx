@@ -1,7 +1,7 @@
 # M0 实测记录：Linux i915 提交探针（0x7D51）
 
 日期：2026-12-20
-状态：**M0 全部通过（`m0_submit` / `m0_compile_cs` / `m0_compute_fill`，2026-12-20，`8086:7D51` 真机）**；macOS/M1 尚未开始。
+状态：**M0 全部通过（`m0_submit` / `m0_compile_cs` / `m0_compute_fill`，2026-12-20，`8086:7D51` 真机）**；macOS/M1 代码已落地，真机 GPU 验收见 `tests/README.md`。
 
 ## 环境
 

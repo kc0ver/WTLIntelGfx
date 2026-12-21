@@ -45,7 +45,7 @@
 | `native/xe-plan/` | Metal 状态 → 计划 |
 | `backend/include/nx_backend.h` | 后端接口 |
 | `backend/linux-i915/` | M0 验证 harness（Linux，裸 i915 ioctl） |
-| `backend/xnu-i915/` | XNU 后端对接说明（M1 实现） |
+| `backend/xnu-i915/` | XNU 后端实现（M1：`nx_backend_xnu.cpp` / `nx_xnu_ioctl.cpp` / UAPI 头 / Makefile） |
 | `tests/` | 验收用例清单/脚本 |
 | `docs/native/` | 本文档组 |
 | `docs/native/findings.md` | 调研笔记：从 WTLIntelGfx 与 UniXNU/NativeMetal、AirNir、LLM-Docs 读出来的可复用结论与坑 |

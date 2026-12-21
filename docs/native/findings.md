@@ -176,3 +176,52 @@ id dev = [[NSClassFromString(@"NVMTLDevice") alloc] initWithAcceleratorPort:svc]
 2. `backend/xnu-i915`：按第 2、3 节实现 `nx_backend.h`（映射 `'N' 0x40`、ioctl 走 `drmXeGfxRawIoctl` 或补丁 libdrm）；先拿独立测试进程验证，再谈 WindowServer。
 3. M1 冒烟：改 `mtlprobe.m` 用 `NM_TEST_PLUGIN` 加载 `NXMTLDriver`（`NXDevice`），不装系统跑通 compute。
 4. 需要真机确认的：macOS 26 x86_64 上私有 SPI 的确切签名；`NMXAccel` 的 `MetalPluginName` 无头保护行为。`I915_PARAM_HAS_EXEC_SOFTPIN` 已在 7D51 Linux i915 上确认为 `1`，`display version 14.00` 也已由 i915 启动日志确认（见 [m0-run.md](m0-run.md)）。
+
+
+## 9. M1 实现记录（2026-12-21）
+
+**目标设备**：本机 `8086:7D51` / macOS 26.7.3（25G342）/ x86_64。
+
+### 9.1 Mesa 在 macOS 上的最小构建
+
+- 源码：`mesa-26.2.5.tar.xz`（`archive.mesa3d.org`），解压到 `/tmp/mesa-26.2.5`；配置最小的 NIR + Intel compiler + genxml + isl 静态库。
+- 本机系统 Python 是 3.9，但 Meson 要求 ≥ 3.10；用 `uv python install 3.12` + `uv pip install --target ... meson ninja mako packaging` 解决。
+- Mesa 的驱动门控导致 `-Dgallium-drivers= -Dvulkan-drivers=` 时 `with_any_intel` 和 `with_gfx_compute` 为假，只会生成 `nir_stub.c` 的 `libnir.a`。`native/metal/build-mesa-macos.sh` 在构建用的 Mesa 源码副本里把这两处门控改成恒真（不改本仓库内核栈），然后构建 `libnir.a` / `libintel_compiler*.a` / `libisl*.a` 等。
+- macOS 上不要加 `-DHAVE_ENDIAN_H=1`（没有 `<endian.h>`）；不要 `-Wl,-all_load`（ISL 的 `libisl_per_hw_ver*.a` 之间有重复符号），按普通顺序链接即可解析。
+- 编译宏与 M0/Linux 相同：`-DHAVE_FUNC_ATTRIBUTE_PACKED=1 -DUTIL_ARCH_LITTLE_ENDIAN=1 -DUTIL_ARCH_BIG_ENDIAN=0 -DNDEBUG`；`air-to-nir` 与 `nir-to-xe` 必须用同一份 Mesa 头文件与静态库。
+- `brw_compile()` 之前必须先 `nir_shader_gather_info()` + `brw_preprocess_nir()`（系统值、变量拷贝、vars-to-SSA、mem-access lowering 等），然后在 `brw_nir_lower_cs_intrinsics()` 之后再进 `brw_compile()`；否则 AIR 产生的 `load_local_invocation_id` / `load_workgroup_size` / `load_deref` 会让 `brw_from_nir_emit_intrinsic()` 命中 `UNREACHABLE`（实测 SIGILL）。M0 的 NIR 全是直接 global load，掩住了这一步。
+
+### 9.2 AIR → NIR 移植（native/air-to-nir）
+
+- 以 UniXNU/NativeMetal `cpp/air-to-nir` 的 `mtlb_parser.cpp`、`bitcode_reader.cpp`、`air_metadata.cpp`、`air_to_nir.cpp` + 头文件为底（保留 BSD-2-Clause-Patent 文件头），去掉 `ir3_pipeline.cpp` / `air_cache.cpp` / C ABI 胶水。
+- 改动点：`AirToNirLowerer` 不再持 `ir3_compiler *`，改持 `const nir_shader_compiler_options *`（由 `nx_compile_nir_options()` 从 Intel `brw_compiler_create()` 取）；`_nir_build_bindless_resource_ir3` 在 M1 不启用 bindless，占位返回 0 并在 `run()` 拒绝 `bindless=true`。
+- M1 只开 compute entry：`nx_air_to_nir_ex()` 用 `nx_air_options.local_size` 覆盖 workgroup size（缺省沿用 AIR `reqd_workgroup_size`），`allow_fp16=false`、`bindless=false`、`single_sample=true`。
+- `nx_air_module` 持有 `.metallib` 字节副本，`MtlbArchive` 指针指向它；入口点名字来自 MTLB 表，metadata 名字做精确匹配（MPL `func_name` 可能和 MTLB `name` 不同，找不到时只在单入口时回退）。
+
+### 9.3 直绑 buffer 的 M1 路径（不存在绑定表）
+
+- 非 bindless 的 `device T [[buffer(k)]]` / `constant T [[buffer(k)]]` 在 NativeMetal lowering 里生成 `nir_load_ssbo/store_ssbo/load_ubo`，descriptor index = Metal buffer index。
+- M1 没做 surface state / 绑定表：`nx_compile()` 在 `brw_preprocess_nir` 前调用 `nx_lower_mem_to_inline()`，把 `load_ssbo/store_ssbo/load_ubo` 改写成 `InlineData[2k..2k+1]` 里的 64-bit GPU VA + `load_global/store_global`（k < 4，对应 8 个 inline dword）；非恒定 descriptor 或 k ≥ 4 返回 `-ENOTSUP`。
+- Metal 侧 `NXComputeCommandEncoder setBuffer:offset:atIndex:` 把 `nx_bo_gpu_addr(buffer)+offset` 填进 `nx_cmd_compute.inline_data[]`；dispatch 时把网格除以 threadsPerThreadgroup 得到 num_groups，首次 dispatch 的线程组尺寸会触发 pipeline 按该 local_size 重编译（默认先按 64×1×1 编译以暴露编译错误）。
+- M1 不支持 `setBytes:length:atIndex:` / 纹理 / 采样器 / bindless；这些留到后续里程碑。
+
+### 9.4 Metal 插件（native/metal）
+
+- `NXDevice : MTLIOAccelDevice <MTLDevice, MTLDeviceSPI>`；`-initWithAcceleratorPort:` 调 super 后 `nx_device_open(NULL)` 打开 `/dev/dri/renderD128`（失败返回 nil）。
+- `newLibraryWithSource:options:error:`：调 `MTLIOAccelDevice` super 的源码编译器得到 Apple library → 取 `libraryDataContents`（MTLB 容器）→ `nx_air_parse()`；与上游 `plugin/NVMTLDevice.m` 同法但只取 AIR 数据，不依赖 Vulkan。
+- `newLibraryWithData/URL/File` 直接解析 `.metallib`（便于用 `NX_TEST_METALLIB` 离线调试）。
+- 第一版同步提交：`commit` 里逐个 encoder 生成命令、`nx_submit_exec`（内部 `EXEC_WAIT`），状态直接到 `Completed`；`waitUntilCompleted` 是空操作；`userDictionary` 惰性创建非 nil `NSMutableDictionary`。
+- 在进程内用 `NX_TEST_PLUGIN=<NXMTLDriver>` 冒烟（`dlopen` + `NSClassFromString(@"NXDevice")` + `NMXAccel` service port）；系统级发现需要改 `XeGfxAccel` Info.plist 的 `MetalPluginName/ClassName`。
+
+### 9.5 验证结果（2026-12-21 真机）
+
+- **CPU 侧**：`nx_air_parse` 解析系统 `CoreImage/default.metallib`；`nx_air_to_nir_ex` + `nx_compile` 把 `convert_rgb8_to_rgba8_buffer` 编成 Xe-LPG（`1376 bytes / SIMD16 / threads 4 / GRF 128 / SLM 0`），`convert_rgb8_to_rgba8_texture` 也编出 `2592 bytes`；M0 fill shader 在本机 macOS Mesa 构建上仍为 `336 bytes / SIMD16`。
+- **backend/xnu-i915 真机**：加载 XeGfx 后 `/dev/dri/renderD128` 可用；`m1_backend_submit` 输出 `readback: 0x4e580001 ok`、`submit_wait: ok`（退出码 0）。
+- **Metal compute 真机**：`NX_TEST_PLUGIN=/tmp/NativeXe-build/metal/NXMTLDriver NX_LOG=info m1_metal_compute` 输出：
+  - 系统 `MTLIOAccelDevice newLibraryWithSource:` 生成 MTLB 3904 字节 → `nx_air_parse` 1 个入口点；
+  - pipeline `fill` 编出 `272 bytes / simd=16 / threads=4 / grf=128 / slm=0 / ls=64x1x1`；
+  - `submit: ring=render groups=16x1x1 cmd=88 dwords`，BO 列表 `code=0x100000`、`buffer=0x110000`、`batch=0x120000`，`GEM_WAIT ok`；
+  - `command buffer status 4`、`0 of 1024 wrong`、`m1_metal_compute: PASS`；连续 3 次通过。
+- **额外踩坑**：系统 Metal 源码编译器在 `_MTLGetMTLCompilerLLVMVersionForDevice` 里向设备对象发私有 SPI `featureProfile`（以及 `doubleFPConfig`/`halfFPConfig`/`singleFPConfig` 等），缺失会抛 `NSInvalidArgumentException`；NXDevice 已补齐返回 `featureProfile=10002` 等。
+- **系统级 `m1_device` 真机（2026-12-21）**：`kexts/XeGfxAccel/accel/xe/Info.plist` 切到 `MetalPluginName=../../../Library/GPUBundles/NXMTLDriver`、`MetalPluginClassName=NXDevice`；`tools/nx/install-m1-plugin.sh` 备份并重签 `/Library/Extensions/XeGfxAccel.kext`、安装 `/Library/GPUBundles/NXMTLDriver.bundle`、重建 AuxKC。重启后 `sudo bash /Users/xiake/Desktop/xegfx/package/scripts/arm-gpu.sh --no-ws`，不设 `NX_TEST_PLUGIN` 运行 `out/m1_metal_compute` 输出 `Metal devices: 1`、`Intel Arc 130T (NativeXe) | registryID 0x7d51 | lowPower 0 | headless 0`、`m1_device: PASS`、`m1_metal_compute: PASS`（`0 of 1024 wrong`）。注意 `xegfx-arm.sh` 未安装到 `/usr/local/bin`，需用完整路径。
+- **待验证**：WindowServer 沙盒下 `'XGDR'` 转发通路（M2）。

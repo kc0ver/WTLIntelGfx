@@ -1,62 +1,201 @@
 // SPDX-License-Identifier: BSD-2-Clause
-// NativeXe — AIR / .metallib 容器解析（骨架，M1 实现）。
+// NativeXe — AIR / .metallib 容器与入口点（基于 UniXNU/NativeMetal 的
+// mtlb_parser / bitcode_reader / air_metadata，BSD-2-Clause-Patent）。
 //
-// TODO(M1):
-//   1. 解析 .metallib 外层容器：魔数、版本、入口点表、每入口的 AIR 段（压缩/未压缩两种形态）。
-//   2. 解析 AIR bitcode 模块：函数/全局、入口点、反射信息（stage、buffer/texture 绑定、vertex 属性）。
-//   3. 填充 nx_air_module：入口点数组 { name, stage, 指向模块数据的 slice }。
+// M1 只启用 compute 路径；vertex / fragment 的 lowering 代码已随 NativeMetal
+// 一起移植，但还没有在 Xe-LPG 上验证，后续里程碑再打开。
 
 #include "nx_air.h"
+
+#include "air_to_nir/air_module.hpp"
+#include "air_to_nir/bitcode_reader.hpp"
+#include "air_to_nir/mtlb_parser.hpp"
 
 #include <errno.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 
+#include <new>
+#include <string>
+#include <vector>
+
+#define NM_AIR_HAS_MESA 1
+#include "air_to_nir_internal.hpp"
+
 struct nx_air_function {
-    char *name;
-    nx_air_stage stage;
-    const uint8_t *data;
-    size_t size;
+    std::string name;
+    uint8_t type;
 };
 
 struct nx_air_module {
-    const uint8_t *data;
-    size_t size;
-    struct nx_air_function *funcs;
-    size_t n_funcs;
+    std::vector<uint8_t> data;       // 拥有 metallib 字节，MtlbArchive 指针指向这里
+    nm::air::MtlbArchive arc;
+    std::vector<nx_air_function> funcs;
 };
+
+namespace {
+
+nx_air_stage nx_stage_of_type(uint8_t type)
+{
+    switch (type) {
+    case 0: return NX_AIR_STAGE_VERTEX;
+    case 1: return NX_AIR_STAGE_FRAGMENT;
+    default: return NX_AIR_STAGE_KERNEL;
+    }
+}
+
+void nx_set_err(char *err, size_t errlen, const char *msg)
+{
+    if (err && errlen)
+        snprintf(err, errlen, "%s", msg);
+}
+
+} // namespace
 
 extern "C" nx_air_module *nx_air_parse(const void *data, size_t size, char *err, size_t errlen)
 {
-    (void)data;
-    (void)size;
-    if (err && errlen)
-        snprintf(err, errlen, "nx_air_parse: not implemented (M1)");
-    return NULL;
+    if (!data || size == 0) {
+        nx_set_err(err, errlen, "nx_air_parse: empty container");
+        return NULL;
+    }
+
+    nx_air_module *m = new (std::nothrow) nx_air_module();
+    if (!m) {
+        nx_set_err(err, errlen, "nx_air_parse: out of memory");
+        return NULL;
+    }
+    m->data.assign(static_cast<const uint8_t *>(data),
+                   static_cast<const uint8_t *>(data) + size);
+
+    std::string perr;
+    if (!nm::air::parse_mtlb(m->data.data(), m->data.size(), false, m->arc, perr)) {
+        if (err && errlen)
+            snprintf(err, errlen, "nx_air_parse: %s", perr.c_str());
+        delete m;
+        return NULL;
+    }
+
+    m->funcs.reserve(m->arc.functions.size());
+    for (const auto &fe : m->arc.functions)
+        m->funcs.push_back(nx_air_function{fe.name, fe.type});
+    return m;
 }
 
 extern "C" void nx_air_module_destroy(nx_air_module *m)
 {
-    if (!m)
-        return;
-    for (size_t i = 0; i < m->n_funcs; i++)
-        free(m->funcs[i].name);
-    free(m->funcs);
-    free(m);
+    delete m;
 }
 
 extern "C" size_t nx_air_function_count(const nx_air_module *m)
 {
-    return m ? m->n_funcs : 0;
+    return m ? m->funcs.size() : 0;
 }
 
 extern "C" const char *nx_air_function_name(const nx_air_module *m, size_t i)
 {
-    return (m && i < m->n_funcs) ? m->funcs[i].name : NULL;
+    return (m && i < m->funcs.size()) ? m->funcs[i].name.c_str() : NULL;
 }
 
 extern "C" nx_air_stage nx_air_function_stage(const nx_air_module *m, size_t i)
 {
-    return (m && i < m->n_funcs) ? m->funcs[i].stage : NX_AIR_STAGE_KERNEL;
+    return (m && i < m->funcs.size()) ? nx_stage_of_type(m->funcs[i].type)
+                                      : NX_AIR_STAGE_KERNEL;
+}
+
+extern "C" struct nir_shader *
+nx_air_to_nir_ex(nx_air_module *m, size_t i,
+                 const struct nir_shader_compiler_options *nir_options,
+                 const nx_air_options *opts, char *err, size_t errlen)
+{
+    if (!m || i >= m->arc.functions.size()) {
+        nx_set_err(err, errlen, "nx_air_to_nir: invalid function index");
+        return NULL;
+    }
+    if (!nir_options) {
+        nx_set_err(err, errlen, "nx_air_to_nir: NULL nir compiler options");
+        return NULL;
+    }
+
+    const nm::air::MtlbFunctionEntry &fe = m->arc.functions[i];
+    if (!fe.has_bitcode || !fe.bitcode_ptr || fe.bitcode_size == 0) {
+        nx_set_err(err, errlen, "nx_air_to_nir: function has no AIR bitcode");
+        return NULL;
+    }
+
+    nm::air::AirModule mod;
+    std::string perr;
+    if (!nm::air::parse_air_bitcode(fe.bitcode_ptr, fe.bitcode_size, mod, perr)) {
+        if (err && errlen)
+            snprintf(err, errlen, "nx_air_to_nir: bitcode: %s", perr.c_str());
+        return NULL;
+    }
+    if (!nm::air::parse_air_metadata(mod, perr)) {
+        if (err && errlen)
+            snprintf(err, errlen, "nx_air_to_nir: metadata: %s", perr.c_str());
+        return NULL;
+    }
+
+    const nm::air::AirEntryPointMeta *entry = NULL;
+    for (const auto &ep : mod.entries) {
+        if (ep.func_name == fe.name) {
+            entry = &ep;
+            break;
+        }
+    }
+    if (!entry && mod.entries.size() == 1)
+        entry = &mod.entries[0];
+    if (!entry) {
+        nx_set_err(err, errlen, "nx_air_to_nir: AIR entry point not found");
+        return NULL;
+    }
+    if (entry->stage != nm::air::AirStage::Compute) {
+        nx_set_err(err, errlen, "nx_air_to_nir: only compute kernels are enabled in M1");
+        return NULL;
+    }
+
+    nm::air::LoweringOptions lopts;
+    lopts.allow_fp16 = false;     // M1：fp16 降成 fp32，先保证整数 compute 链路
+    lopts.bindless = false;       // 直绑 buffer 走 NIR SSBO/UBO；绑定描述符留给 M2
+    lopts.fs_desc_set_1 = false;
+    lopts.single_sample = true;
+    lopts.tier2_argbuf = false;
+    lopts.binning_pass = false;
+    lopts.capture_nir = false;
+    lopts.capture_disasm = false;
+    if (opts && (opts->local_size[0] || opts->local_size[1] || opts->local_size[2])) {
+        for (int d = 0; d < 3; d++)
+            lopts.local_size_override[d] = opts->local_size[d] ? opts->local_size[d] : 1u;
+    }
+
+    nm::air::NirBuildOutput res = nm::air::lower_air_to_nir(nir_options, mod, *entry, lopts);
+    if (!res.nir || res.status != NM_AIR_OK) {
+        if (err && errlen) {
+            snprintf(err, errlen, "nx_air_to_nir: AIR lowering failed (%d): %s",
+                     (int)res.status, res.error_detail.c_str());
+        }
+        if (res.nir)
+            ralloc_free(res.nir);
+        return NULL;
+    }
+
+    /* nir_builder 借用了传入的 options 指针；shader 生命周期比调用方的
+     * compiler 长，拷一份挂到 shader 上（同 M0 的 nx_build_m0_fill_shader）。 */
+    struct nir_shader_compiler_options *owned =
+        ralloc(res.nir, struct nir_shader_compiler_options);
+    if (!owned) {
+        ralloc_free(res.nir);
+        nx_set_err(err, errlen, "nx_air_to_nir: out of memory");
+        return NULL;
+    }
+    *owned = *nir_options;
+    res.nir->options = owned;
+    return res.nir;
+}
+
+extern "C" struct nir_shader *nx_air_to_nir(nx_air_module *m, size_t i,
+                                            char *err, size_t errlen)
+{
+    static const struct nir_shader_compiler_options defaults = {};
+    return nx_air_to_nir_ex(m, i, &defaults, NULL, err, errlen);
 }

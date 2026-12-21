@@ -56,17 +56,42 @@ XNU（IOKit / Mach / BSD KPI）
 注意：`'N' 0x40 / 0x41` 不在 libdrm 的枚举里，自写层里直接 `_IOWR('N', 0x40, struct nmx_drm_mmap)` / `_IOW('N', 0x41, struct nmx_drm_munmap)`。
 上游源码：`shim/` 之外的 `xkpi/src/i915/xg_i915_map.c`、`userland/patches/libdrm-xegfx.patch`（新增文件 `xf86drm_xegfx.c`）、`tools/xgprobe.c`（可编译运行的参考）。
 
-## M1 要做的
+## M1 实现（2026-12-21 真机 PASS）
 
-1. **实现 `backend/include/nx_backend.h`**（新文件 `src/nx_backend_xnu.cpp` + `src/nx_xnu_ioctl.cpp`）：
-   - `nx_device_open`：按上面第 1 或第 2 种方式打开 render node；失败信息写进 `err`；
-   - `nx_bo_alloc/free/map/gpu_addr`：`GEM_CREATE` + VA 池挑地址（48-bit、页对齐）+ `GEM_MMAP_OFFSET` + `'N' 0x40` + `GEM_CLOSE`；
-   - `nx_submit_exec`：建一次 context（放 `nx_device` 里），`EXECBUFFER2`（softpin + NO_RELOC，batch 最后）+ `GEM_WAIT`；
-   - 全部 `ioctl` 走 `nx_xnu_ioctl()`；编译时定义 `NX_XNU`，别把 Linux 的 `mmap(2)` 路径带进来。
-2. **accelerator port**：`NXDevice -initWithAcceleratorPort:` 拿到的 port 传给后端（M1 先存着，M2 用于 IOSurface / present）。
-3. **进程内冒烟**：参考 `userland/tools/mtlprobe.m` 的 `NM_TEST_PLUGIN` 模式——`dlopen` 插件后直接
-   `[[NXDevice alloc] initWithAcceleratorPort:]`（服务 `NMXAccel`），不装系统即可跑 `m1_metal_compute`（见 findings §4）。
-4. **present**（M2）：沿用上游上屏链。Arrow Lake-H（7D51）当前是拷贝上屏（上游 issue #14）；先照做，flip 以后再说。
+文件：
+
+| 文件 | 内容 |
+|---|---|
+| `src/nx_xnu_ioctl.h/.cpp` | `nx_xnu_open`（O_RDWR → 沙盒拒绝时退 O_RDONLY）、`nx_xnu_ioctl`（只读 clone 节点转 `NMXAccel` `'XGDR'` method 0，其余直接 `ioctl(2)`）、`NX_DRM_IOCTL_MMAP/MUNMAP` 结构 |
+| `src/nx_backend_xnu.cpp` | `nx_device_open/close`、`nx_bo_alloc/free/map`、`nx_bo_gpu_addr/size`、`nx_submit_exec`（softpin + `I915_EXEC_NO_RELOC` + 末尾 batch + `GEM_WAIT`） |
+| `include/uapi/{drm.h,i915_drm.h,drm_mode.h}` | Mesa 26.2.5 `include/drm-uapi` 的 UAPI 头（MIT/BSD 原许可保留），避免 macOS 依赖 libdrm |
+| `Makefile` | 构建 `libnxbackend_xnu.a` |
+
+实现要点：
+
+- `nx_device_open`：`GETPARAM(CHIPSET_ID/HAS_EXEC_SOFTPIN)` 后建一次 context；VA 池从 `0x100000` 起、64 KiB 对齐、只增不复用，分配后 `nx_bo_gpu_addr()` 固定。
+- `nx_bo_map`：`GEM_MMAP_OFFSET(I915_MMAP_OFFSET_WC)` → 对同一 fd 发 `'N' 0x40`；`nx_bo_free` 发 `'N' 0x41` 再 `GEM_CLOSE`。
+- `nx_submit_exec`：`bos[]` 最后一项是 batch；命令从 `s->cmd` 拷进 batch BO，`EXECBUFFER2` 的 `flags = engine | I915_EXEC_NO_RELOC`、`rsvd1 = ctx_id`，随后 `GEM_WAIT`（5 s）。
+- `NX_RING_RENDER/COMPUTE → I915_EXEC_RENDER`，`NX_RING_COPY → I915_EXEC_BLT`。v1 不给 BO 加 `EXEC_OBJECT_WRITE`（接口没有写标记），同步 `GEM_WAIT` 后读回。
+- accelerator port：`NXDevice -initWithAcceleratorPort:` 保存 port 并交给 `nx_device_open`（M2 再用于 IOSurface / present）。
+
+验证：
+
+```bash
+make -C backend/xnu-i915
+# 需要已加载 XeGfx 内核栈（NMXAccel + /dev/dri/renderD128）：
+NX_OUT=... bash tests/build_m1.sh
+$NX_OUT/m1_backend_submit
+```
+
+`m1_backend_submit` 用同一套 `nx_backend.h` 接口做 `MI_STORE_DWORD_IMM` 读回（期望 `0x4e580001`）；`m1_metal_compute` 跑完整 Metal compute（见 `tests/README.md`）。
+
+**真机结果（2026-12-21，0x7D51）**：`m1_backend_submit` 输出 `readback: 0x4e580001 ok`、`submit_wait: ok`（退出码 0）；`m1_metal_compute` 通过 backend 提交 compute 并读回 `0 of 1024 wrong`。详见 `docs/native/m1-run.md`。
+
+## M1 之后（未做）
+
+- present（M2）：沿用上游上屏链；Arrow Lake-H（7D51）当前拷贝上屏（上游 issue #14）。
+- 异步 fence / 资源写标记（M3）：接口再扩。
 
 ## 不要做的
 
