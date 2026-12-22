@@ -58,6 +58,7 @@ M2 尚未完成的验收项：WindowServer 上屏可见（需重启 WindowServer
 |---|---|---|
 | `m3_tex_draw` | 顶点缓冲 + 2×2 BGRA8 纹理 + nearest 采样器画一个带纹理的三角形 | **离屏 PASS（2026-12-22，0x7D51 真机）**：连续 3 次 64×64 回读 `0 of 4096 pixels wrong` |
 | `m3_blit_constants` | blit 填充/上传 → VS 和 FS 读取常量并采样 → blit 回读 | **离屏 PASS（2026-12-22，0x7D51 真机）**：连续 3 次 4096 个像素全部正确，行尾填充和常量字节一致，越界填充和过短绑定返回错误 |
+| `m3_indexed_blend` | 16/32 位索引与顺序绘制、基顶点和基实例、alpha/常量混合及写掩码 | **离屏 PASS（0x7D51 真机）**：192 个像素全部正确，越界索引读取返回错误且保留目标纹理 |
 | `m3_desktop` | WindowServer 桌面走原生路径合成 | 桌面完整、拖动正常、无回退；连续 ≥ 1 小时不 panic |
 
 离屏绘制用例通过进程内插件加载，需已有 `NMXAccel` 与 `/dev/dri/renderD128`。
@@ -68,6 +69,7 @@ export NX_OUT="$PWD/out"
 bash tests/build_m3.sh
 NX_TEST_PLUGIN="$NX_OUT/metal/NXMTLDriver" "$NX_OUT/m3_tex_draw"
 NX_TEST_PLUGIN="$NX_OUT/metal/NXMTLDriver" "$NX_OUT/m3_blit_constants"
+NX_TEST_PLUGIN="$NX_OUT/metal/NXMTLDriver" "$NX_OUT/m3_indexed_blend"
 bash tests/build_m1.sh
 "$NX_OUT/m1_compile_air" /System/Library/Frameworks/CoreDisplay.framework/Versions/A/Resources/default.metallib TextureCopy
 ```

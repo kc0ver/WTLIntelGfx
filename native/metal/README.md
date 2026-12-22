@@ -60,6 +60,11 @@
 - VS 和 FS 各可绑定 `buffer(0…15)` 的只读常量缓冲区。缓冲区偏移按 16 字节对齐，`setVertexBytes:` 和 `setFragmentBytes:` 在记录时复制最多 4096 字节。单次绘制使用记录时的绑定和偏移。
 - `tests/m3_blit_constants.m` 让 GPU 使用 blit 上传的纹理和常量进行绘制，再用 blit 回读并验证像素、行尾填充及边界错误。
 
+### M3 索引绘制与颜色混合
+
+- 单颜色目标和三角形列表支持直接索引绘制。索引支持 16/32 位无符号整数、缓冲区字节偏移、正负 `baseVertex` 和 `baseInstance`。提交前校验索引缓冲区的字节范围和对齐。
+- BGRA8/RGBA8 UNORM 支持独立 RGB/alpha 混合方程、常量混合色和分量写掩码。间接绘制、双源混合和深度/模板仍待实现。
+
 ## TODO（按里程碑）
 
 - M1（2026-12-21 真机 PASS）：compute 路径 + `tests/m1_metal_compute.m`（1024/1024 正确；见 `docs/native/m1-run.md`）。
@@ -67,5 +72,5 @@
   clear / draw / `endEncoding`、`NXTexture` 绑定 IOSurface、`setViewport:`、`loadAction=Load/Clear`；
   `tests/m2_clear.m` + `tests/m2_triangle.m`（512 绿像素）；`NXProtocolStub.mm` 给未实现的 `MTL*`
   协议 selector 装 no-op/nil/0 兜底。**未完成**：WindowServer 上屏、`'XGDR'` 转发通路验证。
-- M3：更多顶点布局和纹理/采样器绑定、索引、混合、深度/模板、异步队列 / fence。
+- M3：更多顶点布局和纹理/采样器绑定、深度/模板、异步队列 / fence。
 - 全程：NSError 统一用 `NXErrorDomain`（见 `docs/native/conventions.md`）。

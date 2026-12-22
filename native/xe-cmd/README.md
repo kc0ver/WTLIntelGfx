@@ -22,6 +22,8 @@
 
 参考实现：ANV 的 `genX_pipeline.c` / `genX_gfx_state.c` 发出的状态序列可以逐字节对照。
 
+单颜色目标可使用 alpha 混合、独立 RGB/alpha 方程、常量混合色和颜色写掩码。索引绘制通过 `3DSTATE_INDEX_BUFFER` 和带扩展参数的 `3DPRIMITIVE` 提交 16/32 位索引及基顶点、基实例。
+
 ## 文件
 
 | 文件 | 内容 |

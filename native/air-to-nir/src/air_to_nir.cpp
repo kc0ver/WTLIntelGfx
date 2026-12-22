@@ -3635,7 +3635,9 @@ private:
                 av.ssa = cast_sysval_to_type(nir_load_vertex_id(&b_), tid);
                 break;
             case AirArgKind::InstanceId:
-                av.ssa = cast_sysval_to_type(nir_load_instance_id(&b_), tid);
+                // Metal instance_id includes baseInstance, unlike NIR load_instance_id.
+                av.ssa = cast_sysval_to_type(nir_iadd(&b_, nir_load_instance_id(&b_),
+                                                      nir_load_base_instance(&b_)), tid);
                 break;
             case AirArgKind::BaseVertex:
                 av.ssa = cast_sysval_to_type(nir_load_base_vertex(&b_), tid);

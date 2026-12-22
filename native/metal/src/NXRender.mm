@@ -215,16 +215,13 @@ int nx_pipeline_compile_stage(NXDevice *dev, NXFunction *fn, nx_air_stage stage,
 
 - (void)setScissorRect:(MTLScissorRect)rect { (void)rect; }
 
-- (void)drawPrimitives:(MTLPrimitiveType)primitiveType
-           vertexStart:(NSUInteger)vertexStart
-           vertexCount:(NSUInteger)vertexCount
-         instanceCount:(NSUInteger)instanceCount
+- (nx_mtl_draw *)nx_addDraw:(MTLPrimitiveType)primitiveType
+                      count:(NSUInteger)vertexCount instances:(NSUInteger)instanceCount
 {
     if (_ended || _numDraws >= 64 || vertexCount == 0 || instanceCount == 0)
-        return;
+        return nullptr;
     nx_mtl_draw &d = _draws[_numDraws++];
     d.primitiveType = primitiveType;
-    d.vertexStart = vertexStart;
     d.vertexCount = vertexCount;
     d.instanceCount = instanceCount;
     d.pipeline = _pipeline;
@@ -236,6 +233,67 @@ int nx_pipeline_compile_stage(NXDevice *dev, NXFunction *fn, nx_air_stage stage,
     d.fragmentSampler = _fragmentSampler;
     d.viewport = _viewport;
     d.haveViewport = _haveViewport;
+    memcpy(d.blendColor, _blendColor, sizeof(d.blendColor));
+    return &d;
+}
+
+- (void)setBlendColorRed:(float)red green:(float)green blue:(float)blue alpha:(float)alpha
+{
+    _blendColor[0] = red;
+    _blendColor[1] = green;
+    _blendColor[2] = blue;
+    _blendColor[3] = alpha;
+}
+
+- (void)drawPrimitives:(MTLPrimitiveType)primitiveType
+           vertexStart:(NSUInteger)vertexStart vertexCount:(NSUInteger)vertexCount
+         instanceCount:(NSUInteger)instanceCount baseInstance:(NSUInteger)baseInstance
+{
+    if (nx_mtl_draw *d = [self nx_addDraw:primitiveType count:vertexCount instances:instanceCount]) {
+        d->vertexStart = vertexStart;
+        d->baseInstance = baseInstance;
+    }
+}
+
+- (void)drawPrimitives:(MTLPrimitiveType)primitiveType
+           vertexStart:(NSUInteger)vertexStart vertexCount:(NSUInteger)vertexCount
+         instanceCount:(NSUInteger)instanceCount
+{
+    [self drawPrimitives:primitiveType vertexStart:vertexStart vertexCount:vertexCount
+           instanceCount:instanceCount baseInstance:0];
+}
+
+- (void)drawIndexedPrimitives:(MTLPrimitiveType)primitiveType indexCount:(NSUInteger)indexCount
+                    indexType:(MTLIndexType)indexType indexBuffer:(id<MTLBuffer>)indexBuffer
+            indexBufferOffset:(NSUInteger)offset instanceCount:(NSUInteger)instanceCount
+                   baseVertex:(NSInteger)baseVertex baseInstance:(NSUInteger)baseInstance
+{
+    nx_mtl_draw *d = [self nx_addDraw:primitiveType count:indexCount instances:instanceCount];
+    if (!d)
+        return;
+    d->indexed = YES;
+    d->indexBuffer = nx_render_buffer(_device, indexBuffer);
+    d->indexOffset = offset;
+    d->indexSize = indexType == MTLIndexTypeUInt16 ? 2 : indexType == MTLIndexTypeUInt32 ? 4 : 0;
+    d->baseVertex = baseVertex;
+    d->baseInstance = baseInstance;
+}
+
+- (void)drawIndexedPrimitives:(MTLPrimitiveType)primitiveType indexCount:(NSUInteger)indexCount
+                    indexType:(MTLIndexType)indexType indexBuffer:(id<MTLBuffer>)indexBuffer
+            indexBufferOffset:(NSUInteger)offset instanceCount:(NSUInteger)instanceCount
+{
+    [self drawIndexedPrimitives:primitiveType indexCount:indexCount indexType:indexType
+                    indexBuffer:indexBuffer indexBufferOffset:offset instanceCount:instanceCount
+                     baseVertex:0 baseInstance:0];
+}
+
+- (void)drawIndexedPrimitives:(MTLPrimitiveType)primitiveType indexCount:(NSUInteger)indexCount
+                    indexType:(MTLIndexType)indexType indexBuffer:(id<MTLBuffer>)indexBuffer
+            indexBufferOffset:(NSUInteger)offset
+{
+    [self drawIndexedPrimitives:primitiveType indexCount:indexCount indexType:indexType
+                    indexBuffer:indexBuffer indexBufferOffset:offset instanceCount:1];
 }
 
 - (void)drawPrimitives:(MTLPrimitiveType)primitiveType
@@ -353,9 +411,21 @@ int nx_pipeline_compile_stage(NXDevice *dev, NXFunction *fn, nx_air_stage stage,
         if (dr.primitiveType != MTLPrimitiveTypeTriangle ||
             dr.vertexStart > UINT32_MAX || dr.vertexCount > UINT32_MAX ||
             dr.vertexStart + dr.vertexCount - 1 > UINT32_MAX ||
-            dr.instanceCount > UINT32_MAX) {
+            dr.instanceCount > UINT32_MAX || dr.baseInstance > UINT32_MAX ||
+            dr.baseInstance + dr.instanceCount - 1 > UINT32_MAX ||
+            dr.baseVertex < INT32_MIN || dr.baseVertex > INT32_MAX) {
             nx_fail(err, @"NativeXe: unsupported draw parameters");
             return -ENOTSUP;
+        }
+        if (dr.indexed) {
+            NXBuffer *indices = dr.indexBuffer;
+            if (!indices || !dr.indexSize || (dr.indexOffset % dr.indexSize) ||
+                dr.indexOffset > indices->_length ||
+                dr.vertexCount > (indices->_length - dr.indexOffset) / dr.indexSize ||
+                dr.vertexCount > UINT32_MAX / dr.indexSize) {
+                nx_fail(err, @"NativeXe: invalid index buffer, type, alignment or range");
+                return -EINVAL;
+            }
         }
         if ([ps nx_compileWithError:err] != 0)
             return -EINVAL;
@@ -429,7 +499,8 @@ int nx_pipeline_compile_stage(NXDevice *dev, NXFunction *fn, nx_air_stage stage,
         d.first_vertex = job.first_vertex;
         d.topology = 0;
         d.flip_y = 1;
-        nx_bo *bos[7 + 2 * NX_MAX_RENDER_BUFFERS] =
+        d.blend = job.ps->_blend;
+        nx_bo *bos[8 + 2 * NX_MAX_RENDER_BUFFERS] =
             {state_bo, _colorTexture->_bo, job.ps->_vs_bo, job.ps->_fs_bo};
         size_t n_bos = 4;
         if (job.vertex_buffer) {
@@ -451,6 +522,17 @@ int nx_pipeline_compile_stage(NXDevice *dev, NXFunction *fn, nx_air_stage stage,
             nx_add_render_bo(bos, &n_bos, tex->_bo);
         }
         if (job.draw) {
+            memcpy(d.blend_color, job.draw->blendColor, sizeof(d.blend_color));
+            d.base_instance = (uint32_t)job.draw->baseInstance;
+            if (job.draw->indexed) {
+                const nx_mtl_draw &draw = *job.draw;
+                nx_bo *indices = draw.indexBuffer->_bo;
+                d.indices = {nx_bo_gpu_addr(indices) + draw.indexOffset,
+                             (uint32_t)(draw.vertexCount * draw.indexSize),
+                             (uint32_t)draw.indexSize,
+                             (int32_t)draw.baseVertex};
+                nx_add_render_bo(bos, &n_bos, indices);
+            }
             nx_bind_render_constants(job.ps->_vs_bin, job.draw->vertexBuffers, d.vs_constants,
                                      bos, &n_bos);
             nx_bind_render_constants(job.ps->_fs_bin, job.draw->fragmentBuffers, d.ps_constants,

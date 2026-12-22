@@ -378,6 +378,55 @@ id nx_fail(NSError **out, NSString *msg)
     sampler->_maxLOD = descriptor.lodMaxClamp;
     return sampler;
 }
+static bool nx_blend_factor(MTLBlendFactor factor, bool source, nx_cmd_blend_factor *out)
+{
+    constexpr nx_cmd_blend_factor factors[] = {
+        NX_BLEND_ZERO, NX_BLEND_ONE, NX_BLEND_SRC_COLOR, NX_BLEND_INV_SRC_COLOR,
+        NX_BLEND_SRC_ALPHA, NX_BLEND_INV_SRC_ALPHA, NX_BLEND_DST_COLOR, NX_BLEND_INV_DST_COLOR,
+        NX_BLEND_DST_ALPHA, NX_BLEND_INV_DST_ALPHA, NX_BLEND_SRC_ALPHA_SATURATE,
+        NX_BLEND_CONST_COLOR, NX_BLEND_INV_CONST_COLOR, NX_BLEND_CONST_ALPHA, NX_BLEND_INV_CONST_ALPHA
+    };
+    static_assert(sizeof(factors) / sizeof(*factors) == MTLBlendFactorOneMinusBlendAlpha + 1);
+    if (factor == MTLBlendFactorUnspecialized) {
+        *out = source ? NX_BLEND_ONE : NX_BLEND_ZERO;
+        return true;
+    }
+    if (factor >= sizeof(factors) / sizeof(*factors) ||
+        (!source && factor == MTLBlendFactorSourceAlphaSaturated))
+        return false;
+    *out = factors[factor];
+    return true;
+}
+
+static bool nx_blend_attachment(MTLRenderPipelineColorAttachmentDescriptor *ca, nx_cmd_blend *blend)
+{
+    const MTLColorWriteMask mask = ca.writeMask == MTLColorWriteMaskUnspecialized
+        ? MTLColorWriteMaskAll : ca.writeMask;
+    if (mask & ~MTLColorWriteMaskAll)
+        return false;
+    blend->disable_mask = (!(mask & MTLColorWriteMaskRed) << 0) |
+                          (!(mask & MTLColorWriteMaskGreen) << 1) |
+                          (!(mask & MTLColorWriteMaskBlue) << 2) |
+                          (!(mask & MTLColorWriteMaskAlpha) << 3);
+    blend->enabled = ca.blendingEnabled;
+    if (!blend->enabled)
+        return true;
+    constexpr nx_cmd_blend_op ops[] = {
+        NX_BLEND_ADD, NX_BLEND_SUBTRACT, NX_BLEND_REVERSE_SUBTRACT,
+        NX_BLEND_MIN, NX_BLEND_MAX, NX_BLEND_ADD
+    };
+    static_assert(sizeof(ops) / sizeof(*ops) == MTLBlendOperationUnspecialized + 1);
+    if (ca.rgbBlendOperation >= sizeof(ops) / sizeof(*ops) ||
+        ca.alphaBlendOperation >= sizeof(ops) / sizeof(*ops))
+        return false;
+    blend->rgb_op = ops[ca.rgbBlendOperation];
+    blend->alpha_op = ops[ca.alphaBlendOperation];
+    return nx_blend_factor(ca.sourceRGBBlendFactor, true, &blend->src_rgb) &&
+           nx_blend_factor(ca.destinationRGBBlendFactor, false, &blend->dst_rgb) &&
+           nx_blend_factor(ca.sourceAlphaBlendFactor, true, &blend->src_alpha) &&
+           nx_blend_factor(ca.destinationAlphaBlendFactor, false, &blend->dst_alpha);
+}
+
 - (id<MTLRenderPipelineState>)newRenderPipelineStateWithDescriptor:(MTLRenderPipelineDescriptor *)descriptor
                                                               error:(NSError **)err
 {
@@ -393,8 +442,7 @@ id nx_fail(NSError **out, NSString *msg)
     if (fmt != MTLPixelFormatBGRA8Unorm && fmt != MTLPixelFormatRGBA8Unorm)
         return nx_fail(err, [NSString stringWithFormat:@"NativeXe: unsupported pipeline color format %lu",
                              (unsigned long)fmt]);
-    if (descriptor.rasterSampleCount != 1 || ca.blendingEnabled ||
-        ca.writeMask != MTLColorWriteMaskAll ||
+    if (descriptor.rasterSampleCount != 1 ||
         descriptor.depthAttachmentPixelFormat != MTLPixelFormatInvalid ||
         descriptor.stencilAttachmentPixelFormat != MTLPixelFormatInvalid ||
         descriptor.alphaToCoverageEnabled || descriptor.alphaToOneEnabled ||
@@ -406,6 +454,8 @@ id nx_fail(NSError **out, NSString *msg)
     }
 
     NXRenderPipelineState *ps = [NXRenderPipelineState new];
+    if (!nx_blend_attachment(ca, &ps->_blend))
+        return nx_fail(err, @"NativeXe: unsupported color write mask or blend configuration");
     ps->_device = self;
     ps->_vertexFunction = (NXFunction *)vf;
     ps->_fragmentFunction = (NXFunction *)ff;

@@ -102,6 +102,37 @@ typedef struct nx_cmd_constant_buffer {
     uint32_t size;
 } nx_cmd_constant_buffer;
 
+typedef enum nx_cmd_blend_factor {
+    NX_BLEND_ZERO, NX_BLEND_ONE,
+    NX_BLEND_SRC_COLOR, NX_BLEND_INV_SRC_COLOR,
+    NX_BLEND_SRC_ALPHA, NX_BLEND_INV_SRC_ALPHA,
+    NX_BLEND_DST_COLOR, NX_BLEND_INV_DST_COLOR,
+    NX_BLEND_DST_ALPHA, NX_BLEND_INV_DST_ALPHA,
+    NX_BLEND_SRC_ALPHA_SATURATE,
+    NX_BLEND_CONST_COLOR, NX_BLEND_INV_CONST_COLOR,
+    NX_BLEND_CONST_ALPHA, NX_BLEND_INV_CONST_ALPHA,
+    NX_BLEND_FACTOR_COUNT
+} nx_cmd_blend_factor;
+
+typedef enum nx_cmd_blend_op {
+    NX_BLEND_ADD, NX_BLEND_SUBTRACT, NX_BLEND_REVERSE_SUBTRACT,
+    NX_BLEND_MIN, NX_BLEND_MAX, NX_BLEND_OP_COUNT
+} nx_cmd_blend_op;
+
+typedef struct nx_cmd_blend {
+    uint8_t enabled;
+    uint8_t disable_mask; /* RGBA bits 0..3 for components with writes disabled. */
+    nx_cmd_blend_factor src_rgb, dst_rgb, src_alpha, dst_alpha;
+    nx_cmd_blend_op rgb_op, alpha_op;
+} nx_cmd_blend;
+
+typedef struct nx_cmd_index_buffer {
+    uint64_t addr;
+    uint32_t size;
+    uint32_t index_size;    /* 2 or 4 bytes; zero for a sequential draw. */
+    int32_t base_vertex;
+} nx_cmd_index_buffer;
+
 typedef struct nx_cmd_draw_3d {
     const nx_cmd_state_mem *state;
     nx_cmd_render_target rt;
@@ -109,6 +140,7 @@ typedef struct nx_cmd_draw_3d {
     uint32_t x, y, width, height;   /* viewport/scissor（像素），M2 传整张 RT */
     uint32_t vertex_count;          /* 3 */
     uint32_t instance_count;        /* 1 */
+    uint32_t base_instance;
     uint32_t first_vertex;          /* 0 */
     uint32_t topology;              /* 0 = triangle list */
     uint32_t flip_y;                /* 1 = Metal NDC（+Y 向上）：viewport m11 取负 */
@@ -120,6 +152,9 @@ typedef struct nx_cmd_draw_3d {
     float sampler_max_lod;
     nx_cmd_constant_buffer vs_constants[NX_MAX_RENDER_BUFFERS];
     nx_cmd_constant_buffer ps_constants[NX_MAX_RENDER_BUFFERS];
+    nx_cmd_index_buffer indices;
+    nx_cmd_blend blend;
+    float blend_color[4];
 } nx_cmd_draw_3d;
 
 /* 发一次完整 3D 绘制（M2 每次全量重发状态）：

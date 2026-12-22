@@ -107,7 +107,7 @@ selector 装 no-op 兜底（覆盖系统 bundle 前的安全前置）；`XeGfxAG
 **验收**
 
 - 桌面完整显示、窗口拖动正常、无回退；
-- 用例：`m3_tex_draw`、`m3_blit_constants`、`m3_desktop`；
+- 用例：`m3_tex_draw`、`m3_blit_constants`、`m3_indexed_blend`、`m3_desktop`；
 - 稳定性：连续跑 ≥ 1 小时不 panic（参考上游的 N 编号测试方式）。
 
 **进度（2026-12-22）**：离屏纹理绘制子集已实现。`m3_tex_draw` 在 Arc 130T 上连续 3 次通过，

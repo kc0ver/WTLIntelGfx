@@ -230,7 +230,9 @@ int nx_emit_vertex_elements(nx_cmd_buf *c, const nx_cmd_draw_3d *draw, uint32_t 
         if (i < count) {
             const nx_cmd_vertex_attribute &attr = draw->attributes[i];
             const uint64_t end = (uint64_t)attr.offset + 4 * attr.components;
-            const uint64_t last = (uint64_t)draw->first_vertex + draw->vertex_count - 1;
+            /* Indexed VF uses the actual index plus base vertex and the programmed VB bound. */
+            const uint64_t last = draw->indices.index_size ? 0 :
+                (uint64_t)draw->first_vertex + draw->vertex_count - 1;
             if (!attr.components || attr.components > 4 || attr.offset > 2047 ||
                 end > draw->vertex_buffer.stride ||
                 last * draw->vertex_buffer.stride + end > draw->vertex_buffer.size)
@@ -345,6 +347,19 @@ extern "C" int nx_cmd_render_draw(nx_cmd_buf *c, const nx_cmd_draw_3d *d)
         return -EINVAL;
     if (!d->width || !d->height || !d->vertex_count)
         return -EINVAL;
+    const nx_cmd_index_buffer &indices = d->indices;
+    if (indices.index_size &&
+        ((indices.index_size != 2 && indices.index_size != 4) ||
+         !indices.addr || (indices.addr % indices.index_size) ||
+         (uint64_t)d->vertex_count * indices.index_size > indices.size))
+        return -EINVAL;
+    const nx_cmd_blend &config = d->blend;
+    if (config.disable_mask > 0xf ||
+        (config.enabled &&
+         ((unsigned)config.rgb_op >= NX_BLEND_OP_COUNT || (unsigned)config.alpha_op >= NX_BLEND_OP_COUNT ||
+          (unsigned)config.src_rgb >= NX_BLEND_FACTOR_COUNT || (unsigned)config.dst_rgb >= NX_BLEND_FACTOR_COUNT ||
+          (unsigned)config.src_alpha >= NX_BLEND_FACTOR_COUNT || (unsigned)config.dst_alpha >= NX_BLEND_FACTOR_COUNT)))
+        return -EINVAL;
     if (d->rt.format != NX_CMD_RT_RGBA8 && d->rt.format != NX_CMD_RT_BGRA8)
         return -ENOTSUP;
     if (!d->pipe.vs_addr || !d->pipe.ps_addr || !d->pipe.vs_size || !d->pipe.ps_size)
@@ -428,17 +443,58 @@ extern "C" int nx_cmd_render_draw(nx_cmd_buf *c, const nx_cmd_draw_3d *d)
         vp.MaximumDepth = 1.0f;
         GFX125_CC_VIEWPORT_pack(nullptr, state + kOffCCViewport, &vp);
     }
-    {
-        struct GFX125_BLEND_STATE blend{};
-        GFX125_BLEND_STATE_pack(nullptr, state + kOffBlend, &blend);
-        struct GFX125_BLEND_STATE_ENTRY entry{};
-        entry.PreBlendColorClampEnable = true;
-        entry.PostBlendColorClampEnable = true;
-        entry.ColorClampRange = COLORCLAMP_RTFORMAT;
-        GFX125_BLEND_STATE_ENTRY_pack(nullptr, state + kOffBlend + 4, &entry);
+    constexpr enum GFX125_3D_Color_Buffer_Blend_Factor factors[] = {
+        BLENDFACTOR_ZERO, BLENDFACTOR_ONE, BLENDFACTOR_SRC_COLOR, BLENDFACTOR_INV_SRC_COLOR,
+        BLENDFACTOR_SRC_ALPHA, BLENDFACTOR_INV_SRC_ALPHA, BLENDFACTOR_DST_COLOR, BLENDFACTOR_INV_DST_COLOR,
+        BLENDFACTOR_DST_ALPHA, BLENDFACTOR_INV_DST_ALPHA, BLENDFACTOR_SRC_ALPHA_SATURATE,
+        BLENDFACTOR_CONST_COLOR, BLENDFACTOR_INV_CONST_COLOR, BLENDFACTOR_CONST_ALPHA, BLENDFACTOR_INV_CONST_ALPHA
+    };
+    constexpr enum GFX125_3D_Color_Buffer_Blend_Function ops[] = {
+        BLENDFUNCTION_ADD, BLENDFUNCTION_SUBTRACT, BLENDFUNCTION_REVERSE_SUBTRACT,
+        BLENDFUNCTION_MIN, BLENDFUNCTION_MAX
+    };
+    static_assert(sizeof(factors) / sizeof(*factors) == NX_BLEND_FACTOR_COUNT);
+    static_assert(sizeof(ops) / sizeof(*ops) == NX_BLEND_OP_COUNT);
+    struct GFX125_BLEND_STATE_ENTRY entry{};
+    entry.WriteDisableRed = config.disable_mask & 1;
+    entry.WriteDisableGreen = config.disable_mask & 2;
+    entry.WriteDisableBlue = config.disable_mask & 4;
+    entry.WriteDisableAlpha = config.disable_mask & 8;
+    entry.PreBlendColorClampEnable = true;
+    entry.PostBlendColorClampEnable = true;
+    entry.ColorClampRange = COLORCLAMP_RTFORMAT;
+    entry.SourceBlendFactor = BLENDFACTOR_ONE;
+    entry.DestinationBlendFactor = BLENDFACTOR_ZERO;
+    entry.SourceAlphaBlendFactor = BLENDFACTOR_ONE;
+    entry.DestinationAlphaBlendFactor = BLENDFACTOR_ZERO;
+    if (config.enabled) {
+        entry.ColorBufferBlendEnable = true;
+        entry.ColorBlendFunction = ops[config.rgb_op];
+        entry.AlphaBlendFunction = ops[config.alpha_op];
+        /* The hardware applies factors even for MIN/MAX, which use unfactored operands. */
+        if (config.rgb_op >= NX_BLEND_MIN) {
+            entry.DestinationBlendFactor = BLENDFACTOR_ONE;
+        } else {
+            entry.SourceBlendFactor = factors[config.src_rgb];
+            entry.DestinationBlendFactor = factors[config.dst_rgb];
+        }
+        if (config.alpha_op >= NX_BLEND_MIN) {
+            entry.DestinationAlphaBlendFactor = BLENDFACTOR_ONE;
+        } else {
+            entry.SourceAlphaBlendFactor = factors[config.src_alpha];
+            entry.DestinationAlphaBlendFactor = factors[config.dst_alpha];
+        }
     }
+    struct GFX125_BLEND_STATE blend{};
+    blend.IndependentAlphaBlendEnable = config.enabled;
+    GFX125_BLEND_STATE_pack(nullptr, state + kOffBlend, &blend);
+    GFX125_BLEND_STATE_ENTRY_pack(nullptr, state + kOffBlend + 4, &entry);
     {
         struct GFX125_COLOR_CALC_STATE cc{};
+        cc.BlendConstantColorRed = d->blend_color[0];
+        cc.BlendConstantColorGreen = d->blend_color[1];
+        cc.BlendConstantColorBlue = d->blend_color[2];
+        cc.BlendConstantColorAlpha = d->blend_color[3];
         GFX125_COLOR_CALC_STATE_pack(nullptr, state + kOffColorCalc, &cc);
     }
     {
@@ -770,7 +826,13 @@ extern "C" int nx_cmd_render_draw(nx_cmd_buf *c, const nx_cmd_draw_3d *d)
                            GFX125_3DSTATE_BLEND_STATE_POINTERS_pack);
         if (ret) return ret;
         struct GFX125_3DSTATE_PS_BLEND pb = { GFX125_3DSTATE_PS_BLEND_header };
-        pb.HasWriteableRT = true;
+        pb.HasWriteableRT = config.disable_mask != 0xf;
+        pb.ColorBufferBlendEnable = entry.ColorBufferBlendEnable;
+        pb.IndependentAlphaBlendEnable = blend.IndependentAlphaBlendEnable;
+        pb.SourceBlendFactor = entry.SourceBlendFactor;
+        pb.DestinationBlendFactor = entry.DestinationBlendFactor;
+        pb.SourceAlphaBlendFactor = entry.SourceAlphaBlendFactor;
+        pb.DestinationAlphaBlendFactor = entry.DestinationAlphaBlendFactor;
         ret = nx_pack_emit(c, GFX125_3DSTATE_PS_BLEND_length, pb,
                            GFX125_3DSTATE_PS_BLEND_pack);
         if (ret) return ret;
@@ -824,11 +886,21 @@ extern "C" int nx_cmd_render_draw(nx_cmd_buf *c, const nx_cmd_draw_3d *d)
     {
         const nx_vs_meta &vs = d->pipe.vs;
         const uint32_t id_slot = vs.input_count;
-        if (vs.input_count) {
+        if (vs.input_count || indices.index_size) {
             struct GFX125_PIPE_CONTROL pc = { GFX125_PIPE_CONTROL_header };
             pc.CommandStreamerStallEnable = true;
             pc.VFCacheInvalidationEnable = true;
             ret = nx_pack_emit(c, GFX125_PIPE_CONTROL_length, pc, GFX125_PIPE_CONTROL_pack);
+            if (ret) return ret;
+        }
+        if (indices.index_size) {
+            struct GFX125_3DSTATE_INDEX_BUFFER ib = { GFX125_3DSTATE_INDEX_BUFFER_header };
+            ib.MOCS = isl_mocs(&dev.isl, ISL_SURF_USAGE_INDEX_BUFFER_BIT, false);
+            ib.L3BypassDisable = true;
+            ib.IndexFormat = indices.index_size == 2 ? INDEX_WORD : INDEX_DWORD;
+            ib.BufferStartingAddress = indices.addr;
+            ib.BufferSize = indices.size;
+            ret = nx_pack_emit(c, GFX125_3DSTATE_INDEX_BUFFER_length, ib, GFX125_3DSTATE_INDEX_BUFFER_pack);
             if (ret) return ret;
         }
         ret = nx_emit_vertex_elements(c, d, mocs);
@@ -859,7 +931,7 @@ extern "C" int nx_cmd_render_draw(nx_cmd_buf *c, const nx_cmd_draw_3d *d)
         sgvs2.XP0ComponentNumber = 0;
         sgvs2.XP0ElementOffset = id_slot;
         sgvs2.XP1Enable = vs.uses_baseinstance;
-        sgvs2.XP1SourceSelect = 0; /* StartingInstanceLocation */
+        sgvs2.XP1SourceSelect = XP1_PARAMETER;
         sgvs2.XP1ComponentNumber = 1;
         sgvs2.XP1ElementOffset = id_slot;
         ret = nx_pack_emit(c, GFX125_3DSTATE_VF_SGVS_2_length, sgvs2,
@@ -974,7 +1046,21 @@ extern "C" int nx_cmd_render_draw(nx_cmd_buf *c, const nx_cmd_draw_3d *d)
     }
 
     /* ---- 3DPRIMITIVE ---- */
-    {
+    if (indices.index_size || d->base_instance || d->pipe.vs.uses_baseinstance) {
+        struct GFX125_3DPRIMITIVE_EXTENDED prim = { GFX125_3DPRIMITIVE_EXTENDED_header };
+        prim.ExtendedParametersPresent = true;
+        prim.PrimitiveTopologyType = (enum GFX125_3D_Prim_Topo_Type)_3DPRIM_TRILIST;
+        prim.VertexAccessType = indices.index_size ? RANDOM : SEQUENTIAL;
+        prim.VertexCountPerInstance = d->vertex_count;
+        prim.StartVertexLocation = d->first_vertex;
+        prim.InstanceCount = d->instance_count ? d->instance_count : 1;
+        prim.StartInstanceLocation = d->base_instance;
+        prim.BaseVertexLocation = indices.base_vertex;
+        prim.ExtendedParameter0 = indices.index_size ? (uint32_t)indices.base_vertex : d->first_vertex;
+        prim.ExtendedParameter1 = d->base_instance;
+        ret = nx_pack_emit(c, GFX125_3DPRIMITIVE_EXTENDED_length, prim, GFX125_3DPRIMITIVE_EXTENDED_pack);
+        if (ret) return ret;
+    } else {
         struct GFX125_3DPRIMITIVE prim = { GFX125_3DPRIMITIVE_header };
         prim.PrimitiveTopologyType = (enum GFX125_3D_Prim_Topo_Type)_3DPRIM_TRILIST;
         prim.VertexAccessType = 0; /* SEQUENTIAL */

@@ -149,6 +149,7 @@ id nx_fail(NSError **out, NSString *msg);
     nx_bo *_fs_bo;
     uint32_t _vertexStride;
     nx_cmd_vertex_attribute _vertexAttributes[NX_CMD_MAX_VERTEX_ATTRIBUTES];
+    nx_cmd_blend _blend;
     MTLPixelFormat _pixelFormat;
     NSString *_label;
     BOOL _compiled;
@@ -167,6 +168,12 @@ typedef struct nx_mtl_draw {
     NSUInteger vertexStart;
     NSUInteger vertexCount;
     NSUInteger instanceCount;
+    NXBuffer *indexBuffer;
+    NSUInteger indexOffset;
+    NSUInteger indexSize;
+    NSInteger baseVertex;
+    NSUInteger baseInstance;
+    BOOL indexed;
     NXRenderPipelineState *pipeline;
     nx_mtl_buffer_binding vertexBuffers[NX_MAX_RENDER_BUFFERS];
     nx_mtl_buffer_binding fragmentBuffers[NX_MAX_RENDER_BUFFERS];
@@ -174,6 +181,7 @@ typedef struct nx_mtl_draw {
     NXSamplerState *fragmentSampler;
     MTLViewport viewport;
     BOOL haveViewport;
+    float blendColor[4];
 } nx_mtl_draw;
 
 // render encoder：clear（loadAction=Clear）+ draw 收集，commit 时逐笔发 nx_cmd_render_draw。
@@ -191,6 +199,7 @@ typedef struct nx_mtl_draw {
     MTLClearColor _clearColor;
     MTLViewport _viewport;
     BOOL _haveViewport;
+    float _blendColor[4];
     nx_mtl_draw _draws[64];
     unsigned _numDraws;
     BOOL _ended;
