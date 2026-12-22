@@ -24,6 +24,7 @@
 | `src/NXCommandBuffer.mm` | `NXBuffer`（GEM BO + WC 映射）、`NXComputeCommandEncoder`（buffer 绑定 / dispatch / 生成 `nx_cmd_compute` + `nx_submit_exec`）、`renderCommandEncoderWithDescriptor:`（只收 color attachment 0，拒绝 depth/stencil，失败时把错误记到 command buffer）、同步 `NXCommandBuffer`（encoder 创建阶段失败会让 `commit` 走到 `Error` 而不是静默 `Completed`） |
 | `src/NXTexture.mm` | M2：`NXTexture`——自有 linear BO（bpr 64B 对齐）或直接导入 IOSurface 的页（`nx_bo_import_host`，base 必须页对齐；size 按页向上取整并用 `mincore` 校验页已映射）；`getBytes:` / `replaceRegion:` / `iosurface` |
 | `src/NXRender.mm` | M2：`NXRenderPipelineState`（VS+FS 各一个 code BO）与 `NXRenderCommandEncoder`（clear + draw 收集，commit 时每个 job 一次同步提交、全量重发状态） |
+| `src/NXProtocolStub.mm` | M2：为 `MTL*` 协议里尚未实现的 selector 安装兜底实现（`+resolveInstanceMethod:` → void/id/标量返回 no-op/nil/0；结构体返回值不猜 ABI），避免系统 bundle 被新应用调用时 unrecognized selector 崩溃 |
 | `build.sh` | 构建 `NXMTLDriver` bundle + 全部 C++ 模块（需要先跑 `build-mesa-macos.sh`） |
 | `build-mesa-macos.sh` | 构建 macOS 所需 Mesa 26.2.5 静态库（NIR + Intel compiler + genxml + isl） |
 
@@ -49,9 +50,9 @@
 ## TODO（按里程碑）
 
 - M1（2026-12-21 真机 PASS）：compute 路径 + `tests/m1_metal_compute.m`（1024/1024 正确；见 `docs/native/m1-run.md`）。
-- M2（2026-12-22 离屏真机 PASS）：`MTLRenderCommandEncoder` 的 clear / draw / `endEncoding`、`NXTexture` 绑定 IOSurface、
-  `setViewport:`、`loadAction=Load/Clear`；`tests/m2_clear.m` + `tests/m2_triangle.m`（512 绿像素）。
-  **未完成**：present / WindowServer 上屏、`'XGDR'` 转发通路验证、`NXMTLDriver.bundle` 重新安装到系统。
-- M3：顶点缓冲、索引、纹理、采样器、混合、深度/模板、blit encoder、异步队列 / fence；
-  覆盖系统 bundle 前需要先把 `MTLRenderCommandEncoder` 剩余协议方法补成安全 no-op（现在只实现了约 20/120 个）。
+- M2（2026-12-22 离屏真机 PASS，新 bundle 已装 `/Library/GPUBundles/`）：`MTLRenderCommandEncoder` 的
+  clear / draw / `endEncoding`、`NXTexture` 绑定 IOSurface、`setViewport:`、`loadAction=Load/Clear`；
+  `tests/m2_clear.m` + `tests/m2_triangle.m`（512 绿像素）；`NXProtocolStub.mm` 给未实现的 `MTL*`
+  协议 selector 装 no-op/nil/0 兜底。**未完成**：重启 WindowServer 验上屏、`'XGDR'` 转发通路验证。
+- M3：顶点缓冲、索引、纹理、采样器、混合、深度/模板、blit encoder、异步队列 / fence。
 - 全程：NSError 统一用 `NXErrorDomain`（见 `docs/native/conventions.md`）。

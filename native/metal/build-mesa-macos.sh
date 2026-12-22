@@ -1,17 +1,18 @@
 #!/bin/bash
 # NativeXe: build the Mesa subset (NIR + intel/compiler + genxml + isl) for macOS x86_64.
 #
-#   MESA_SRC    Mesa source tree (default /tmp/mesa-26.2.5; downloaded if the tarball is missing)
-#   MESA_BUILD  Meson build dir  (default /tmp/mesa-build)
+#   MESA_SRC    Mesa source tree (default $HOME/nx-deps/mesa-26.2.5; downloaded if the tarball is missing)
+#   MESA_BUILD  Meson build dir  (default $HOME/nx-deps/mesa-build)
 #   MESA_VER    Mesa version     (default 26.2.5, same as M0)
 #
+# 依赖放 $HOME/nx-deps 而不是 /tmp：macOS 重启会清空 /tmp。
 # Needs Python >= 3.10 with meson, ninja, mako and packaging on PATH
 # (see docs/native/dependencies.md). The script patches two gating lines in the
 # Mesa source copy so the Intel compiler/NIR libraries are built without enabling
 # a full gallium/vulkan driver on macOS.
 set -euo pipefail
-MS=${MESA_SRC:-/tmp/mesa-26.2.5}
-MB=${MESA_BUILD:-/tmp/mesa-build}
+MS=${MESA_SRC:-$HOME/nx-deps/mesa-26.2.5}
+MB=${MESA_BUILD:-$HOME/nx-deps/mesa-build}
 VER=${MESA_VER:-26.2.5}
 
 if [ ! -f "$MS/meson.build" ]; then

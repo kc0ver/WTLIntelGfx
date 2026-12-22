@@ -67,6 +67,13 @@ int nx_pipeline_compile_stage(NXDevice *dev, NXFunction *fn, nx_air_stage stage,
 
 @implementation NXRenderPipelineState
 
++ (BOOL)resolveInstanceMethod:(SEL)sel
+{
+    if (nx_install_protocol_stub(self, @protocol(MTLRenderPipelineState), sel))
+        return YES;
+    return [super resolveInstanceMethod:sel];
+}
+
 - (int)nx_compileWithError:(NSError **)err
 {
     if (_compiled)
@@ -119,6 +126,14 @@ int nx_pipeline_compile_stage(NXDevice *dev, NXFunction *fn, nx_air_stage stage,
 @end
 
 @implementation NXRenderCommandEncoder
+
++ (BOOL)resolveInstanceMethod:(SEL)sel
+{
+    if (nx_install_protocol_stub(self, @protocol(MTLRenderCommandEncoder), sel) ||
+        nx_install_protocol_stub(self, @protocol(MTLCommandEncoder), sel))
+        return YES;
+    return [super resolveInstanceMethod:sel];
+}
 
 - (id<MTLDevice>)device { return _device; }
 - (NSString *)label { return _label; }

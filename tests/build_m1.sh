@@ -2,7 +2,7 @@
 # SPDX-License-Identifier: BSD-2-Clause
 # NativeXe M1: build NXMTLDriver + m1 tests.
 #
-#   MESA_SRC / MESA_BUILD  Mesa tree/build (default /tmp/mesa-26.2.5, /tmp/mesa-build)
+#   MESA_SRC / MESA_BUILD  Mesa tree/build (default $HOME/nx-deps/mesa-26.2.5, $HOME/nx-deps/mesa-build)
 #   NX_OUT                 output root     (default $HOME/src/NativeXe-build)
 set -euo pipefail
 R=$(cd "$(dirname "$0")/.." && pwd)
@@ -26,8 +26,8 @@ xcrun clang++ -arch x86_64 -fobjc-arc -O2 -mmacosx-version-min=26.0 \
   -framework Foundation -framework Metal -framework IOKit
 
 # CPU-side AIR->NIR->Xe check (no kext needed)
-MS=${MESA_SRC:-/tmp/mesa-26.2.5}
-MB=${MESA_BUILD:-/tmp/mesa-build}
+MS=${MESA_SRC:-$HOME/nx-deps/mesa-26.2.5}
+MB=${MESA_BUILD:-$HOME/nx-deps/mesa-build}
 LIBS=""
 for f in \
   src/intel/compiler/brw/libintel_compiler.a \

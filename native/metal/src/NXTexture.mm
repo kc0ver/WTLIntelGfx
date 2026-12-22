@@ -54,6 +54,14 @@ void nx_texture_common_init(NXTexture *t, NXDevice *dev, MTLTextureDescriptor *d
 
 @implementation NXTexture
 
++ (BOOL)resolveInstanceMethod:(SEL)sel
+{
+    if (nx_install_protocol_stub(self, @protocol(MTLTexture), sel) ||
+        nx_install_protocol_stub(self, @protocol(MTLResource), sel))
+        return YES;
+    return [super resolveInstanceMethod:sel];
+}
+
 - (instancetype)initWithDevice:(NXDevice *)dev
                     descriptor:(MTLTextureDescriptor *)desc
 {

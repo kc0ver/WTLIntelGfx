@@ -1,16 +1,16 @@
 #!/bin/bash
-# NativeXe: build the Metal plugin bundle (NXMTLDriver) for M1 compute.
+# NativeXe: build the Metal plugin bundle (NXMTLDriver) for M1/M2.
 #
-#   MESA_SRC   Mesa source tree (default /tmp/mesa-26.2.5)
-#   MESA_BUILD Mesa build dir   (default /tmp/mesa-build)
+#   MESA_SRC   Mesa source tree (default $HOME/nx-deps/mesa-26.2.5)
+#   MESA_BUILD Mesa build dir   (default $HOME/nx-deps/mesa-build)
 #   NX_OUT     output root      (default $HOME/src/NativeXe-build)
 #
 # Build Mesa first with native/metal/build-mesa-macos.sh.
 set -euo pipefail
 R=$(cd "$(dirname "$0")/../.." && pwd)
 O=${NX_OUT:-$HOME/src/NativeXe-build}/metal
-MS=${MESA_SRC:-/tmp/mesa-26.2.5}
-MB=${MESA_BUILD:-/tmp/mesa-build}
+MS=${MESA_SRC:-$HOME/nx-deps/mesa-26.2.5}
+MB=${MESA_BUILD:-$HOME/nx-deps/mesa-build}
 
 if [ ! -f "$MB/src/compiler/nir/libnir.a" ] || [ ! -f "$MB/src/intel/compiler/brw/libintel_compiler.a" ]; then
   echo "build.sh: Mesa static libs not found in MESA_BUILD=$MB (run native/metal/build-mesa-macos.sh)" >&2
@@ -39,7 +39,7 @@ MESA_INC="-I$MS/include -I$MS/src -I$MS/src/compiler -I$MS/src/compiler/nir -I$M
   -I$MB/src/intel/genxml"
 
 OBJS=""
-for f in NXDevice NXCommandQueue NXCommandBuffer NXTexture NXRender; do
+for f in NXDevice NXCommandQueue NXCommandBuffer NXTexture NXRender NXProtocolStub; do
   $CXX $OBJC $NX_INC -c "$R/native/metal/src/$f.mm" -o "$O/obj/$f.o"
   OBJS="$OBJS $O/obj/$f.o"
 done

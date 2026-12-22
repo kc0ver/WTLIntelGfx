@@ -17,6 +17,14 @@
 
 @implementation NXBuffer
 
++ (BOOL)resolveInstanceMethod:(SEL)sel
+{
+    if (nx_install_protocol_stub(self, @protocol(MTLBuffer), sel) ||
+        nx_install_protocol_stub(self, @protocol(MTLResource), sel))
+        return YES;
+    return [super resolveInstanceMethod:sel];
+}
+
 - (instancetype)initWithDevice:(NXDevice *)dev length:(NSUInteger)length
                        options:(MTLResourceOptions)options
 {
@@ -79,6 +87,14 @@
 @end
 
 @implementation NXComputeCommandEncoder
+
++ (BOOL)resolveInstanceMethod:(SEL)sel
+{
+    if (nx_install_protocol_stub(self, @protocol(MTLComputeCommandEncoder), sel) ||
+        nx_install_protocol_stub(self, @protocol(MTLCommandEncoder), sel))
+        return YES;
+    return [super resolveInstanceMethod:sel];
+}
 
 - (instancetype)init
 {
@@ -299,6 +315,13 @@
 @end
 
 @implementation NXCommandBuffer
+
++ (BOOL)resolveInstanceMethod:(SEL)sel
+{
+    if (nx_install_protocol_stub(self, @protocol(MTLCommandBuffer), sel))
+        return YES;
+    return [super resolveInstanceMethod:sel];
+}
 
 - (instancetype)init
 {

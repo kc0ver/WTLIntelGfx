@@ -52,11 +52,26 @@
 
 ## M2 — 上屏：clear / 全屏三角形 → IOSurface → WindowServer
 
-**当前状态（2026-12-22）：离屏渲染路径全部真机通过，待验证上屏/WindowServer。** 修复 4 个问题后（`nx_compile.cpp` `key.nr_color_regions = 1`、`nx_state_render.cpp` 补 `3DSTATE_DRAWING_RECTANGLE` / `3DSTATE_PRIMITIVE_REPLICATION` / `3DSTATE_BINDING_TABLE_POINTERS_VS/HS/DS/GS`、`isl_view.swizzle = ISL_SWIZZLE_IDENTITY` 及尾部 `TileCacheFlushEnable`/`FlushLLC`/`DCFlushEnable`/`L3FabricFlush`，以及 `tests/m2_clear.m` 小端 BGRA8 红色预期值 `0xFFFF0000u`），进程内插件真机实测：
+**当前状态（2026-12-22 晚）：离屏渲染真机通过并已安装新插件；待重启 WindowServer 验证上屏。**
+已完成的修复：`nx_compile.cpp` `key.nr_color_regions = 1` + `params.max_polygons = 1`；`nx_state_render.cpp` 补
+`3DSTATE_DRAWING_RECTANGLE` / `3DSTATE_PRIMITIVE_REPLICATION` / `3DSTATE_BINDING_TABLE_POINTERS_VS/HS/DS/GS`、
+`isl_view.swizzle = ISL_SWIZZLE_IDENTITY` 及尾部 `TileCacheFlushEnable`/`FlushLLC`/`DCFlushEnable`/`L3FabricFlush`；
+`tests/m2_clear.m` 小端 BGRA8 红色预期值 `0xFFFF0000u`；`NXTexture.mm` IOSurface 小尺寸按页向上取整 + `mincore` 校验；
+`NXCommandBuffer.mm` encoder 创建失败记错误并让 `commit` 走 `Error`；`NXProtocolStub.mm` 为 `MTL*` 协议未实现
+selector 装 no-op 兜底（覆盖系统 bundle 前的安全前置）；`XeGfxAGDC/nvrm-agdc.cpp` 同时匹配
+`AGDC_FB_CLASS` 与 `IONDRVFramebuffer`（本地补丁 0001 把类名改成 `XeGfxIntelFramebuffer`，本机无此服务，
+这是 `debug.xegfx_agdc=-1` 的真正原因）。
+实测（插件重建后，进程内 + 安装后的系统级 `MTLCopyAllDevices` 两种模式）：
 - `m2_clear`：`iosurface clear: first=0xffff0000, 0 of 4096 pixels wrong`、`own texture clear: first=0xff00ff00, 0 of 4096 pixels wrong`、`PASS`；
 - `m2_triangle`：`pixels: green=512 black=3584 other=0 first=0xff00ff00`、`PASS`；
-- M1 回归：`m1_backend_submit` 与 `m1_metal_compute` 均 `PASS`。
-**未完成项**：`NXMTLDriver.bundle` 尚未重新安装到 `/Library/GPUBundles/`；WindowServer 上屏与 `'XGDR'` 转发通路待验证（当前启动 `debug.xegfx_agdc=-1`）。
+- M1 回归：`m1_backend_submit` 与 `m1_metal_compute` 均 `PASS`；
+- 独立探针（`~/nx-deps/probes`）：UNORM 换算、三角形几何/方向、viewport、load/store、stub smoke（未实现 encoder/command buffer 方法不崩且仍出 512 绿像素）全 PASS。
+- 系统状态：`debug.xegfx_agdc=1`、`debug.nvaccel_heads_published=16`、`debug.nvaccel_heads_piped=16`（`--no-ws` 武装）；
+  新 `NXMTLDriver.bundle` 已装到 `/Library/GPUBundles/`（2026-12-22 18:24，`backup-m1-plugin-20261222-182442`）。
+**未完成项**：WindowServer 上屏（需重启 WindowServer，会注销当前会话）；`'XGDR'` 转发通路验证；
+`debug.xegfx_agdc_fbmap: n=0 (noidx 1 ...)` —— 匹配到的 `IONDRVFramebuffer` 没有 `IOFBDependentIndex`
+被 `nvdaAgdcScan()` 过滤，K5 有 `slot[0]=fb` 回退但 0x980 slot 表为空，是否影响配对待上屏验证。
+依赖已迁到 `$HOME/nx-deps`（Mesa 源码/`mesa-build`/`py312` 工具链；`/tmp` 重启会清空）。
 
 **目标**：最简 render pass 走原生路径，画到 IOSurface，WindowServer 把结果显示在面板上。
 

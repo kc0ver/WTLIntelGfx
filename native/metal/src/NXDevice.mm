@@ -47,6 +47,13 @@ id nx_fail(NSError **out, NSString *msg)
 
 @implementation NXDevice
 
++ (BOOL)resolveInstanceMethod:(SEL)sel
+{
+    if (nx_install_protocol_stub(self, @protocol(MTLDevice), sel))
+        return YES;
+    return [super resolveInstanceMethod:sel];
+}
+
 + (void)load
 {
     os_log(OS_LOG_DEFAULT, "NativeXe: NXDevice +load (pid %d)", getpid());
@@ -433,6 +440,13 @@ id nx_fail(NSError **out, NSString *msg)
 
 @implementation NXLibrary
 
++ (BOOL)resolveInstanceMethod:(SEL)sel
+{
+    if (nx_install_protocol_stub(self, @protocol(MTLLibrary), sel))
+        return YES;
+    return [super resolveInstanceMethod:sel];
+}
+
 - (void)dealloc
 {
     if (_module)
@@ -506,6 +520,13 @@ id nx_fail(NSError **out, NSString *msg)
 
 @implementation NXFunction
 
++ (BOOL)resolveInstanceMethod:(SEL)sel
+{
+    if (nx_install_protocol_stub(self, @protocol(MTLFunction), sel))
+        return YES;
+    return [super resolveInstanceMethod:sel];
+}
+
 - (NSString *)name { return _name; }
 - (MTLFunctionType)functionType { return _type; }
 - (NSString *)label { return _name; }
@@ -516,6 +537,13 @@ id nx_fail(NSError **out, NSString *msg)
 @end
 
 @implementation NXComputePipelineState
+
++ (BOOL)resolveInstanceMethod:(SEL)sel
+{
+    if (nx_install_protocol_stub(self, @protocol(MTLComputePipelineState), sel))
+        return YES;
+    return [super resolveInstanceMethod:sel];
+}
 
 - (void)dealloc
 {

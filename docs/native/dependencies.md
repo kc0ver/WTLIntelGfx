@@ -51,19 +51,26 @@ make -C backend/linux-i915 clean all               # 链接 nx_i915_probe
 ## macOS 构建（M1 实际做法，2026-12-21）
 
 在 macOS 26 x86_64 上只需要 NIR + Intel compiler + genxml + isl 的静态库；不需要 libdrm（`backend/xnu-i915/include/uapi` 已自带 Mesa 的 DRM UAPI 头）。
+**依赖目录用 `$HOME/nx-deps`（不要放 `/tmp`：macOS 重启会清空 `/tmp`，2026-12-22 已因此重建过两次）。**
 
 ```bash
-# 1) 下载 Mesa 26.2.5 源码（约 69MB）
-curl -L -o /tmp/mesa-26.2.5.tar.xz https://archive.mesa3d.org/mesa-26.2.5.tar.xz
-tar -C /tmp -xJf /tmp/mesa-26.2.5.tar.xz
+# 1) 下载 Mesa 26.2.5 源码（约 69MB；需要代理时给 curl 加 -x 或设 http_proxy）
+mkdir -p ~/nx-deps && cd ~/nx-deps
+curl -L -o mesa-26.2.5.tar.xz https://archive.mesa3d.org/mesa-26.2.5.tar.xz
+tar -xJf mesa-26.2.5.tar.xz
 
-# 2) Python >= 3.10 + meson/ninja/mako/packaging（系统 Python 3.9 不够）
-#    本机用 uv 安装 Python 3.12 与依赖，然后把 python3.12 的 bin 放到 PATH 前面
+# 2) Python >= 3.10 + meson/ninja/mako/packaging/pyyaml（系统 Python 3.9 不够）
+#    本机用 uv 装的 Python 3.12（~/.local/bin/python3.12），依赖装在 ~/nx-deps/py312：
+mkdir -p ~/nx-deps/pybin ~/nx-deps/py312
+ln -sf ~/.local/bin/python3.12 ~/nx-deps/pybin/python
+~/.local/bin/python3.12 -m pip install --target ~/nx-deps/py312 'meson>=1.4' ninja mako packaging pyyaml
+chmod +x ~/nx-deps/py312/bin/meson
+export PATH=$HOME/nx-deps/pybin:$HOME/nx-deps/py312/bin:$PATH PYTHONPATH=$HOME/nx-deps/py312
 
 # 3) 构建 Mesa 静态库（脚本会幂等地修正 Mesa 的两处驱动门控，不改本仓库内核栈）
-MESA_SRC=/tmp/mesa-26.2.5 MESA_BUILD=/tmp/mesa-build bash native/metal/build-mesa-macos.sh
+bash native/metal/build-mesa-macos.sh        # 默认 ~/nx-deps/mesa-26.2.5 -> ~/nx-deps/mesa-build
 
-# 4) 构建 NXMTLDriver + M1 测试（默认输出到 ~/src/NativeXe-build；可用 NX_OUT 覆盖）
+# 4) 构建 NXMTLDriver + M1/M2 测试（默认输出到 ~/src/NativeXe-build；可用 NX_OUT 覆盖）
 NX_OUT=/tmp/NativeXe-build bash tests/build_m1.sh
 ```
 

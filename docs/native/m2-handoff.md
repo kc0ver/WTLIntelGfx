@@ -1,21 +1,27 @@
-# M2 交接文档（2026-12-22 收尾版：离屏渲染已提交，M2 验收仍缺上屏）
+# M2 交接文档（2026-12-22 晚：离屏通过、AGDC 已起、新插件已装；只剩重启 WindowServer 验上屏）
 
 > 面向接手的 agent。目标见 `docs/native/milestones.md` M2：最简 render pass 走原生路径，画到 IOSurface，
 > 由 WindowServer 上屏。
-> **现状：离屏渲染（clear / 全屏三角形）真机 PASS、已独立认证并提交；M2 验收里的「WindowServer 上屏可见」与
-> M1 遗留的 `'XGDR'` 通路仍未验证，系统里装的还是 M1 版插件。**
+> **现状：离屏渲染真机 PASS；AGDC 修复生效（`debug.xegfx_agdc=1`）；编码器协议兜底已加；新
+> `NXMTLDriver.bundle` 已安装并在系统级 `MTLCopyAllDevices` 模式验证。M2 验收只剩 WindowServer 上屏
+> （需重启 WindowServer，会注销会话）与 `'XGDR'` 通路验证。依赖已从 `/tmp` 迁到 `$HOME/nx-deps`。**
 
 ## 1. 现状结论
 
-- ✅ VS/FS 编译、Metal 渲染类、gen125 3D 状态序列全通，**真机出图**。
+- ✅ VS/FS 编译、Metal 渲染类、gen125 3D 状态序列全通，**真机出图**；进程内与系统级两种模式都通过。
 - ✅ `m2_clear` PASS（IOSurface BGRA8 `0xffff0000` 0/4096 错；自有 BO RGBA8 `0xff00ff00` 0/4096 错）。
 - ✅ `m2_triangle` PASS（`green=512 black=3584 other=0`）。
 - ✅ M1 回归 PASS（`m1_backend_submit`、`m1_metal_compute`）。
-- ✅ 收尾已做：IOSurface 小尺寸导入修好（16×16 也 PASS）、encoder 创建失败不再静默 `Completed`、
-  `NX_RENDER_DUMP` 调试代码删除、5 个 `README.md` 更新、代码已提交。
-- ⛔ 未完成：把新 `NXMTLDriver.bundle` 装进 `/Library/GPUBundles/`（现装的是 12-21 22:35 的 M1 版，
-  13,912,144 字节）；WindowServer 上屏；`'XGDR'` 转发通路；AGDC 仍 `-1`（根因已定位并改好源码，
-  kext 已编出但**未安装**）。
+- ✅ 收尾：IOSurface 小尺寸导入修好（16×16 PASS）、encoder 创建失败不再静默 `Completed`、`NX_RENDER_DUMP` 已删、
+  5 个 README + 文档已更新。
+- ✅ **AGDC**：`debug.xegfx_agdc=1`、`heads_published=16`、`heads_piped=16`（`arm-gpu.sh --no-ws`）。
+- ✅ **协议兜底**：`native/metal/src/NXProtocolStub.mm` 为 `MTL*` 协议未实现 selector 装 no-op/nil/0
+  （`+resolveInstanceMethod:`；结构体返回值不猜 ABI）。`stub_smoke` 探针验证调用未实现 encoder/command buffer
+  方法不崩且仍出 512 绿像素。
+- ✅ **新插件已装**：`/Library/GPUBundles/NXMTLDriver.bundle`（14,017,072 字节，12-22 18:24；备份
+  `/Library/XeGfx/backup-m1-plugin-20261222-182442`）；不带 `NX_TEST_PLUGIN` 的 `m2_clear`/`m2_triangle`/`m1_metal_compute` 全 PASS。
+- ⛔ 未完成：重启 WindowServer 验上屏（会注销当前会话）；`'XGDR'` 转发通路验证；
+  `debug.xegfx_agdc_fbmap: n=0 (noidx 1 range 0 dup 0 gpu 1 hole 0)` —— 见 §4。
 
 ## 2. 修复的根因
 
@@ -38,15 +44,17 @@
 ## 3. 复验记录（2026-12-22）
 
 ```bash
-export PATH=/tmp/nx-pybin:/tmp/nx-py312/bin:$PATH PYTHONPATH=/tmp/nx-py312
+export PATH=$HOME/nx-deps/pybin:$HOME/nx-deps/py312/bin:$PATH PYTHONPATH=$HOME/nx-deps/py312
 NX_OUT=$PWD/out bash tests/build_m2.sh      # clean rebuild 插件 + out/m2_clear / out/m2_triangle
-NX_TEST_PLUGIN=$PWD/out/metal/NXMTLDriver ./out/m2_clear
-NX_TEST_PLUGIN=$PWD/out/metal/NXMTLDriver ./out/m2_triangle
+NX_TEST_PLUGIN=$PWD/out/metal/NXMTLDriver ./out/m2_clear      # 进程内模式
+./out/m2_clear                                                 # 系统级（用已装 bundle，MTLCopyAllDevices）
+./out/m2_triangle
 ```
 
 - clean rebuild 后 `m2_clear` / `m2_triangle` / `m1_metal_compute` / `m1_backend_submit` 全 PASS；
   `ReadLints` 对全部改动文件无诊断。
-- 独立认证探针（临时、不入库：`/tmp/m2_cert.m`、`/tmp/m2_cert_a.m`、`/tmp/m2_nilenc.m`）：
+- 独立认证探针（源码存在 `~/nx-deps/probes/`，不进仓库）：`m2_cert`（UNORM/几何/viewport/load-store）、
+  `m2_cert_a`（IOSurface 尺寸）、`m2_nilenc`（nil encoder → Error）、`stub_smoke`（未实现协议方法兜底）。
 
 | 检查项 | 结果 |
 |---|---|
@@ -57,20 +65,22 @@ NX_TEST_PLUGIN=$PWD/out/metal/NXMTLDriver ./out/m2_triangle
 | encoder 创建失败（nil descriptor） | `encoder=nil`、`status=5 (Error)`、带 `NXErrorDomain` 描述 → 不再静默成功 |
 
 - 渲染路径没有对 RT 内存的 CPU 写入（`NXTexture` 只在创建时把自有 BO 清零；`nx_state_render.cpp` 只写状态内存）。
+- 新插件安装后（12-22 18:24）**不带 `NX_TEST_PLUGIN`** 的系统级 `m2_clear` / `m2_triangle` / `m1_metal_compute`
+  也全 PASS；`stub_smoke` PASS（调用 20+ 个 M2 未实现的 encoder/command buffer 方法无崩溃，仍 512 绿像素）。
 
 ## 4. 剩余工作（按优先级）
 
-1. **AGDC 未起（`debug.xegfx_agdc=-1`）**：根因是 `kexts/XeGfxAGDC/nvrm-agdc.cpp` 的 `nvdaAgdcTargets()`
-   用 `copyMatchingService()` 只取任意一个 `IONDRVFramebuffer`，拿到固件的 `.Display_boot`（无 `IOPCIDevice` 祖先）
-   就放弃。源码已改为 `getMatchingServices()` 遍历并挑第一个祖先是 `IOPCIDevice` 且 `vendor-id == 0x8086` 的
-   framebuffer（带 `FBLOG` 计数日志）。已用 wtl 的编译参数编出
-   `/tmp/XeGfxAGDC-build/XeGfxAGDC.kext`（cc/ld 均 0 错），**尚未安装**——安装需要替换
-   `/Library/Extensions/XeGfxAGDC.kext` + 重建 AuxKC + 重启，然后 `arm-gpu.sh --no-ws`，
-   用 `sysctl debug.xegfx_agdc` 变 `1`、`debug.nvaccel_heads_piped != 0` 判定成功。
-2. **M2 验收缺口**：装新 `NXMTLDriver.bundle`（`NX_OUT=$PWD/out sudo -E bash tools/nx/install-m1-plugin.sh`）→
-   验证 WindowServer 上屏 → 验证 `'XGDR'` 转发通路。覆盖系统 bundle 前先把 `MTLRenderCommandEncoder`
-   剩余协议方法补成安全 no-op（SDK 头里有 120 个方法声明，现在只实现约 20 个），否则新启动应用可能
-   因未实现选择器崩溃；`lsof` 显示当前有 33 个进程仍持有 M1 版 bundle。
+1. **重启 WindowServer 验上屏（会注销当前会话，需先征得用户同意）**：
+   - 当前 `debug.xegfx_agdc=1`、`heads_published=16`、`heads_piped=16`，kernel stack 已 `--no-ws` 武装；
+     新插件已装且系统级离屏测试 PASS。`arm-gpu.sh` 不带 `--no-ws` 会重启 WindowServer（并带崩溃循环守卫）。
+   - 风险点：`debug.xegfx_agdc_fbmap: n=0 (noidx 1 range 0 dup 0 gpu 1 hole 0)` —— 唯一匹配到的
+     `IONDRVFramebuffer`（id 0x100000527，父节点 `GFX0` `IOPCIDevice` vendor 0x8086）没有
+     `IOFBDependentIndex` 属性，被 `nvdaAgdcScan()` 的 `noidx` 过滤，slot 表为空。K5 应答在 `nh==0` 时
+     回退 `slot[0]=fb`（`nvrm-agdc.cpp` 约 144 行），但 `0x980` slot 表仍报 n=0；若 WindowServer 仍找不到配对
+     显示管道，可在 `nvdaAgdcScan()` 对缺少 `IOFBDependentIndex` 的 framebuffer 回退到 slot 0
+     （需再编/装 kext + 重建 AuxKC + 重启）。
+2. **`'XGDR'` 转发通路验证**：WindowServer 沙盒下 `/dev/dri` 只读 clone 节点 → `NMXAccel` `'XGDR'` user client
+   （`native/metal` 插件与 `backend/xnu-i915` 已有实现，见 `findings.md`）。
 3. **M3 预告**：`nr_color_regions = 1` 硬编码（多 RT 要由 pipeline 决定）；`nx_cmd_render_draw`
    每次 draw 全量重发状态；每个 job 一次同步提交；仅单 color attachment / triangle list / 无深度模板 /
    无顶点缓冲；RT 基址要求 4 KB 对齐；`native/xe-plan` 尚未接入。
@@ -88,12 +98,13 @@ NX_TEST_PLUGIN=$PWD/out/metal/NXMTLDriver ./out/m2_triangle
 | `native/metal/src/NXMetal.h` | `NXTexture` / `NXRenderPipelineState` / `NXRenderCommandEncoder` / `NXDevice` 新方法声明 |
 | `native/metal/src/NXTexture.mm`（新） | 自有 linear BO + IOSurface 零拷贝导入（页向上取整 + `mincore` 校验）；`getBytes:` / `replaceRegion:` / `iosurface` |
 | `native/metal/src/NXRender.mm`（新） | pipeline 编译（VS+FS 各一个 code BO）、encoder（clear + draw，每 job 一次同步提交） |
+| `native/metal/src/NXProtocolStub.mm`（新） | M2：`MTL*` 协议未实现 selector 的 no-op/nil/0 兜底（`+resolveInstanceMethod:`；结构体返回值不猜 ABI）；各 `NX*` 类加 `+resolveInstanceMethod:` |
 | `native/metal/src/NXDevice.mm` | `newTextureWithDescriptor:` / `...iosurface:plane:` / `newRenderPipelineStateWithDescriptor:error:` / `nx_clearPipelineForFormat:color:error:`（clear 用 `newLibraryWithSource:` 现编 MSL） |
 | `native/metal/src/NXCommandBuffer.mm` | `renderCommandEncoderWithDescriptor:`（仅 color attachment 0，拒绝 depth/stencil，失败记错误）；commit 按 encoder 类型分发 |
-| `native/metal/build.sh` | 加入 `NXTexture.mm` / `NXRender.mm` / `nx_state_render.cpp` |
+| `native/metal/build.sh` | 加入 `NXTexture.mm` / `NXRender.mm` / `NXProtocolStub.mm` / `nx_state_render.cpp` |
 | `tests/m2_clear.m` / `tests/m2_triangle.m` / `tests/build_m2.sh`（新） | M2 用例与构建脚本 |
 | `docs/native/milestones.md` + 5 个 `README.md` | 状态与接口文档 |
-| `kexts/XeGfxAGDC/nvrm-agdc.cpp`（单独提交） | `nvdaAgdcTargets()` 改为遍历匹配项（AGDC 起不来的根因） |
+| `kexts/XeGfxAGDC/nvrm-agdc.cpp`（单独提交 `d312a21` + `7c43e10`） | `nvdaAgdcTargets()` / `nvdaAgdcScan()`：遍历全部匹配项 + 同时尝试 `AGDC_FB_CLASS` 与 `IONDRVFramebuffer`，保留 `IOPCIDevice` 祖先 + `vendor-id 0x8086` 过滤 |
 
 ### 关键设计决定（接手时不要推翻）
 
@@ -114,17 +125,30 @@ NX_TEST_PLUGIN=$PWD/out/metal/NXMTLDriver ./out/m2_triangle
 只编仓库基线会**丢掉 K5 BGRA(0x10001) / colour stages(1/2/4)** 等能力（`arm-gpu.sh` 会写
 `debug.xegfx_agdc_k5_bgra=1 debug.xegfx_agdc_k5_colour=1`），CoreDisplay 会退回每帧一次全屏 GPUPass。
 正确做法：`git apply -p1 --include='kexts/XeGfxAGDC/*' <patch>`（三个补丁按 0001 → 0008 → 0016 顺序），
-再叠上本仓库 `nvdaAgdcTargets()` 的遍历修复，然后按 §7 的参数编译。校验方式：
+再叠上本仓库 `nvdaAgdcTargets()` / `nvdaAgdcScan()` 的修复（遍历 + 双类名匹配，已提交 `7c43e10`），
+然后按 §7 的参数编译。**注意补丁 0001 会把 `AGDC_FB_CLASS` 改成 `"XeGfxIntelFramebuffer"`，但本机
+XeGfxIntelFB 0.10.2 发布的 framebuffer 类名是 `IONDRVFramebuffer`（registry 里没有 `XeGfxIntelFramebuffer`），
+所以仓库源码里的双类名回退不能删，否则 `debug.xegfx_agdc` 会退回 `-1`。** 校验方式：
 `comm -23 <(strings -a 已装二进制 | sort -u) <(strings -a 新二进制 | sort -u)` 里不应再出现
 `xegfx_agdc_k5_bgra` / `xegfx_agdc_k5_colour` / `xegfxagdcnobgra` 等特性字符串。
 
 ## 7. 环境备忘
 
-- `/tmp` 依赖（重启会丢）：Mesa 26.2.5 源码 + `/tmp/mesa-build` 静态库、`/tmp/nx-py312`（meson/ninja/mako/pyyaml）、
-  `/tmp/nx-pybin/python3`；下载走代理 `http://127.0.0.1:7897`；重建用 `native/metal/build-mesa-macos.sh`。
-- 单文件快速重编 + 重链（临时脚本）：`/tmp/relink.sh <源文件>`（约 1.5 秒）；全量 `native/metal/build.sh` 约 58 秒。
+- **依赖目录（不要放 `/tmp`，重启会清空）**：`$HOME/nx-deps/`
+  - `$HOME/nx-deps/mesa-26.2.5`（源码）、`$HOME/nx-deps/mesa-build`（静态库；`build-mesa-macos.sh` 默认指向这里）
+  - `$HOME/nx-deps/pybin/python` → `~/.local/bin/python3.12`；`$HOME/nx-deps/py312`（meson/ninja/mako/packaging/pyyaml）
+  - 重建：`export PATH=$HOME/nx-deps/pybin:$HOME/nx-deps/py312/bin:$PATH PYTHONPATH=$HOME/nx-deps/py312;
+    bash native/metal/build-mesa-macos.sh`（脚本与 tests 的默认路径已改为 `$HOME/nx-deps`）
+  - `$HOME/nx-deps/probes/`：独立认证探针源码（临时性质，不进仓库）
+- `native/metal/build.sh` 全量重编约 58 秒；`tests/build_m2.sh` 一并重建两个 M2 用例。
 - 内核栈：`printf '%s\n' '<sudo 密码>' | sudo -S bash /Users/xiake/Desktop/xegfx/package/scripts/arm-gpu.sh --no-ws`
-  （用户已授权 sudo；密码不落盘）。
+  （用户已授权 sudo；密码不落盘；不带 `--no-ws` 会重启 WindowServer 并注销会话）。
+- 新插件安装：`printf '%s\n' '<sudo 密码>' | sudo -S env NX_OUT=$PWD/out bash tools/nx/install-m1-plugin.sh`
+  （会替换 `/Library/GPUBundles/NXMTLDriver.bundle`、重建 AuxKC；本次执行于 12-22 18:24，备份
+  `/Library/XeGfx/backup-m1-plugin-20261222-182442`）。
+- AGDC kext 安装备份：`/Library/XeGfx/backup-agdc-20261222-005415`（最终版；deploy 脚本逻辑与
+  `tools/nx/install-m1-plugin.sh` 的 `rebuild_auxkc` 相同，替换 `/Library/Extensions/XeGfxAGDC.kext` +
+  `kmutil create -n aux ...`；`kmutil unload -b org.watchthelight.XeGfxAGDC` 可以，但 `kmutil load` 要求重启才生效）。
 - AGDC kext 编译参数（来自 `/Users/xiake/Desktop/xegfx/research/wtl/build/build_xegfxagdc.sh`）：
   `xcrun clang++ -arch x86_64 -fapple-kext -mkernel -nostdinc -I$KHDR -I$D -DKERNEL -DKERNEL_PRIVATE
   -DDRIVER_PRIVATE -DAPPLE -DNeXT -DNMX_XEGFX -std=c++17 -fno-rtti -fno-exceptions -fno-builtin -fno-common -O2`，

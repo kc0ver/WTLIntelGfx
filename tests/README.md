@@ -40,14 +40,17 @@ $NX_OUT/m1_metal_compute   # 系统级；进程内加 NX_TEST_PLUGIN=$NX_OUT/met
 M2 构建与运行（需要已加载 XeGfx 内核栈；进程内 `dlopen` 模式不需要改系统 bundle）：
 
 ```bash
-NX_OUT=/tmp/NativeXe-build bash tests/build_m2.sh
-NX_TEST_PLUGIN=$NX_OUT/metal/NXMTLDriver NX_LOG=info $NX_OUT/m2_clear
+export PATH=$HOME/nx-deps/pybin:$HOME/nx-deps/py312/bin:$PATH PYTHONPATH=$HOME/nx-deps/py312
+NX_OUT=$PWD/out bash tests/build_m2.sh
+NX_TEST_PLUGIN=$NX_OUT/metal/NXMTLDriver NX_LOG=info $NX_OUT/m2_clear   # 进程内
+./out/m2_clear                                                          # 系统级（已装 bundle）
 NX_TEST_PLUGIN=$NX_OUT/metal/NXMTLDriver NX_LOG=info $NX_OUT/m2_triangle
 ```
 
-M2 尚未完成的验收项：WindowServer 上屏可见、`'XGDR'` 转发通路、把新 `NXMTLDriver.bundle` 装进
-`/Library/GPUBundles/`（系统里仍是 M1 版）。覆盖系统 bundle 前需要先补齐 `MTLRenderCommandEncoder`
-剩余协议方法（现在只实现约 20/120 个），否则新启动应用可能因未实现选择器崩溃。
+M2 尚未完成的验收项：WindowServer 上屏可见（需重启 WindowServer，会注销会话）、`'XGDR'` 转发通路验证。
+新 `NXMTLDriver.bundle` 已装到 `/Library/GPUBundles/`（2026-12-22 18:24）；未实现的 `MTL*` 协议方法由
+`native/metal/src/NXProtocolStub.mm` 兜底（no-op/nil/0），系统级（不带 `NX_TEST_PLUGIN`）`m2_clear` /
+`m2_triangle` / `m1_metal_compute` 均 PASS。
 
 ## M3 — render encoder 子集 / 桌面
 

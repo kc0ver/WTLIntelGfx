@@ -5,6 +5,13 @@
 
 @implementation NXCommandQueue
 
++ (BOOL)resolveInstanceMethod:(SEL)sel
+{
+    if (nx_install_protocol_stub(self, @protocol(MTLCommandQueue), sel))
+        return YES;
+    return [super resolveInstanceMethod:sel];
+}
+
 - (id<MTLDevice>)device { return _device; }
 - (NSString *)label { return _label; }
 - (void)setLabel:(NSString *)label { _label = [label copy]; }

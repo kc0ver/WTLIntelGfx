@@ -2,7 +2,7 @@
 # SPDX-License-Identifier: BSD-2-Clause
 # NativeXe M2: build NXMTLDriver + m2 tests.
 #
-#   MESA_SRC / MESA_BUILD  Mesa tree/build (default /tmp/mesa-26.2.5, /tmp/mesa-build)
+#   MESA_SRC / MESA_BUILD  Mesa tree/build (default $HOME/nx-deps/mesa-26.2.5, $HOME/nx-deps/mesa-build)
 #   NX_OUT                 output root     (default $HOME/src/NativeXe-build)
 set -euo pipefail
 R=$(cd "$(dirname "$0")/.." && pwd)
