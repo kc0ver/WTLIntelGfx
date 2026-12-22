@@ -9,6 +9,8 @@
 {
     if (nx_install_protocol_stub(self, @protocol(MTLCommandQueue), sel))
         return YES;
+    if (nx_install_catchall_stub(self, sel))
+        return YES;
     return [super resolveInstanceMethod:sel];
 }
 

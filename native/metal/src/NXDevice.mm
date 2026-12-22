@@ -51,6 +51,8 @@ id nx_fail(NSError **out, NSString *msg)
 {
     if (nx_install_protocol_stub(self, @protocol(MTLDevice), sel))
         return YES;
+    if (nx_install_catchall_stub(self, sel))
+        return YES;
     return [super resolveInstanceMethod:sel];
 }
 
@@ -444,6 +446,8 @@ id nx_fail(NSError **out, NSString *msg)
 {
     if (nx_install_protocol_stub(self, @protocol(MTLLibrary), sel))
         return YES;
+    if (nx_install_catchall_stub(self, sel))
+        return YES;
     return [super resolveInstanceMethod:sel];
 }
 
@@ -524,6 +528,8 @@ id nx_fail(NSError **out, NSString *msg)
 {
     if (nx_install_protocol_stub(self, @protocol(MTLFunction), sel))
         return YES;
+    if (nx_install_catchall_stub(self, sel))
+        return YES;
     return [super resolveInstanceMethod:sel];
 }
 
@@ -541,6 +547,8 @@ id nx_fail(NSError **out, NSString *msg)
 + (BOOL)resolveInstanceMethod:(SEL)sel
 {
     if (nx_install_protocol_stub(self, @protocol(MTLComputePipelineState), sel))
+        return YES;
+    if (nx_install_catchall_stub(self, sel))
         return YES;
     return [super resolveInstanceMethod:sel];
 }

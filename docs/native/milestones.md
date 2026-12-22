@@ -68,9 +68,13 @@ selector 装 no-op 兜底（覆盖系统 bundle 前的安全前置）；`XeGfxAG
 - 独立探针（`~/nx-deps/probes`）：UNORM 换算、三角形几何/方向、viewport、load/store、stub smoke（未实现 encoder/command buffer 方法不崩且仍出 512 绿像素）全 PASS。
 - 系统状态：`debug.xegfx_agdc=1`、`debug.nvaccel_heads_published=16`、`debug.nvaccel_heads_piped=16`（`--no-ws` 武装）；
   新 `NXMTLDriver.bundle` 已装到 `/Library/GPUBundles/`（2026-12-22 18:24，`backup-m1-plugin-20261222-182442`）。
-**未完成项**：WindowServer 上屏（需重启 WindowServer，会注销当前会话）；`'XGDR'` 转发通路验证；
-`debug.xegfx_agdc_fbmap: n=0 (noidx 1 ...)` —— 匹配到的 `IONDRVFramebuffer` 没有 `IOFBDependentIndex`
-被 `nvdaAgdcScan()` 过滤，K5 有 `slot[0]=fb` 回退但 0x980 slot 表为空，是否影响配对待上屏验证。
+**未完成项**：WindowServer 上屏（2026-12-22 18:28 首次尝试：新 bundle 已加载，但 SkyLight
+`CompositorMetal::new_compositor` 调私有 SPI `setCompletionQueue:` 触发 unrecognized selector，WindowServer
+崩溃循环导致卡死强制重启；已加 `nx_install_catchall_stub()` 兜底并 18:47 重装 bundle，`stub_spi` 探针通过，
+待重试）；`'XGDR'` 转发通路验证；`debug.xegfx_agdc_fbmap: n=0 (noidx 1 ...)` —— 匹配到的
+`IONDRVFramebuffer` 没有 `IOFBDependentIndex` 被 `nvdaAgdcScan()` 过滤，K5 有 `slot[0]=fb` 回退但 0x980 slot 表为空。
+另：未武装 GPU 栈时面板由 `XeGfxIntelFramebuffer` 驱动，缩放/HiDPI/亮度正常；武装后显示节点变回普通
+`IONDRVFramebuffer`（Unknown Display），HiDPI/亮度消失（XeGfxIntelFB 的 EDID/背光属性不在那条路径上）。
 依赖已迁到 `$HOME/nx-deps`（Mesa 源码/`mesa-build`/`py312` 工具链；`/tmp` 重启会清空）。
 
 **目标**：最简 render pass 走原生路径，画到 IOSurface，WindowServer 把结果显示在面板上。

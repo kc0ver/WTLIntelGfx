@@ -44,6 +44,8 @@ int nx_log_enabled(void);
 
 // M2：MTL* 协议里未实现的选择器兜底（返回类型为 void/id/标量时装 no-op）。
 extern "C" BOOL nx_install_protocol_stub(Class cls, Protocol *proto, SEL sel);
+// 协议里也没有的私有 SPI（如 WindowServer 的 setCompletionQueue:）的最终兜底：装返回 0 的 no-op。
+extern "C" BOOL nx_install_catchall_stub(Class cls, SEL sel);
 
 // 内部辅助：把 NSError 写回 out 并返回 nil。
 id nx_fail(NSError **out, NSString *msg);

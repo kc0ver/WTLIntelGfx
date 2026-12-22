@@ -20,8 +20,20 @@
   方法不崩且仍出 512 绿像素。
 - ✅ **新插件已装**：`/Library/GPUBundles/NXMTLDriver.bundle`（14,017,072 字节，12-22 18:24；备份
   `/Library/XeGfx/backup-m1-plugin-20261222-182442`）；不带 `NX_TEST_PLUGIN` 的 `m2_clear`/`m2_triangle`/`m1_metal_compute` 全 PASS。
-- ⛔ 未完成：重启 WindowServer 验上屏（会注销当前会话）；`'XGDR'` 转发通路验证；
-  `debug.xegfx_agdc_fbmap: n=0 (noidx 1 range 0 dup 0 gpu 1 hole 0)` —— 见 §4。
+- ⛔ 未完成：重启 WindowServer 验上屏。**2026-12-22 18:28 首次尝试失败**：WindowServer 加载新 bundle 后
+  `CompositorMetal::new_compositor` 调私有 SPI `-[MTLCommandQueue setCompletionQueue:]`（不在公开
+  `MTLCommandQueue` 协议里）→ unrecognized selector → SIGABRT 崩溃循环（crash report consecutiveCrashCount 6），
+  桌面卡死、用户强制重启。**已修**：`NXProtocolStub.mm` 加 `nx_install_catchall_stub()`，所有 `NX*` 类的
+  `+resolveInstanceMethod:` 在协议查不到时再装一个忽略参数、返回 0 的兜底 IMP（void/id/整数/BOOL 安全）。
+  `stub_spi` 探针验证 `setCompletionQueue:` / `setSubmissionQueue:` / 未知 getter 不再崩溃；新 bundle 已于 18:47 重装。
+- ℹ️ **当前开机（18:31）未武装 GPU 栈**（autostart 被 `/Library/XeGfx/autostart.disabled` 禁用，也没跑 arm-gpu.sh）：
+  `debug.xegfx_stage=0`、`debug.xegfx_agdc=0`、无 `/dev/dri`。此时面板由 `XeGfxIntelFramebuffer`
+  （class `XeGfxIntelFramebuffer`，节点 `.Display_boot`，带 `IOFBDependentIndex=0`、`IOFBUIScale`、
+  `IOBacklightHandlerID`、`IOFBConfig`、`NVRMTiming`，EDID 走 eDP AUX 读出）驱动 → **缩放/HiDPI/亮度滑块都正常**。
+  武装后（18:17–18:28 那次）显示节点变回普通 `IONDRVFramebuffer`（"Unknown Display"，无 EDID override/背光）→ 没缩放/亮度；
+  另外 XeGfxIntelFB 有 boot guard（NVRAM `xeintelfb-starts`：连续两次没撑过 120 s 的启动会拒绝 probe，退回
+  `IONDRVFramebuffer`；现在该值为 0）。**即：要保留 HiDPI/亮度就别武装；测上屏必须武装并重启 WindowServer，
+  会回到简单显示路径。**
 
 ## 2. 修复的根因
 
@@ -67,18 +79,21 @@ NX_TEST_PLUGIN=$PWD/out/metal/NXMTLDriver ./out/m2_clear      # 进程内模式
 - 渲染路径没有对 RT 内存的 CPU 写入（`NXTexture` 只在创建时把自有 BO 清零；`nx_state_render.cpp` 只写状态内存）。
 - 新插件安装后（12-22 18:24）**不带 `NX_TEST_PLUGIN`** 的系统级 `m2_clear` / `m2_triangle` / `m1_metal_compute`
   也全 PASS；`stub_smoke` PASS（调用 20+ 个 M2 未实现的 encoder/command buffer 方法无崩溃，仍 512 绿像素）。
+- 18:47 重装后（catch-all 兜底）在未武装状态下用 `stub_spi` 验证：`setCompletionQueue:` /
+  `setSubmissionQueue:` / 未知 getter 均返回安全值、不崩溃（GPU 用例因未武装 `/dev/dri` 缺失暂未复跑）。
 
 ## 4. 剩余工作（按优先级）
 
-1. **重启 WindowServer 验上屏（会注销当前会话，需先征得用户同意）**：
-   - 当前 `debug.xegfx_agdc=1`、`heads_published=16`、`heads_piped=16`，kernel stack 已 `--no-ws` 武装；
-     新插件已装且系统级离屏测试 PASS。`arm-gpu.sh` 不带 `--no-ws` 会重启 WindowServer（并带崩溃循环守卫）。
-   - 风险点：`debug.xegfx_agdc_fbmap: n=0 (noidx 1 range 0 dup 0 gpu 1 hole 0)` —— 唯一匹配到的
-     `IONDRVFramebuffer`（id 0x100000527，父节点 `GFX0` `IOPCIDevice` vendor 0x8086）没有
-     `IOFBDependentIndex` 属性，被 `nvdaAgdcScan()` 的 `noidx` 过滤，slot 表为空。K5 应答在 `nh==0` 时
-     回退 `slot[0]=fb`（`nvrm-agdc.cpp` 约 144 行），但 `0x980` slot 表仍报 n=0；若 WindowServer 仍找不到配对
-     显示管道，可在 `nvdaAgdcScan()` 对缺少 `IOFBDependentIndex` 的 framebuffer 回退到 slot 0
-     （需再编/装 kext + 重建 AuxKC + 重启）。
+1. **重启 WindowServer 验上屏（会注销当前会话，需先征得用户同意；且会切到 GPU 显示路径，HiDPI/亮度会暂时消失）**：
+   - 需先 `arm-gpu.sh --no-ws` 或直接 `arm-gpu.sh`；新 bundle（18:47，含 catch-all）已装在
+     `/Library/GPUBundles/NXMTLDriver.bundle`。若 WindowServer 仍崩：crash report 里看
+     `unrecognized selector`，把新 selector 加进对应协议兜底/catch-all 日志（`NX_LOG=info` 可看到
+     `catch-all stub installed: ...`）。
+   - 崩溃时防止卡死：`/Library/GPUBundles/nvmtl-allow.txt` 里 `!WindowServer` 需在两次崩溃后被 guard 改成
+     `-WindowServer`（18:28 那次 guard 没生效，allow.txt 没变，WindowServer 连续崩了 6 次）；重试前确认
+     `/tmp/xegfx-ws-guard.sh` 在跑或手动准备回滚（把 allow 改 `-WindowServer` 或重启）。
+   - 风险点：`debug.xegfx_agdc_fbmap: n=0 (noidx 1 ...)` slot 表空（K5 有 `slot[0]=fb` 回退）；
+     若配不到显示管道，给 `nvdaAgdcScan()` 加「无 `IOFBDependentIndex` → slot 0」回退（再编/装 kext + 重启）。
 2. **`'XGDR'` 转发通路验证**：WindowServer 沙盒下 `/dev/dri` 只读 clone 节点 → `NMXAccel` `'XGDR'` user client
    （`native/metal` 插件与 `backend/xnu-i915` 已有实现，见 `findings.md`）。
 3. **M3 预告**：`nr_color_regions = 1` 硬编码（多 RT 要由 pipeline 决定）；`nx_cmd_render_draw`

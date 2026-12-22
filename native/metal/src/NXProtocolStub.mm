@@ -76,3 +76,25 @@ extern "C" BOOL nx_install_protocol_stub(Class cls, Protocol *proto, SEL sel)
     }
     return class_addMethod(cls, sel, imp, d.types) ? YES : NO;
 }
+
+namespace {
+
+/* 私有 SPI（不在公开协议里）的兜底：忽略参数、返回 0（void/id/整数/BOOL 都安全）。
+ * 典型例子：SkyLight CompositorMetal::new_compositor 会调 MTLCommandQueueSPI 的
+ * -setCompletionQueue:；没有它 WindowServer 直接 unrecognized selector abort。 */
+uintptr_t nx_stub_catchall(id self, SEL _cmd)
+{
+    nx_log_msg("catch-all stub: -[%s %s]", class_getName(object_getClass(self)), sel_getName(_cmd));
+    return 0;
+}
+
+} // namespace
+
+extern "C" BOOL nx_install_catchall_stub(Class cls, SEL sel)
+{
+    if (!cls || !sel)
+        return NO;
+    nx_log_msg("catch-all stub installed: +[%s resolveInstanceMethod:%s]",
+               class_getName(cls), sel_getName(sel));
+    return class_addMethod(cls, sel, (IMP)nx_stub_catchall, "@@:") ? YES : NO;
+}
