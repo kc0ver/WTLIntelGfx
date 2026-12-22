@@ -27,6 +27,12 @@ typedef struct nx_devinfo {
 
 /* M2：3D 阶段（VS / FS）给 xe-cmd 打包 3DSTATE_VS / SBE / WM / PS 的元数据，
  * 全部由 nx_compile 从 Mesa brw_vs_prog_data / brw_fs_prog_data 抄出。 */
+#define NX_MAX_VARYING_SOURCES 16
+#define NX_MAX_USER_VARYINGS 32
+#define NX_MAX_RENDER_BUFFERS 16
+#define NX_RENDER_CONSTANT_MAX_SIZE 65536u
+#define NX_RENDER_PS_CONSTANT_BTI 2u /* BTI 0 = render target, 1 = sampled texture. */
+
 typedef struct nx_vs_meta {
     uint32_t simd8_dispatch;      /* 3DSTATE_VS.SIMD8DispatchEnable */
     uint32_t dispatch_grf_start;  /* DispatchGRFStartRegisterForURBData */
@@ -41,6 +47,8 @@ typedef struct nx_vs_meta {
     uint32_t cull_distance_mask;
     uint32_t max_threads_minus1;  /* devinfo.max_vs_threads - 1 */
     uint32_t input_count;         /* 顶点输入（[[stage_in]] 属性）数；M2 为 0 */
+    uint32_t attribute_mask;      /* bit N = Metal attribute(N) */
+    uint8_t varying_slots[NX_MAX_USER_VARYINGS]; /* VS URB slot + 1, indexed by user varying */
 } nx_vs_meta;
 
 typedef struct nx_ps_meta {
@@ -68,6 +76,7 @@ typedef struct nx_ps_meta {
     uint32_t pulls_bary;
     uint32_t barycentric_interp_modes;
     uint32_t max_threads_per_psd_minus1; /* devinfo.max_threads_per_psd - 1 */
+    uint8_t varying_locations[NX_MAX_VARYING_SOURCES]; /* user varying + 1, indexed by FS input */
 } nx_ps_meta;
 
 /* 编译产物。nx_compile 负责分配，nx_shader_bin_destroy 释放。 */
@@ -89,6 +98,7 @@ typedef struct nx_shader_bin {
     uint32_t walk_order;     /* brw_cs_prog_data.walk_order */
     nx_vs_meta vs;           /* M2：仅 vertex stage 有效 */
     nx_ps_meta ps;           /* M2：仅 fragment stage 有效 */
+    uint32_t constant_min_size[NX_MAX_RENDER_BUFFERS]; /* bytes required at each Metal buffer slot */
 } nx_shader_bin;
 
 void nx_devinfo_init_arc130t(nx_devinfo *d);

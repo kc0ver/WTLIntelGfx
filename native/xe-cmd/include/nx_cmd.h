@@ -54,8 +54,8 @@ int nx_cmd_emit_compute(nx_cmd_buf *c, const nx_cmd_compute *s);
 
 /* ---- M2：3D render pass（单 color attachment、linear、1x MSAA、无深度/混合/纹理）---- */
 
-#define NX_CMD_RT_RGBA8 1   /* ISL_FORMAT_R8G8B8A8_UNORM */
-#define NX_CMD_RT_BGRA8 2   /* ISL_FORMAT_B8G8R8A8_UNORM */
+#define NX_CMD_RT_RGBA8 1u  /* ISL_FORMAT_R8G8B8A8_UNORM */
+#define NX_CMD_RT_BGRA8 2u  /* ISL_FORMAT_B8G8R8A8_UNORM */
 
 /* GPU 可见的状态内存（surface state、dynamic state、绑定表）由调用方提供：
  * 一块 16KB、页对齐、WC 映射的 BO；map 与 gpu_addr 指向同一块内存。 */
@@ -84,6 +84,24 @@ typedef struct nx_cmd_pipeline_3d {
     nx_ps_meta ps;
 } nx_cmd_pipeline_3d;
 
+#define NX_CMD_MAX_VERTEX_ATTRIBUTES 16
+
+typedef struct nx_cmd_vertex_buffer {
+    uint64_t addr;
+    uint32_t size;           /* bytes accessible starting at addr */
+    uint32_t stride;
+} nx_cmd_vertex_buffer;
+
+typedef struct nx_cmd_vertex_attribute {
+    uint32_t offset;
+    uint32_t components;     /* 1–4 float32 components */
+} nx_cmd_vertex_attribute;
+
+typedef struct nx_cmd_constant_buffer {
+    uint64_t addr;
+    uint32_t size;
+} nx_cmd_constant_buffer;
+
 typedef struct nx_cmd_draw_3d {
     const nx_cmd_state_mem *state;
     nx_cmd_render_target rt;
@@ -94,6 +112,14 @@ typedef struct nx_cmd_draw_3d {
     uint32_t first_vertex;          /* 0 */
     uint32_t topology;              /* 0 = triangle list */
     uint32_t flip_y;                /* 1 = Metal NDC（+Y 向上）：viewport m11 取负 */
+    nx_cmd_vertex_buffer vertex_buffer;
+    nx_cmd_vertex_attribute attributes[NX_CMD_MAX_VERTEX_ATTRIBUTES]; /* packed VS inputs */
+    nx_cmd_render_target sampled_texture; /* addr == 0 if FS has no texture */
+    uint32_t sampler_min_linear;
+    uint32_t sampler_mag_linear;
+    float sampler_max_lod;
+    nx_cmd_constant_buffer vs_constants[NX_MAX_RENDER_BUFFERS];
+    nx_cmd_constant_buffer ps_constants[NX_MAX_RENDER_BUFFERS];
 } nx_cmd_draw_3d;
 
 /* 发一次完整 3D 绘制（M2 每次全量重发状态）：

@@ -56,8 +56,21 @@ M2 尚未完成的验收项：WindowServer 上屏可见（需重启 WindowServer
 
 | 用例 | 做什么 | 通过标准 |
 |---|---|---|
-| `m3_tex_draw` | 顶点缓冲 + 纹理 + 采样器画一个带纹理的三角形 | 像素与参考一致 |
+| `m3_tex_draw` | 顶点缓冲 + 2×2 BGRA8 纹理 + nearest 采样器画一个带纹理的三角形 | **离屏 PASS（2026-12-22，0x7D51 真机）**：连续 3 次 64×64 回读 `0 of 4096 pixels wrong` |
+| `m3_blit_constants` | blit 填充/上传 → VS 和 FS 读取常量并采样 → blit 回读 | **离屏 PASS（2026-12-22，0x7D51 真机）**：连续 3 次 4096 个像素全部正确，行尾填充和常量字节一致，越界填充和过短绑定返回错误 |
 | `m3_desktop` | WindowServer 桌面走原生路径合成 | 桌面完整、拖动正常、无回退；连续 ≥ 1 小时不 panic |
+
+离屏绘制用例通过进程内插件加载，需已有 `NMXAccel` 与 `/dev/dri/renderD128`。
+`m1_compile_air` 指定函数名时也可从系统 metallib 单独编译片段着色器，该命令可在未加载加速器时运行。
+
+```bash
+export NX_OUT="$PWD/out"
+bash tests/build_m3.sh
+NX_TEST_PLUGIN="$NX_OUT/metal/NXMTLDriver" "$NX_OUT/m3_tex_draw"
+NX_TEST_PLUGIN="$NX_OUT/metal/NXMTLDriver" "$NX_OUT/m3_blit_constants"
+bash tests/build_m1.sh
+"$NX_OUT/m1_compile_air" /System/Library/Frameworks/CoreDisplay.framework/Versions/A/Resources/default.metallib TextureCopy
+```
 
 ## M4 — 性能
 

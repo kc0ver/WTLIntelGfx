@@ -1,6 +1,6 @@
 # 里程碑
 
-每个里程碑都要有一条**可复现的验收命令/用例**。上一里程碑没过，不开始下一里程碑。
+每个里程碑都要有一条**可复现的验收命令/用例**。当前暂停桌面上屏实验，独立推进 M3 离屏子集。
 用例清单在 [`tests/README.md`](../../tests/README.md)。
 
 ## M0 — Linux i915 harness：提交 + compute 链路
@@ -52,7 +52,7 @@
 
 ## M2 — 上屏：clear / 全屏三角形 → IOSurface → WindowServer
 
-**当前状态（2026-12-22 晚）：离屏渲染真机通过并已安装新插件；待重启 WindowServer 验证上屏。**
+**当前状态（2026-12-22 晚）：离屏渲染真机通过，上屏实验暂停。** 最新运行状态见 [M3 离屏阶段交接](m3-handoff.md)。
 已完成的修复：`nx_compile.cpp` `key.nr_color_regions = 1` + `params.max_polygons = 1`；`nx_state_render.cpp` 补
 `3DSTATE_DRAWING_RECTANGLE` / `3DSTATE_PRIMITIVE_REPLICATION` / `3DSTATE_BINDING_TABLE_POINTERS_VS/HS/DS/GS`、
 `isl_view.swizzle = ISL_SWIZZLE_IDENTITY` 及尾部 `TileCacheFlushEnable`/`FlushLLC`/`DCFlushEnable`/`L3FabricFlush`；
@@ -107,8 +107,17 @@ selector 装 no-op 兜底（覆盖系统 bundle 前的安全前置）；`XeGfxAG
 **验收**
 
 - 桌面完整显示、窗口拖动正常、无回退；
-- 用例：`m3_tex_draw`、`m3_desktop`；
+- 用例：`m3_tex_draw`、`m3_blit_constants`、`m3_desktop`；
 - 稳定性：连续跑 ≥ 1 小时不 panic（参考上游的 N 编号测试方式）。
+
+**进度（2026-12-22）**：离屏纹理绘制子集已实现。`m3_tex_draw` 在 Arc 130T 上连续 3 次通过，
+每次 4096 个像素全部正确。测试通过进程内插件和 NMXAccel 提交，AGDC 和显示管线均未启用，
+WindowServer 持续运行。`m1_metal_compute`、`m2_clear` 和 `m2_triangle` 同批复验通过。
+
+**离屏扩展（2026-12-22）**：`m3_blit_constants` 验证 blit 填充和复制、VS/FS 常量缓冲
+以及 blit → GPU render → blit 的执行顺序。真机连续 3 次回读全部 4096 个像素正确，
+越界填充与过短常量绑定触发命令缓冲错误。
+复现命令、实现边界和剩余工作见 [M3 离屏阶段交接](m3-handoff.md)。
 
 **风险**：Metal 的隐藏状态（`MTLDeviceSPI`、WindowServer 专用 SPI）；IOSurface 的 tiling/layout。
 **回退方案**：保留 `plugin/`（legacy）随时切回对照，找出是状态问题还是 Metal 语义问题。

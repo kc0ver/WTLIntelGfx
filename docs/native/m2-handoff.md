@@ -1,4 +1,6 @@
-# M2 交接文档（2026-12-22 晚：离屏通过、AGDC 已起、新插件已装；只剩重启 WindowServer 验上屏）
+# M2 离屏与上屏准备记录
+
+> 以下是 M2 实验记录。当前已暂停上屏和 AGDC A/B 测试，最新状态与真机复现命令见 [M3 离屏阶段交接](m3-handoff.md)。
 
 > 面向接手的 agent。目标见 `docs/native/milestones.md` M2：最简 render pass 走原生路径，画到 IOSurface，
 > 由 WindowServer 上屏。

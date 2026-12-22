@@ -145,6 +145,79 @@ void dump_asm(const nx_shader_bin *bin)
     fprintf(stderr, "nx_compile: wrote %s\n", path);
 }
 
+int nx_lower_render_resources(nir_shader *nir, nx_shader_bin *out, char *err, size_t errlen)
+{
+    /* The AIR indices are Metal binding slots. Hardware BTI 0 is the render target.
+     * The first sampled surface is BTI 1, with its sampler at hardware slot 0. */
+    nir_foreach_function_impl(impl, nir) {
+        nir_foreach_block(block, impl) {
+            nir_foreach_instr_safe(instr, block) {
+                if (instr->type == nir_instr_type_intrinsic) {
+                    nir_intrinsic_instr *intrin = nir_instr_as_intrinsic(instr);
+                    if (intrin->intrinsic == nir_intrinsic_load_input ||
+                        intrin->intrinsic == nir_intrinsic_load_interpolated_input) {
+                        /* brw_nir_lower_vs_inputs compacts Mesa attribute slots.
+                         * brw_interp_reg indexes urb_setup by Mesa varying slot.
+                         * AIR's base is the Metal input index in both stages. */
+                        nir_intrinsic_set_base(intrin, nir_intrinsic_io_semantics(intrin).location);
+                    }
+                    if (intrin->intrinsic == nir_intrinsic_load_ubo) {
+                        const nir_src index = intrin->src[0];
+                        const nir_src offset = intrin->src[1];
+                        const uint64_t access_size = intrin->def.num_components *
+                                                     (intrin->def.bit_size / 8u);
+                        const uint64_t required = nir_src_is_const(offset)
+                            ? (uint64_t)nir_src_as_uint(offset) + access_size
+                            : (uint64_t)nir_intrinsic_range_base(intrin) + nir_intrinsic_range(intrin);
+                        if (!nir_src_is_const(index) || index.ssa->bit_size != 32 ||
+                            nir_src_as_uint(index) >= NX_MAX_RENDER_BUFFERS ||
+                            offset.ssa->bit_size != 32 || required < access_size ||
+                            required > NX_RENDER_CONSTANT_MAX_SIZE) {
+                            if (err && errlen)
+                                snprintf(err, errlen, "nx_compile: unsupported render constant buffer access");
+                            return -ENOTSUP;
+                        }
+                        const unsigned slot = nir_src_as_uint(index);
+                        out->constant_min_size[slot] =
+                            std::max(out->constant_min_size[slot], (uint32_t)required);
+                        if (nir->info.stage == MESA_SHADER_FRAGMENT) {
+                            nir_builder b = nir_builder_at(nir_before_instr(instr));
+                            nir_src_rewrite(&intrin->src[0],
+                                            nir_imm_int(&b, slot + NX_RENDER_PS_CONSTANT_BTI));
+                        }
+                    }
+                }
+                if (instr->type != nir_instr_type_tex)
+                    continue;
+                nir_tex_instr *tex = nir_instr_as_tex(instr);
+                if (nir->info.stage != MESA_SHADER_FRAGMENT ||
+                    tex->sampler_dim != GLSL_SAMPLER_DIM_2D || tex->is_array ||
+                    tex->is_shadow || tex->is_sparse || tex->texture_index != 0 ||
+                    tex->sampler_index != 0 ||
+                    (tex->op != nir_texop_tex && tex->op != nir_texop_txl) ||
+                    nir_tex_instr_src_index(tex, nir_tex_src_texture_offset) >= 0 ||
+                    nir_tex_instr_src_index(tex, nir_tex_src_sampler_offset) >= 0 ||
+                    nir_tex_instr_src_index(tex, nir_tex_src_texture_handle) >= 0 ||
+                    nir_tex_instr_src_index(tex, nir_tex_src_sampler_handle) >= 0) {
+                    if (err && errlen)
+                        snprintf(err, errlen, "nx_compile: unsupported render texture operation");
+                    return -ENOTSUP;
+                }
+                tex->texture_index = 1;
+                out->surface_count = 1;
+                out->sampler_count = 1;
+            }
+        }
+    }
+
+    if (nir->info.num_ssbos || nir->info.num_images) {
+        if (err && errlen)
+            snprintf(err, errlen, "nx_compile: render storage buffers and images unsupported");
+        return -ENOTSUP;
+    }
+    return 0;
+}
+
 
 /* M1：把 AIR 直绑 buffer 产生的 NIR SSBO/UBO 访问改写成 InlineData 里的
  * GPU VA + 全局 load/store。绑定槽 k 对应 InlineData[2k..2k+1]（最多 4 个 buffer），
@@ -389,16 +462,22 @@ extern "C" int nx_compile(nx_air_stage stage, const nx_devinfo *dev, struct nir_
     nir_shader_gather_info(nir, nir_shader_get_entrypoint(nir));
     struct brw_nir_compiler_opts nir_opts = {};
     brw_preprocess_nir(c.compiler, nir, &nir_opts);
+    if (stage != NX_AIR_STAGE_KERNEL) {
+        ret = nx_lower_render_resources(nir, out, err, errlen);
+        if (ret)
+            return ret;
+    }
 
-    char errbuf[256] = {};
     struct brw_stage_prog_data *stage_prog_data = nullptr;
     const unsigned *assembly = nullptr;
+    struct brw_cs_prog_data cs_data = {};
+    struct brw_vs_prog_data vs_data = {};
+    struct brw_fs_prog_data fs_data = {};
 
     if (stage == NX_AIR_STAGE_KERNEL) {
         struct brw_cs_prog_key key;
         memset(&key, 0, sizeof(key));
-        struct brw_cs_prog_data prog_data;
-        memset(&prog_data, 0, sizeof(prog_data));
+        auto &prog_data = cs_data;
 
         /* ANV 前端在 brw_compile 之前做的一步：决定是否让硬件生成 local id，并
          * 把 load_local_invocation_id 换成 hardware local id（Xe-LPG 必须）。 */
@@ -410,14 +489,13 @@ extern "C" int nx_compile(nx_air_stage stage, const nx_devinfo *dev, struct nir_
         params.base.nir = nir;
         params.base.key = &key.base;
         params.base.prog_data = &prog_data.base;
-        params.base.error_str = errbuf;
 
         assembly = brw_compile(c.compiler, &params.base);
         stage_prog_data = &prog_data.base;
         if (!assembly) {
             if (err && errlen)
                 snprintf(err, errlen, "nx_compile: brw_compile(cs) failed: %s",
-                         errbuf[0] ? errbuf : "(no message)");
+                       params.base.error_str ? params.base.error_str : "(no message)");
             return -EINVAL;
         }
         dump_nir(nir, ".lowered");
@@ -440,8 +518,7 @@ extern "C" int nx_compile(nx_air_stage stage, const nx_devinfo *dev, struct nir_
     } else if (stage == NX_AIR_STAGE_VERTEX) {
         struct brw_vs_prog_key key;
         memset(&key, 0, sizeof(key));
-        struct brw_vs_prog_data prog_data;
-        memset(&prog_data, 0, sizeof(prog_data));
+        auto &prog_data = vs_data;
 
         struct brw_compile_vs_params params;
         memset(&params, 0, sizeof(params));
@@ -449,14 +526,13 @@ extern "C" int nx_compile(nx_air_stage stage, const nx_devinfo *dev, struct nir_
         params.base.nir = nir;
         params.base.key = &key.base;
         params.base.prog_data = &prog_data.base.base;
-        params.base.error_str = errbuf;
 
         assembly = brw_compile(c.compiler, &params.base);
         stage_prog_data = &prog_data.base.base;
         if (!assembly) {
             if (err && errlen)
                 snprintf(err, errlen, "nx_compile: brw_compile(vs) failed: %s",
-                         errbuf[0] ? errbuf : "(no message)");
+                       params.base.error_str ? params.base.error_str : "(no message)");
             return -EINVAL;
         }
         dump_nir(nir, ".lowered");
@@ -480,13 +556,21 @@ extern "C" int nx_compile(nx_air_stage stage, const nx_devinfo *dev, struct nir_
         vs.cull_distance_mask = prog_data.base.cull_distance_mask;
         vs.max_threads_minus1 = c.devinfo.max_vs_threads - 1;
         vs.input_count = __builtin_popcountll(prog_data.inputs_read);
+        vs.attribute_mask = prog_data.inputs_read >> VERT_ATTRIB_GENERIC0;
+        if (vs.input_count != (uint32_t)__builtin_popcount(vs.attribute_mask) ||
+            prog_data.double_inputs_read || prog_data.uses_drawid) {
+            if (err && errlen)
+                snprintf(err, errlen, "nx_compile: unsupported vertex inputs");
+            return -ENOTSUP;
+        }
+        for (unsigned i = 0; i < NX_MAX_USER_VARYINGS; i++)
+            vs.varying_slots[i] = prog_data.base.vue_map.varying_to_slot[VARYING_SLOT_VAR0 + i] + 1;
     } else { /* NX_AIR_STAGE_FRAGMENT */
         struct brw_fs_prog_key key;
         memset(&key, 0, sizeof(key));
         /* M2：单 color attachment；为 0 时 brw_emit_fb_writes 会走 use_null_rt 丢弃所有像素输出。 */
         key.nr_color_regions = 1;
-        struct brw_fs_prog_data prog_data;
-        memset(&prog_data, 0, sizeof(prog_data));
+        auto &prog_data = fs_data;
 
         struct brw_compile_fs_params params;
         memset(&params, 0, sizeof(params));
@@ -494,15 +578,15 @@ extern "C" int nx_compile(nx_air_stage stage, const nx_devinfo *dev, struct nir_
         params.base.nir = nir;
         params.base.key = &key.base;
         params.base.prog_data = &prog_data.base;
-        params.base.error_str = errbuf;
         params.max_polygons = 1;
+        const uint64_t interpolated = nir->info.linear_varyings | nir->info.perspective_varyings;
 
         assembly = brw_compile(c.compiler, &params.base);
         stage_prog_data = &prog_data.base;
         if (!assembly) {
             if (err && errlen)
                 snprintf(err, errlen, "nx_compile: brw_compile(fs) failed: %s",
-                         errbuf[0] ? errbuf : "(no message)");
+                         params.base.error_str ? params.base.error_str : "(no message)");
             return -EINVAL;
         }
         dump_nir(nir, ".lowered");
@@ -522,7 +606,25 @@ extern "C" int nx_compile(nx_air_stage stage, const nx_devinfo *dev, struct nir_
         ps.prog_offset_16 = prog_data.prog_offset_16;
         ps.prog_offset_32 = prog_data.prog_offset_32;
         ps.num_varying_inputs = prog_data.num_varying_inputs;
+        if (ps.num_varying_inputs > NX_MAX_VARYING_SOURCES) {
+            if (err && errlen)
+                snprintf(err, errlen, "nx_compile: too many fragment varyings");
+            return -ENOTSUP;
+        }
         ps.flat_inputs = prog_data.flat_inputs;
+        for (unsigned i = 0; i < prog_data.urb_setup_attribs_count; i++) {
+            unsigned location = prog_data.urb_setup_attribs[i];
+            int input = prog_data.urb_setup[location];
+            if (location < VARYING_SLOT_VAR0 || location >= VARYING_SLOT_VAR0 + NX_MAX_USER_VARYINGS ||
+                input < 0 || input >= NX_MAX_VARYING_SOURCES) {
+                if (err && errlen)
+                    snprintf(err, errlen, "nx_compile: unsupported fragment varying");
+                return -ENOTSUP;
+            }
+            ps.varying_locations[input] = location - VARYING_SLOT_VAR0 + 1;
+            if (!(interpolated & (UINT64_C(1) << location)))
+                ps.flat_inputs |= 1u << input;
+        }
         ps.uses_vmask = prog_data.uses_vmask;
         ps.uses_omask = prog_data.uses_omask;
         ps.computed_depth_mode = prog_data.computed_depth_mode;
@@ -537,6 +639,11 @@ extern "C" int nx_compile(nx_air_stage stage, const nx_devinfo *dev, struct nir_
         ps.max_threads_per_psd_minus1 = c.devinfo.max_threads_per_psd - 1;
     }
 
+    if (stage != NX_AIR_STAGE_KERNEL && stage_prog_data->total_scratch) {
+        if (err && errlen)
+            snprintf(err, errlen, "nx_compile: render shader scratch storage unsupported");
+        return -ENOTSUP;
+    }
     const unsigned program_size = stage_prog_data->program_size;
     if (program_size == 0 || (program_size & 3)) {
         if (err && errlen) snprintf(err, errlen, "nx_compile: invalid program_size %u", program_size);

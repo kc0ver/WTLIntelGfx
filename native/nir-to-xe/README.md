@@ -37,4 +37,14 @@ FS（`red_fs` / `green_fs` 112B，SIMD8+SIMD16）经该路径编译并 GPU 出�
 两个必踩的坑：FS 的 `brw_fs_prog_key.nr_color_regions` 必须置 1（否则 `brw_emit_fb_writes` 走 `use_null_rt`
 丢弃全部 RT 写，PS 只有 96B）；同时设 `params.max_polygons = 1`。M3 多 RT 时要由 pipeline 决定该值。
 
+**M3 离屏子集**：把 AIR 的输入编号转换为 Mesa 的 NIR intrinsic `base`。
+VS 用 Mesa 属性槽编号进行紧凑化，FS 用 Mesa varying 槽编号索引 `urb_setup`。
+VS 记录顶点属性掩码和 VUE 输出槽，FS 记录输入槽映射，供命令层配置 VF 和 SBE。
+单张非数组 2D 纹理以 `texture(0)`、`sampler(0)` 绑定，映射到硬件表项 BTI 1、sampler 0（BTI 0 留给 RT）。
+系统 CoreDisplay 的 `TextureCopy` 可经 CPU 探针编成 Xe 机器码。
+
+**M3 render 常量缓冲**：保留 AIR 的 NIR `load_ubo`，由 Mesa 编译为按绑定表读取的指令。
+VS 的 `buffer(n)` 对应 BTI `n`，FS 对应 BTI `n + 2`。编译产物记录每个 Metal 槽需绑定的最小字节数。
+动态描述符索引和可写 render 存储缓冲区待支持。
+
 **M1 实测**：macOS 26 上用 Mesa 26.2.5 静态库编译 `CoreImage/default.metallib` 的 compute 入口点通过；M0 fill shader 仍输出 `336 bytes / SIMD16`；真机 `m1_metal_compute` 经该路径编出 `272 bytes / SIMD16` 并 GPU 执行读回 1024/1024 正确（`docs/native/m1-run.md`）。注意 `nx_compile` 在 `brw_compile` 前必须先 `nir_shader_gather_info` + `brw_preprocess_nir`（见 `docs/native/findings.md` §9.1）。

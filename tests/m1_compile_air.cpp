@@ -1,10 +1,10 @@
 // SPDX-License-Identifier: BSD-2-Clause
-// NativeXe M1 CPU 侧检查：把一个 .metallib 里的 compute 入口点走完
+// NativeXe CPU 侧检查：把一个 .metallib 里的入口点走完
 // AIR → NIR → Xe-LPG 机器码（不碰 GPU/kext）。
 //
 //   tests/m1_compile_air <path.metallib> [function_name]
 //
-// 不带 function_name 时列出所有入口点并编译第一个 compute 函数。
+// 指定入口点时按其 stage 编译，否则尝试第一个可编译的 compute 函数。
 // 适合在加载 XeGfx 内核栈之前验证 air-to-nir / nir-to-xe。
 
 #include "nx_air.h"
@@ -53,21 +53,21 @@ int main(int argc, char **argv)
             printf("  [%zu] %s stage=%s\n", i, name,
                    st == NX_AIR_STAGE_VERTEX ? "vertex" :
                    st == NX_AIR_STAGE_FRAGMENT ? "fragment" : "kernel");
-        if (st != NX_AIR_STAGE_KERNEL)
-            continue;
-        if (want && strcmp(name, want) != 0)
+        if (want ? strcmp(name, want) != 0 : st != NX_AIR_STAGE_KERNEL)
             continue;
 
         const struct nir_shader_compiler_options *opts =
-            nx_compile_nir_options(NX_AIR_STAGE_KERNEL);
+            nx_compile_nir_options(st);
         if (!opts) {
             fprintf(stderr, "nx_compile_nir_options failed\n");
             break;
         }
         nx_air_options aopts = {};
-        aopts.local_size[0] = 64;
-        aopts.local_size[1] = 1;
-        aopts.local_size[2] = 1;
+        if (st == NX_AIR_STAGE_KERNEL) {
+            aopts.local_size[0] = 64;
+            aopts.local_size[1] = 1;
+            aopts.local_size[2] = 1;
+        }
         struct nir_shader *nir = nx_air_to_nir_ex(m, i, opts, &aopts, err, sizeof(err));
         if (!nir) {
             fprintf(stderr, "%s: AIR->NIR failed: %s\n", name, err);
@@ -78,7 +78,7 @@ int main(int argc, char **argv)
         nx_devinfo dev;
         nx_devinfo_init_arc130t(&dev);
         nx_shader_bin bin = {};
-        int ret = nx_compile(NX_AIR_STAGE_KERNEL, &dev, nir, &bin, err, sizeof(err));
+        int ret = nx_compile(st, &dev, nir, &bin, err, sizeof(err));
         nx_nir_destroy(nir);
         if (ret != 0) {
             fprintf(stderr, "%s: NIR->Xe failed: %s\n", name, err);

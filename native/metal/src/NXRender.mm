@@ -5,12 +5,65 @@
 
 #include "nx_cmd.h"
 
+#include <algorithm>
 #include <errno.h>
 #include <math.h>
 #include <stdint.h>
 #include <string.h>
 
 namespace {
+
+NXBuffer *nx_render_buffer(NXDevice *device, id<MTLBuffer> buffer)
+{
+    return [buffer isKindOfClass:[NXBuffer class]] && buffer.device == device
+        ? (NXBuffer *)buffer : nil;
+}
+
+NXBuffer *nx_render_bytes(NXDevice *device, const void *bytes, NSUInteger length)
+{
+    if (!bytes || !length || length > 4096)
+        return nil;
+    return (NXBuffer *)[device newBufferWithBytes:bytes length:length options:MTLResourceStorageModeShared];
+}
+
+void nx_add_render_bo(nx_bo **bos, size_t *count, nx_bo *bo)
+{
+    if (std::find(bos, bos + *count, bo) == bos + *count)
+        bos[(*count)++] = bo;
+}
+
+bool nx_validate_render_constants(const nx_shader_bin &shader, const nx_mtl_buffer_binding *bindings,
+                                  NSString *stage, NSError **err)
+{
+    for (unsigned slot = 0; slot < NX_MAX_RENDER_BUFFERS; slot++) {
+        const uint32_t required = shader.constant_min_size[slot];
+        if (!required)
+            continue;
+        NXBuffer *buffer = bindings[slot].buffer;
+        const NSUInteger offset = bindings[slot].offset;
+        if (!buffer || (offset & 15u) || offset > buffer->_length ||
+            required > buffer->_length - offset) {
+            nx_fail(err, [NSString stringWithFormat:@"NativeXe: %@ constant buffer(%u) needs %u bytes at an aligned offset",
+                                                    stage, slot, required]);
+            return false;
+        }
+    }
+    return true;
+}
+
+void nx_bind_render_constants(const nx_shader_bin &shader, const nx_mtl_buffer_binding *bindings,
+                              nx_cmd_constant_buffer *constants, nx_bo **bos, size_t *count)
+{
+    for (unsigned slot = 0; slot < NX_MAX_RENDER_BUFFERS; slot++) {
+        if (!shader.constant_min_size[slot])
+            continue;
+        NXBuffer *buffer = bindings[slot].buffer;
+        const NSUInteger offset = bindings[slot].offset;
+        const uint32_t size = (uint32_t)std::min<NSUInteger>(buffer->_length - offset, NX_RENDER_CONSTANT_MAX_SIZE);
+        constants[slot] = {nx_bo_gpu_addr(buffer->_bo) + offset, size};
+        nx_add_render_bo(bos, count, buffer->_bo);
+    }
+}
 
 int nx_pipeline_compile_stage(NXDevice *dev, NXFunction *fn, nx_air_stage stage,
                               nx_shader_bin *out_bin, nx_bo **out_bo, NSError **err)
@@ -64,6 +117,11 @@ int nx_pipeline_compile_stage(NXDevice *dev, NXFunction *fn, nx_air_stage stage,
 }
 
 } // namespace
+
+@implementation NXSamplerState
+- (id<MTLDevice>)device { return _device; }
+- (NSString *)label { return _label; }
+@end
 
 @implementation NXRenderPipelineState
 
@@ -162,13 +220,22 @@ int nx_pipeline_compile_stage(NXDevice *dev, NXFunction *fn, nx_air_stage stage,
            vertexCount:(NSUInteger)vertexCount
          instanceCount:(NSUInteger)instanceCount
 {
-    if (_ended || _numDraws >= 64 || vertexCount == 0)
+    if (_ended || _numDraws >= 64 || vertexCount == 0 || instanceCount == 0)
         return;
     nx_mtl_draw &d = _draws[_numDraws++];
     d.primitiveType = primitiveType;
     d.vertexStart = vertexStart;
     d.vertexCount = vertexCount;
-    d.instanceCount = instanceCount ? instanceCount : 1;
+    d.instanceCount = instanceCount;
+    d.pipeline = _pipeline;
+    for (unsigned i = 0; i < NX_MAX_RENDER_BUFFERS; i++) {
+        d.vertexBuffers[i] = _vertexBuffers[i];
+        d.fragmentBuffers[i] = _fragmentBuffers[i];
+    }
+    d.fragmentTexture = _fragmentTexture;
+    d.fragmentSampler = _fragmentSampler;
+    d.viewport = _viewport;
+    d.haveViewport = _haveViewport;
 }
 
 - (void)drawPrimitives:(MTLPrimitiveType)primitiveType
@@ -183,23 +250,39 @@ int nx_pipeline_compile_stage(NXDevice *dev, NXFunction *fn, nx_air_stage stage,
 
 - (void)setVertexBuffer:(id<MTLBuffer>)buffer offset:(NSUInteger)offset atIndex:(NSUInteger)index
 {
-    (void)buffer; (void)offset; (void)index;
+    if (index < NX_MAX_RENDER_BUFFERS)
+        _vertexBuffers[index] = {nx_render_buffer(_device, buffer), offset};
+}
+- (void)setVertexBufferOffset:(NSUInteger)offset atIndex:(NSUInteger)index
+{
+    if (index < NX_MAX_RENDER_BUFFERS)
+        _vertexBuffers[index].offset = offset;
 }
 - (void)setVertexBytes:(const void *)bytes length:(NSUInteger)length atIndex:(NSUInteger)index
 {
-    (void)bytes; (void)length; (void)index;
+    if (index < NX_MAX_RENDER_BUFFERS)
+        _vertexBuffers[index] = {nx_render_bytes(_device, bytes, length), 0};
 }
 - (void)setFragmentBuffer:(id<MTLBuffer>)buffer offset:(NSUInteger)offset atIndex:(NSUInteger)index
 {
-    (void)buffer; (void)offset; (void)index;
+    if (index < NX_MAX_RENDER_BUFFERS)
+        _fragmentBuffers[index] = {nx_render_buffer(_device, buffer), offset};
+}
+- (void)setFragmentBufferOffset:(NSUInteger)offset atIndex:(NSUInteger)index
+{
+    if (index < NX_MAX_RENDER_BUFFERS)
+        _fragmentBuffers[index].offset = offset;
 }
 - (void)setFragmentBytes:(const void *)bytes length:(NSUInteger)length atIndex:(NSUInteger)index
 {
-    (void)bytes; (void)length; (void)index;
+    if (index < NX_MAX_RENDER_BUFFERS)
+        _fragmentBuffers[index] = {nx_render_bytes(_device, bytes, length), 0};
 }
 - (void)setFragmentTexture:(id<MTLTexture>)texture atIndex:(NSUInteger)index
 {
-    (void)texture; (void)index;
+    if (index == 0)
+        _fragmentTexture = [texture isKindOfClass:[NXTexture class]] && texture.device == _device
+            ? (NXTexture *)texture : nil;
 }
 - (void)setVertexTexture:(id<MTLTexture>)texture atIndex:(NSUInteger)index
 {
@@ -207,7 +290,9 @@ int nx_pipeline_compile_stage(NXDevice *dev, NXFunction *fn, nx_air_stage stage,
 }
 - (void)setFragmentSamplerState:(id<MTLSamplerState>)sampler atIndex:(NSUInteger)index
 {
-    (void)sampler; (void)index;
+    if (index == 0)
+        _fragmentSampler = [sampler isKindOfClass:[NXSamplerState class]] && sampler.device == _device
+            ? (NXSamplerState *)sampler : nil;
 }
 - (void)setVertexSamplerState:(id<MTLSamplerState>)sampler atIndex:(NSUInteger)index
 {
@@ -227,24 +312,6 @@ int nx_pipeline_compile_stage(NXDevice *dev, NXFunction *fn, nx_air_stage stage,
     }
 
     NXDevice *dev = _device;
-    char berr[256] = {};
-    nx_bo *state_bo = nx_bo_alloc(dev->_dev, NX_CMD_STATE_MEM_SIZE, berr, sizeof(berr));
-    if (!state_bo) {
-        nx_fail(err, [NSString stringWithFormat:@"NativeXe: state BO alloc: %s", berr]);
-        return -ENOMEM;
-    }
-    void *state_map = nx_bo_map(state_bo);
-    if (!state_map) {
-        nx_bo_free(dev->_dev, state_bo);
-        nx_fail(err, @"NativeXe: state BO map failed");
-        return -EIO;
-    }
-
-    nx_cmd_state_mem state = {};
-    state.map = state_map;
-    state.gpu_addr = nx_bo_gpu_addr(state_bo);
-    state.pci_device = 0x7D51;
-
     nx_cmd_render_target rt = {};
     rt.addr = nx_bo_gpu_addr(_colorTexture->_bo);
     rt.width = (uint32_t)_colorTexture->_width;
@@ -259,7 +326,12 @@ int nx_pipeline_compile_stage(NXDevice *dev, NXFunction *fn, nx_air_stage stage,
     struct Job {
         NXRenderPipelineState *ps;
         uint32_t x, y, w, h;
-        uint32_t vertex_count, instance_count;
+        uint32_t vertex_count, instance_count, first_vertex;
+        NXBuffer *vertex_buffer;
+        NSUInteger vertex_offset;
+        NXTexture *texture;
+        NXSamplerState *sampler;
+        const nx_mtl_draw *draw;
     };
     Job jobs[65];
     unsigned njobs = 0;
@@ -267,54 +339,81 @@ int nx_pipeline_compile_stage(NXDevice *dev, NXFunction *fn, nx_air_stage stage,
     if (_loadAction == MTLLoadActionClear) {
         NXRenderPipelineState *cps = [dev nx_clearPipelineForFormat:_colorTexture->_pixelFormat
                                                               color:_clearColor error:err];
-        if (!cps) {
-            nx_bo_free(dev->_dev, state_bo);
+        if (!cps)
             return -EINVAL;
-        }
         jobs[njobs++] = Job{ cps, 0, 0, rt.width, rt.height, 3, 1 };
     }
     for (unsigned i = 0; i < _numDraws; i++) {
         const nx_mtl_draw &dr = _draws[i];
-        if (!_pipeline) {
-            nx_fail(err, @"NativeXe: draw without render pipeline");
-            nx_bo_free(dev->_dev, state_bo);
+        NXRenderPipelineState *ps = dr.pipeline;
+        if (!ps || ps->_device != dev || ps->_pixelFormat != _colorTexture->_pixelFormat) {
+            nx_fail(err, @"NativeXe: draw pipeline must match the device and color attachment format");
             return -EINVAL;
         }
-        if (dr.primitiveType != MTLPrimitiveTypeTriangle) {
-            nx_fail(err, @"NativeXe: M2 supports triangle list draws only");
-            nx_bo_free(dev->_dev, state_bo);
+        if (dr.primitiveType != MTLPrimitiveTypeTriangle ||
+            dr.vertexStart > UINT32_MAX || dr.vertexCount > UINT32_MAX ||
+            dr.vertexStart + dr.vertexCount - 1 > UINT32_MAX ||
+            dr.instanceCount > UINT32_MAX) {
+            nx_fail(err, @"NativeXe: unsupported draw parameters");
             return -ENOTSUP;
         }
-        if ([_pipeline nx_compileWithError:err] != 0) {
-            nx_bo_free(dev->_dev, state_bo);
+        if ([ps nx_compileWithError:err] != 0)
+            return -EINVAL;
+        if (!nx_validate_render_constants(ps->_vs_bin, dr.vertexBuffers, @"vertex", err) ||
+            !nx_validate_render_constants(ps->_fs_bin, dr.fragmentBuffers, @"fragment", err))
+            return -EINVAL;
+        const nx_mtl_buffer_binding &vertexBinding = dr.vertexBuffers[0];
+        NXBuffer *vertex = ps->_vertexStride ? vertexBinding.buffer : nil;
+        if (ps->_vertexStride && (!vertex || vertexBinding.offset >= vertex->_length ||
+                                 vertex->_length - vertexBinding.offset > UINT32_MAX ||
+                                 vertexBinding.offset % sizeof(float))) {
+            nx_fail(err, @"NativeXe: missing or invalid vertex buffer at index 0");
+            return -EINVAL;
+        }
+        NXTexture *texture = ps->_fs_bin.surface_count ? dr.fragmentTexture : nil;
+        NXSamplerState *sampler = ps->_fs_bin.sampler_count ? dr.fragmentSampler : nil;
+        if (ps->_fs_bin.surface_count &&
+            (!texture || !sampler || !(texture->_usage == MTLTextureUsageUnknown ||
+                                       (texture->_usage & MTLTextureUsageShaderRead)) ||
+             texture == _colorTexture ||
+             (texture->_surface && texture->_surface == _colorTexture->_surface))) {
+            nx_fail(err, @"NativeXe: missing or invalid fragment texture and sampler at index 0");
             return -EINVAL;
         }
         uint32_t vx = 0, vy = 0, vw = rt.width, vh = rt.height;
-        if (_haveViewport) {
-            vx = (uint32_t)lround(_viewport.originX);
-            vy = (uint32_t)lround(_viewport.originY);
-            vw = (uint32_t)lround(_viewport.width);
-            vh = (uint32_t)lround(_viewport.height);
+        if (dr.haveViewport) {
+            vx = (uint32_t)lround(dr.viewport.originX);
+            vy = (uint32_t)lround(dr.viewport.originY);
+            vw = (uint32_t)lround(dr.viewport.width);
+            vh = (uint32_t)lround(dr.viewport.height);
         }
         if (!vw || !vh || vx >= rt.width || vy >= rt.height) {
             nx_fail(err, @"NativeXe: invalid viewport");
-            nx_bo_free(dev->_dev, state_bo);
             return -EINVAL;
         }
-        if (vx + vw > rt.width) vw = rt.width - vx;
-        if (vy + vh > rt.height) vh = rt.height - vy;
-        jobs[njobs++] = Job{ _pipeline, vx, vy, vw, vh,
-                             (uint32_t)dr.vertexCount, (uint32_t)dr.instanceCount };
+        if (vw > rt.width - vx) vw = rt.width - vx;
+        if (vh > rt.height - vy) vh = rt.height - vy;
+        jobs[njobs++] = Job{ ps, vx, vy, vw, vh, (uint32_t)dr.vertexCount,
+                             (uint32_t)dr.instanceCount, (uint32_t)dr.vertexStart,
+                             vertex, vertexBinding.offset, texture, sampler, &dr };
     }
 
+    if (!njobs)
+        return 0;
+    char berr[256] = {};
+    nx_bo *state_bo = nx_bo_alloc(dev->_dev, NX_CMD_STATE_MEM_SIZE, berr, sizeof(berr));
+    if (!state_bo) {
+        nx_fail(err, [NSString stringWithFormat:@"NativeXe: state BO alloc: %s", berr]);
+        return -ENOMEM;
+    }
+    nx_cmd_state_mem state = {nx_bo_map(state_bo), nx_bo_gpu_addr(state_bo), dev->_devinfo.pci_device};
+    if (!state.map) {
+        nx_bo_free(dev->_dev, state_bo);
+        nx_fail(err, @"NativeXe: state BO map failed");
+        return -EIO;
+    }
     for (unsigned j = 0; j < njobs && ret == 0; j++) {
         const Job &job = jobs[j];
-        nx_cmd_buf *cb = nx_cmd_create(512);
-        if (!cb) {
-            ret = -ENOMEM;
-            nx_fail(err, @"NativeXe: nx_cmd_create failed");
-            break;
-        }
         nx_cmd_draw_3d d = {};
         d.state = &state;
         d.rt = rt;
@@ -327,8 +426,43 @@ int nx_pipeline_compile_stage(NXDevice *dev, NXFunction *fn, nx_air_stage stage,
         d.x = job.x; d.y = job.y; d.width = job.w; d.height = job.h;
         d.vertex_count = job.vertex_count;
         d.instance_count = job.instance_count;
+        d.first_vertex = job.first_vertex;
         d.topology = 0;
         d.flip_y = 1;
+        nx_bo *bos[7 + 2 * NX_MAX_RENDER_BUFFERS] =
+            {state_bo, _colorTexture->_bo, job.ps->_vs_bo, job.ps->_fs_bo};
+        size_t n_bos = 4;
+        if (job.vertex_buffer) {
+            d.vertex_buffer = {nx_bo_gpu_addr(job.vertex_buffer->_bo) + job.vertex_offset,
+                               (uint32_t)(job.vertex_buffer->_length - job.vertex_offset),
+                               job.ps->_vertexStride};
+            memcpy(d.attributes, job.ps->_vertexAttributes, sizeof(d.attributes));
+            nx_add_render_bo(bos, &n_bos, job.vertex_buffer->_bo);
+        }
+        if (job.texture) {
+            NXTexture *tex = job.texture;
+            d.sampled_texture = {nx_bo_gpu_addr(tex->_bo), (uint32_t)tex->_width,
+                                 (uint32_t)tex->_height, (uint32_t)tex->_bytesPerRow,
+                                 tex->_pixelFormat == MTLPixelFormatBGRA8Unorm
+                                    ? NX_CMD_RT_BGRA8 : NX_CMD_RT_RGBA8, 0};
+            d.sampler_min_linear = job.sampler->_minLinear;
+            d.sampler_mag_linear = job.sampler->_magLinear;
+            d.sampler_max_lod = job.sampler->_maxLOD;
+            nx_add_render_bo(bos, &n_bos, tex->_bo);
+        }
+        if (job.draw) {
+            nx_bind_render_constants(job.ps->_vs_bin, job.draw->vertexBuffers, d.vs_constants,
+                                     bos, &n_bos);
+            nx_bind_render_constants(job.ps->_fs_bin, job.draw->fragmentBuffers, d.ps_constants,
+                                     bos, &n_bos);
+        }
+
+        nx_cmd_buf *cb = nx_cmd_create(512);
+        if (!cb) {
+            ret = -ENOMEM;
+            nx_fail(err, @"NativeXe: nx_cmd_create failed");
+            break;
+        }
 
         ret = nx_cmd_render_draw(cb, &d);
         if (ret == 0 && ((nx_cmd_len(cb) + 1) & 1))
@@ -349,18 +483,13 @@ int nx_pipeline_compile_stage(NXDevice *dev, NXFunction *fn, nx_air_stage stage,
             nx_fail(err, [NSString stringWithFormat:@"NativeXe: batch BO alloc: %s", berr]);
             break;
         }
-        nx_bo *bos[5];
-        bos[0] = state_bo;
-        bos[1] = _colorTexture->_bo;
-        bos[2] = job.ps->_vs_bo;
-        bos[3] = job.ps->_fs_bo;
-        bos[4] = batch;
+        bos[n_bos++] = batch;
 
         nx_submit sub = {};
         sub.cmd = nx_cmd_data(cb);
         sub.cmd_dwords = n_dw;
         sub.bos = bos;
-        sub.n_bos = 5;
+        sub.n_bos = n_bos;
         sub.ring = NX_RING_RENDER;
 
         __sync_synchronize();

@@ -48,6 +48,12 @@ BLEND_STATE `0x80`（entry `0x84`）、COLOR_CALC_STATE `0x100`、SCISSOR_RECT `
 SF_CLIP_VIEWPORT `0x180`、绑定表 `0x1000`（entry[0] = 0）。RT surface state 由 ISL `isl_surf_fill_state_s` 生成
 （`isl_view.swizzle = ISL_SWIZZLE_IDENTITY`）。
 
+M3 离屏绘制可通过 `nx_cmd_draw_3d` 提供一块顶点缓冲、按 VS 输入顺序排列的 Float 属性，
+以及一张 FS 采样纹理和 min/mag 过滤模式。VF 发出缓冲与元素状态，SBE 按 VS VUE 槽重排
+FS 输入。采样纹理的 surface state 位于 `0x1c0`（绑定表 entry[1]），sampler state 位于 `0x200`。
+VS 常量缓冲使用 `0x1100` 处的独立绑定表，FS 常量缓冲使用 PS 绑定表的 entry[2] 起。
+命令层为各常量缓冲生成 ISL raw buffer surface state，着色器通过对应 BTI 读取。
+
 两个必踩的坑（已修）：`3DSTATE_DRAWING_RECTANGLE` 不设就裁剪到 (0,0)..(0,0)；FS 编译时
 `brw_fs_prog_key.nr_color_regions` 为 0 会让 `brw_emit_fb_writes` 走 null RT 丢弃全部像素输出（见 `native/nir-to-xe`）。
 

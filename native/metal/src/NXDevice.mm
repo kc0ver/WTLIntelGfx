@@ -356,7 +356,28 @@ id nx_fail(NSError **out, NSString *msg)
         nx_log_msg("newTextureWithDescriptor:iosurface:plane: failed");
     return t;
 }
-- (id)newSamplerStateWithDescriptor:(MTLSamplerDescriptor *)descriptor { (void)descriptor; return nil; }
+- (id<MTLSamplerState>)newSamplerStateWithDescriptor:(MTLSamplerDescriptor *)descriptor
+{
+    if (!descriptor || !descriptor.normalizedCoordinates ||
+        descriptor.sAddressMode != MTLSamplerAddressModeClampToEdge ||
+        descriptor.tAddressMode != MTLSamplerAddressModeClampToEdge ||
+        descriptor.rAddressMode != MTLSamplerAddressModeClampToEdge ||
+        descriptor.mipFilter != MTLSamplerMipFilterNotMipmapped || descriptor.maxAnisotropy != 1 ||
+        descriptor.minFilter > MTLSamplerMinMagFilterLinear ||
+        descriptor.magFilter > MTLSamplerMinMagFilterLinear ||
+        descriptor.compareFunction != MTLCompareFunctionNever ||
+        descriptor.reductionMode != MTLSamplerReductionModeWeightedAverage ||
+        descriptor.supportArgumentBuffers || descriptor.lodMinClamp != 0 ||
+        !(descriptor.lodMaxClamp >= 0) || descriptor.lodBias != 0)
+        return nil;
+    NXSamplerState *sampler = [NXSamplerState new];
+    sampler->_device = self;
+    sampler->_label = [descriptor.label copy];
+    sampler->_minLinear = descriptor.minFilter == MTLSamplerMinMagFilterLinear;
+    sampler->_magLinear = descriptor.magFilter == MTLSamplerMinMagFilterLinear;
+    sampler->_maxLOD = descriptor.lodMaxClamp;
+    return sampler;
+}
 - (id<MTLRenderPipelineState>)newRenderPipelineStateWithDescriptor:(MTLRenderPipelineDescriptor *)descriptor
                                                               error:(NSError **)err
 {
@@ -364,15 +385,25 @@ id nx_fail(NSError **out, NSString *msg)
         return nx_fail(err, @"NativeXe: nil render pipeline descriptor");
     id<MTLFunction> vf = descriptor.vertexFunction;
     id<MTLFunction> ff = descriptor.fragmentFunction;
-    if (![vf isKindOfClass:[NXFunction class]] || ![ff isKindOfClass:[NXFunction class]])
+    if (![vf isKindOfClass:[NXFunction class]] || ![ff isKindOfClass:[NXFunction class]] ||
+        vf.device != self || ff.device != self)
         return nx_fail(err, @"NativeXe: vertex/fragment function is not from this device");
     MTLRenderPipelineColorAttachmentDescriptor *ca = descriptor.colorAttachments[0];
     MTLPixelFormat fmt = ca ? ca.pixelFormat : MTLPixelFormatInvalid;
     if (fmt != MTLPixelFormatBGRA8Unorm && fmt != MTLPixelFormatRGBA8Unorm)
         return nx_fail(err, [NSString stringWithFormat:@"NativeXe: unsupported pipeline color format %lu",
                              (unsigned long)fmt]);
-    if (descriptor.rasterSampleCount > 1)
-        return nx_fail(err, @"NativeXe: MSAA render pipeline not supported in M2");
+    if (descriptor.rasterSampleCount != 1 || ca.blendingEnabled ||
+        ca.writeMask != MTLColorWriteMaskAll ||
+        descriptor.depthAttachmentPixelFormat != MTLPixelFormatInvalid ||
+        descriptor.stencilAttachmentPixelFormat != MTLPixelFormatInvalid ||
+        descriptor.alphaToCoverageEnabled || descriptor.alphaToOneEnabled ||
+        !descriptor.rasterizationEnabled)
+        return nx_fail(err, @"NativeXe: unsupported render pipeline configuration");
+    for (NSUInteger i = 1; i < 8; i++) {
+        if (descriptor.colorAttachments[i].pixelFormat != MTLPixelFormatInvalid)
+            return nx_fail(err, @"NativeXe: only color attachment 0 is supported");
+    }
 
     NXRenderPipelineState *ps = [NXRenderPipelineState new];
     ps->_device = self;
@@ -382,6 +413,35 @@ id nx_fail(NSError **out, NSString *msg)
     ps->_label = [descriptor.label copy];
     if ([ps nx_compileWithError:err] != 0)
         return nil;
+    const uint32_t mask = ps->_vs_bin.vs.attribute_mask;
+    if (mask) {
+        MTLVertexDescriptor *vertex = descriptor.vertexDescriptor;
+        MTLVertexBufferLayoutDescriptor *layout = vertex.layouts[0];
+        if (!layout || layout.stepFunction != MTLVertexStepFunctionPerVertex ||
+            layout.stepRate != 1 || layout.stride == 0 || layout.stride > 4095 ||
+            layout.stride % sizeof(float) != 0 ||
+            ps->_vs_bin.vs.input_count > NX_CMD_MAX_VERTEX_ATTRIBUTES)
+            return nx_fail(err, @"NativeXe: vertex input requires a per-vertex layout at buffer(0)");
+        ps->_vertexStride = (uint32_t)layout.stride;
+        unsigned slot = 0;
+        for (unsigned loc = 0; loc < 32; loc++) {
+            if (!(mask & (1u << loc)))
+                continue;
+            if (loc >= 31)
+                return nx_fail(err, @"NativeXe: vertex attribute index out of range");
+            MTLVertexAttributeDescriptor *attr = vertex.attributes[loc];
+            uint32_t components = 0;
+            if (attr.format == MTLVertexFormatFloat)
+                components = 1;
+            else if (attr.format >= MTLVertexFormatFloat2 && attr.format <= MTLVertexFormatFloat4)
+                components = (uint32_t)(attr.format - MTLVertexFormatFloat2 + 2);
+            if (!components || attr.bufferIndex != 0 || attr.offset > 2047 ||
+                attr.offset % sizeof(float) != 0 ||
+                attr.offset + components * sizeof(float) > layout.stride)
+                return nx_fail(err, @"NativeXe: unsupported vertex attribute layout or format");
+            ps->_vertexAttributes[slot++] = { (uint32_t)attr.offset, components };
+        }
+    }
     return ps;
 }
 - (NXRenderPipelineState *)nx_clearPipelineForFormat:(MTLPixelFormat)format

@@ -13,6 +13,7 @@
 #include "nx_air.h"
 #include "nx_backend.h"
 #include "nx_compile.h"
+#include "nx_cmd.h"
 
 @interface MTLIOAccelDevice : NSObject
 - (instancetype)initWithAcceleratorPort:(mach_port_t)port;
@@ -28,6 +29,7 @@
 @class NXComputeCommandEncoder;
 @class NXBuffer;
 @class NXTexture;
+@class NXSamplerState;
 @class NXRenderPipelineState;
 @class NXRenderCommandEncoder;
 struct nx_shader_bin;
@@ -125,6 +127,16 @@ id nx_fail(NSError **out, NSString *msg);
                          plane:(NSUInteger)plane;
 @end
 
+@interface NXSamplerState : NSObject <MTLSamplerState> {
+@public
+    NXDevice *_device;
+    NSString *_label;
+    BOOL _minLinear;
+    BOOL _magLinear;
+    float _maxLOD;
+}
+@end
+
 // MTLRenderPipelineState：VS + FS 两个 AIR 入口点经 nx_compile 编成 Xe-LPG，各占一个 code BO。
 @interface NXRenderPipelineState : NSObject <MTLRenderPipelineState> {
 @public
@@ -135,6 +147,8 @@ id nx_fail(NSError **out, NSString *msg);
     nx_shader_bin _fs_bin;
     nx_bo *_vs_bo;
     nx_bo *_fs_bo;
+    uint32_t _vertexStride;
+    nx_cmd_vertex_attribute _vertexAttributes[NX_CMD_MAX_VERTEX_ATTRIBUTES];
     MTLPixelFormat _pixelFormat;
     NSString *_label;
     BOOL _compiled;
@@ -142,21 +156,36 @@ id nx_fail(NSError **out, NSString *msg);
 - (int)nx_compileWithError:(NSError **)err;
 @end
 
+typedef struct nx_mtl_buffer_binding {
+    NXBuffer *buffer;
+    NSUInteger offset;
+} nx_mtl_buffer_binding;
+
 // command buffer 里收集的一次 draw。
 typedef struct nx_mtl_draw {
     MTLPrimitiveType primitiveType;
     NSUInteger vertexStart;
     NSUInteger vertexCount;
     NSUInteger instanceCount;
+    NXRenderPipelineState *pipeline;
+    nx_mtl_buffer_binding vertexBuffers[NX_MAX_RENDER_BUFFERS];
+    nx_mtl_buffer_binding fragmentBuffers[NX_MAX_RENDER_BUFFERS];
+    NXTexture *fragmentTexture;
+    NXSamplerState *fragmentSampler;
+    MTLViewport viewport;
+    BOOL haveViewport;
 } nx_mtl_draw;
 
 // render encoder：clear（loadAction=Clear）+ draw 收集，commit 时逐笔发 nx_cmd_render_draw。
 @interface NXRenderCommandEncoder : NSObject <MTLRenderCommandEncoder> {
 @public
-    NXCommandBuffer *_commandBuffer;
     NXDevice *_device;
     NXRenderPipelineState *_pipeline;
     NXTexture *_colorTexture;
+    nx_mtl_buffer_binding _vertexBuffers[NX_MAX_RENDER_BUFFERS];
+    nx_mtl_buffer_binding _fragmentBuffers[NX_MAX_RENDER_BUFFERS];
+    NXTexture *_fragmentTexture;
+    NXSamplerState *_fragmentSampler;
     MTLLoadAction _loadAction;
     MTLStoreAction _storeAction;
     MTLClearColor _clearColor;
@@ -166,6 +195,17 @@ typedef struct nx_mtl_draw {
     unsigned _numDraws;
     BOOL _ended;
     NSString *_label;
+}
+- (int)nx_executeWithError:(NSError **)err;
+@end
+
+@interface NXBlitCommandEncoder : NSObject <MTLBlitCommandEncoder> {
+@public
+    NXDevice *_device;
+    NSString *_label;
+    NSMutableArray *_operations;
+    NSError *_error;
+    BOOL _ended;
 }
 - (int)nx_executeWithError:(NSError **)err;
 @end
@@ -214,7 +254,6 @@ typedef struct nx_mtl_draw {
 // compute encoder：收集 pipeline、buffer 绑定与 dispatch 参数，commit 时提交。
 @interface NXComputeCommandEncoder : NSObject <MTLComputeCommandEncoder> {
 @public
-    NXCommandBuffer *_commandBuffer;
     NXDevice *_device;
     NXComputePipelineState *_pipeline;
     NXBuffer *_buffers[8];

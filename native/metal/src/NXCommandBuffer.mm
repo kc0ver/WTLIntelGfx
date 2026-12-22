@@ -360,7 +360,6 @@
 - (id<MTLComputeCommandEncoder>)computeCommandEncoder
 {
     NXComputeCommandEncoder *e = [NXComputeCommandEncoder new];
-    e->_commandBuffer = self;
     e->_device = _device;
     e->_dispatchType = MTLDispatchTypeSerial;
     [_encoders addObject:e];
@@ -402,7 +401,6 @@
         return nil;
     }
     NXRenderCommandEncoder *e = [NXRenderCommandEncoder new];
-    e->_commandBuffer = self;
     e->_device = _device;
     e->_colorTexture = (NXTexture *)tex;
     e->_loadAction = ca.loadAction;
@@ -416,8 +414,20 @@
     return e;
 }
 
-- (id<MTLBlitCommandEncoder>)blitCommandEncoder { return nil; }
-- (id<MTLBlitCommandEncoder>)blitCommandEncoderWithDescriptor:(MTLBlitPassDescriptor *)descriptor { (void)descriptor; return nil; }
+- (id<MTLBlitCommandEncoder>)blitCommandEncoder
+{
+    if (_status >= MTLCommandBufferStatusCommitted)
+        return nil;
+    NXBlitCommandEncoder *encoder = [NXBlitCommandEncoder new];
+    encoder->_device = _device;
+    [_encoders addObject:encoder];
+    return encoder;
+}
+- (id<MTLBlitCommandEncoder>)blitCommandEncoderWithDescriptor:(MTLBlitPassDescriptor *)descriptor
+{
+    (void)descriptor;
+    return [self blitCommandEncoder];
+}
 - (id<MTLRenderCommandEncoder>)renderCommandEncoderWithDescriptor:(MTLRenderPassDescriptor *)descriptor
                                                            label:(NSString *)label { (void)descriptor; (void)label; return nil; }
 
@@ -429,14 +439,23 @@
 
 - (void)nx_commitSync
 {
-    if (_status >= MTLCommandBufferStatusCommitted)
-        return;
+    MTLCommandBufferHandler handler;
+    @synchronized (_device) {
+        if (_status >= MTLCommandBufferStatusCommitted)
+            return;
+        [self nx_executeEncoders];
+        handler = _completedHandler;
+    }
+    if (handler)
+        handler(self);
+}
+
+- (void)nx_executeEncoders
+{
     /* encoder 创建阶段失败（例如 texture 不是 NXTexture）已经记下错误：
      * 不能让 command buffer 静默走到 Completed。 */
     if (_error) {
         _status = MTLCommandBufferStatusError;
-        if (_completedHandler)
-            _completedHandler(self);
         return;
     }
     _status = MTLCommandBufferStatusCommitted;
@@ -449,21 +468,19 @@
             ret = [(NXComputeCommandEncoder *)enc nx_executeWithError:&err];
         else if ([enc isKindOfClass:[NXRenderCommandEncoder class]])
             ret = [(NXRenderCommandEncoder *)enc nx_executeWithError:&err];
+        else if ([enc isKindOfClass:[NXBlitCommandEncoder class]])
+            ret = [(NXBlitCommandEncoder *)enc nx_executeWithError:&err];
         else
             continue;
         if (ret != 0) {
             _error = err ?: nx_make_error([NSString stringWithFormat:@"NativeXe: submit failed (%d)", ret]);
             _status = MTLCommandBufferStatusError;
-            if (_completedHandler)
-                _completedHandler(self);
             return;
         }
     }
     uint64_t t1 = clock_gettime_nsec_np(CLOCK_UPTIME_RAW);
     _gpuEndTime = (double)t1 / 1e9;
     _status = MTLCommandBufferStatusCompleted;
-    if (_completedHandler)
-        _completedHandler(self);
 }
 
 - (void)addCompletedHandler:(MTLCommandBufferHandler)block

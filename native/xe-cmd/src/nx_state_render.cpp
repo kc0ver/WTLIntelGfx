@@ -3,8 +3,7 @@
 //
 // 状态顺序对照 ANV（genX_cmd_buffer.c / genX_gfx_state.c）与 BLORP
 // （blorp_genX_exec_brw.h）；所有包用 Mesa 生成的 gen125_pack.h 打包。
-// M2 只支持：单个 linear color attachment（RGBA8/BGRA8）、1x MSAA、
-// 无深度/模板/混合/纹理/采样器/顶点缓冲（VS 用 vertex_id + SGVS）。
+// 支持单个 linear color attachment（RGBA8/BGRA8）、1x MSAA、无深度/模板/混合。
 
 #include "nx_cmd.h"
 
@@ -49,9 +48,15 @@ constexpr uint32_t kOffBlend    = 0x0080;  /* BLEND_STATE（64B 对齐） */
 constexpr uint32_t kOffColorCalc = 0x0100; /* COLOR_CALC_STATE（64B 对齐） */
 constexpr uint32_t kOffScissor  = 0x0140;  /* SCISSOR_RECT（64B 对齐） */
 constexpr uint32_t kOffSFClip   = 0x0180;  /* SF_CLIP_VIEWPORT（64B 对齐） */
+constexpr uint32_t kOffTexture  = 0x01c0;  /* sampled RENDER_SURFACE_STATE */
+constexpr uint32_t kOffSampler  = 0x0200;  /* SAMPLER_STATE（32B 对齐） */
 constexpr uint32_t kOffBindTable = 0x1000; /* 绑定表（池 base 对齐 4KB，偏移 32B 对齐） */
+constexpr uint32_t kOffVSBindTable = 0x1100;
+constexpr uint32_t kOffVSConstants = 0x2000;
+constexpr uint32_t kOffPSConstants = kOffVSConstants + 64 * NX_MAX_RENDER_BUFFERS;
 
-static_assert(kOffBindTable + 32 <= NX_CMD_STATE_MEM_SIZE, "state layout overflow");
+static_assert(kOffPSConstants + 64 * NX_MAX_RENDER_BUFFERS <= NX_CMD_STATE_MEM_SIZE,
+              "state layout overflow");
 
 struct NxRenderDev {
     bool ok;
@@ -106,10 +111,12 @@ int nx_pipe_control(nx_cmd_buf *c, bool cs_stall, bool hdc, bool rt, bool depth,
     return nx_pack_emit(c, GFX125_PIPE_CONTROL_length, pc, GFX125_PIPE_CONTROL_pack);
 }
 
-bool nx_fill_rt_surface_state(const NxRenderDev &dev, uint8_t *state,
-                              const nx_cmd_render_target *rt, uint32_t mocs)
+bool nx_fill_surface_state(const NxRenderDev &dev, uint8_t *state,
+                           const nx_cmd_render_target *rt, uint32_t mocs, isl_surf_usage_flags_t usage)
 {
-    if (dev.isl.ss.size > 0x40 || dev.isl.ss.align > 0x40)
+    if (dev.isl.ss.size > 0x40 || dev.isl.ss.align > 0x40 || !rt->addr ||
+        (rt->addr & 4095u) || !rt->width || !rt->height || !rt->pitch ||
+        (rt->format != NX_CMD_RT_BGRA8 && rt->format != NX_CMD_RT_RGBA8))
         return false;
 
     const enum isl_format fmt = rt->format == NX_CMD_RT_BGRA8
@@ -126,7 +133,7 @@ bool nx_fill_rt_surface_state(const NxRenderDev &dev, uint8_t *state,
     init.array_len = 1;
     init.samples = 1;
     init.row_pitch_B = rt->pitch;
-    init.usage = ISL_SURF_USAGE_RENDER_TARGET_BIT;
+    init.usage = usage;
     init.tiling_flags = ISL_TILING_LINEAR_BIT;
 
     struct isl_surf surf{};
@@ -134,7 +141,7 @@ bool nx_fill_rt_surface_state(const NxRenderDev &dev, uint8_t *state,
         return false;
 
     struct isl_view view{};
-    view.usage = ISL_SURF_USAGE_RENDER_TARGET_BIT;
+    view.usage = usage;
     view.format = fmt;
     view.levels = 1;
     view.array_len = 1;
@@ -148,6 +155,99 @@ bool nx_fill_rt_surface_state(const NxRenderDev &dev, uint8_t *state,
     info.aux_usage = ISL_AUX_USAGE_NONE;
     dev.isl.surf_fill_state_s(&dev.isl, state, &info);
     return true;
+}
+
+int nx_fill_constant_surfaces(const NxRenderDev &dev, uint8_t *state,
+                              const nx_cmd_constant_buffer *buffers, uint32_t table_offset,
+                              uint32_t surface_offset, unsigned first_bti, unsigned *entries)
+{
+    uint32_t *table = reinterpret_cast<uint32_t *>(state + table_offset);
+    for (unsigned slot = 0; slot < NX_MAX_RENDER_BUFFERS; slot++) {
+        const nx_cmd_constant_buffer &buffer = buffers[slot];
+        if (!buffer.addr)
+            continue;
+        if ((buffer.addr & 15u) || !buffer.size || buffer.size > NX_RENDER_CONSTANT_MAX_SIZE)
+            return -EINVAL;
+        const unsigned bti = first_bti + slot;
+        table[bti] = surface_offset + 64 * slot;
+        struct isl_buffer_fill_state_info info{};
+        info.address = buffer.addr;
+        info.size_B = (buffer.size + 15u) & ~15u;
+        info.mocs = isl_mocs(&dev.isl, ISL_SURF_USAGE_CONSTANT_BUFFER_BIT, false);
+        info.format = ISL_FORMAT_RAW;
+        info.swizzle = ISL_SWIZZLE_IDENTITY;
+        info.stride_B = 1;
+        info.usage = ISL_SURF_USAGE_CONSTANT_BUFFER_BIT;
+        dev.isl.buffer_fill_state_s(&dev.isl, state + table[bti], &info);
+        *entries = bti + 1;
+    }
+    return 0;
+}
+
+int nx_emit_vertex_elements(nx_cmd_buf *c, const nx_cmd_draw_3d *draw, uint32_t mocs)
+{
+    const unsigned count = draw->pipe.vs.input_count;
+    if (count) {
+        const nx_cmd_vertex_buffer &buffer = draw->vertex_buffer;
+        if (!buffer.addr || !buffer.stride || buffer.stride > 4095 ||
+            count > NX_CMD_MAX_VERTEX_ATTRIBUTES)
+            return -EINVAL;
+        uint32_t vb_dw[1 + GFX125_VERTEX_BUFFER_STATE_length] = {};
+        const struct GFX125_3DSTATE_VERTEX_BUFFERS vb = { GFX125_3DSTATE_VERTEX_BUFFERS_header };
+        GFX125_3DSTATE_VERTEX_BUFFERS_pack(nullptr, vb_dw, &vb);
+        struct GFX125_VERTEX_BUFFER_STATE st{};
+        st.BufferPitch = buffer.stride;
+        st.AddressModifyEnable = true;
+        st.MOCS = mocs;
+        st.BufferStartingAddress = buffer.addr;
+        st.BufferSize = buffer.size;
+        GFX125_VERTEX_BUFFER_STATE_pack(nullptr, vb_dw + 1, &st);
+        int ret = nx_cmd_emit_array(c, vb_dw, sizeof(vb_dw) / sizeof(*vb_dw));
+        if (ret)
+            return ret;
+    }
+
+    const nx_vs_meta &vs = draw->pipe.vs;
+    const bool sgvs = vs.uses_vertexid || vs.uses_instanceid ||
+                      vs.uses_firstvertex || vs.uses_baseinstance;
+    const unsigned elements = count + (sgvs || !count ? 1u : 0u);
+    uint32_t ve_dw[1 + 2 * (NX_CMD_MAX_VERTEX_ATTRIBUTES + 1)] = {};
+    struct GFX125_3DSTATE_VERTEX_ELEMENTS ve = { GFX125_3DSTATE_VERTEX_ELEMENTS_header };
+    ve.DWordLength = 2 * elements - 1;
+    GFX125_3DSTATE_VERTEX_ELEMENTS_pack(nullptr, ve_dw, &ve);
+    constexpr enum isl_format formats[] = {
+        ISL_FORMAT_R32_FLOAT, ISL_FORMAT_R32G32_FLOAT,
+        ISL_FORMAT_R32G32B32_FLOAT, ISL_FORMAT_R32G32B32A32_FLOAT,
+    };
+    for (unsigned i = 0; i < elements; i++) {
+        struct GFX125_VERTEX_ELEMENT_STATE elem{};
+        elem.Valid = true;
+        elem.SourceElementFormat = ISL_FORMAT_R32G32B32A32_FLOAT;
+        elem.Component0Control = VFCOMP_STORE_0;
+        elem.Component1Control = VFCOMP_STORE_0;
+        elem.Component2Control = VFCOMP_STORE_0;
+        elem.Component3Control = VFCOMP_STORE_0;
+        if (i < count) {
+            const nx_cmd_vertex_attribute &attr = draw->attributes[i];
+            const uint64_t end = (uint64_t)attr.offset + 4 * attr.components;
+            const uint64_t last = (uint64_t)draw->first_vertex + draw->vertex_count - 1;
+            if (!attr.components || attr.components > 4 || attr.offset > 2047 ||
+                end > draw->vertex_buffer.stride ||
+                last * draw->vertex_buffer.stride + end > draw->vertex_buffer.size)
+                return -EINVAL;
+            elem.SourceElementOffset = attr.offset;
+            elem.SourceElementFormat = formats[attr.components - 1];
+            elem.Component0Control = VFCOMP_STORE_SRC;
+            elem.Component1Control = attr.components >= 2 ? VFCOMP_STORE_SRC : VFCOMP_STORE_0;
+            elem.Component2Control = attr.components >= 3 ? VFCOMP_STORE_SRC : VFCOMP_STORE_0;
+            elem.Component3Control = attr.components >= 4 ? VFCOMP_STORE_SRC : VFCOMP_STORE_1_FP;
+        } else if (sgvs) {
+            elem.VertexBufferIndex = 31;
+            elem.SourceElementFormat = ISL_FORMAT_R32G32_UINT;
+        }
+        GFX125_VERTEX_ELEMENT_STATE_pack(nullptr, ve_dw + 1 + 2 * i, &elem);
+    }
+    return nx_cmd_emit_array(c, ve_dw, 1 + 2 * elements);
 }
 
 /* MI_LOAD_REGISTER_IMM 写 L3ALLOC：UBR/RO/DC/All 分配来自 intel_get_l3_config，
@@ -287,8 +387,40 @@ extern "C" int nx_cmd_render_draw(nx_cmd_buf *c, const nx_cmd_draw_3d *d)
 
     /* ---- 写状态内存：surface state / dynamic state / 绑定表 ---- */
     memset(state, 0, NX_CMD_STATE_MEM_SIZE);
-    if (!nx_fill_rt_surface_state(dev, state + kOffSurface, &d->rt, mocs))
+    if (!nx_fill_surface_state(dev, state + kOffSurface, &d->rt, mocs,
+                               ISL_SURF_USAGE_RENDER_TARGET_BIT))
         return -ENOTSUP;
+    const bool sampled = d->sampled_texture.addr != 0;
+    unsigned vs_entries = 0;
+    unsigned ps_entries = sampled ? 2 : 1;
+    int const_ret = nx_fill_constant_surfaces(dev, state, d->vs_constants, kOffVSBindTable,
+                                              kOffVSConstants, 0, &vs_entries);
+    if (const_ret)
+        return const_ret;
+    const_ret = nx_fill_constant_surfaces(dev, state, d->ps_constants, kOffBindTable,
+                                          kOffPSConstants, NX_RENDER_PS_CONSTANT_BTI, &ps_entries);
+    if (const_ret)
+        return const_ret;
+    if (sampled) {
+        if (d->sampled_texture.addr == d->rt.addr ||
+            !nx_fill_surface_state(dev, state + kOffTexture, &d->sampled_texture, mocs,
+                                   ISL_SURF_USAGE_TEXTURE_BIT))
+            return -ENOTSUP;
+        reinterpret_cast<uint32_t *>(state + kOffBindTable)[1] = kOffTexture;
+        struct GFX125_SAMPLER_STATE sampler{};
+        sampler.MinModeFilter = d->sampler_min_linear ? MAPFILTER_LINEAR : MAPFILTER_NEAREST;
+        sampler.MagModeFilter = d->sampler_mag_linear ? MAPFILTER_LINEAR : MAPFILTER_NEAREST;
+        sampler.LODPreClampMode = CLAMP_MODE_OGL;
+        sampler.MaxLOD = d->sampler_max_lod < 14.0f ? d->sampler_max_lod : 14.0f;
+        sampler.TCXAddressControlMode = TCM_CLAMP;
+        sampler.TCYAddressControlMode = TCM_CLAMP;
+        sampler.TCZAddressControlMode = TCM_CLAMP;
+        sampler.UAddressMinFilterRoundingEnable = d->sampler_min_linear;
+        sampler.VAddressMinFilterRoundingEnable = d->sampler_min_linear;
+        sampler.UAddressMagFilterRoundingEnable = d->sampler_mag_linear;
+        sampler.VAddressMagFilterRoundingEnable = d->sampler_mag_linear;
+        GFX125_SAMPLER_STATE_pack(nullptr, state + kOffSampler, &sampler);
+    }
 
     {
         struct GFX125_CC_VIEWPORT vp{};
@@ -469,7 +601,7 @@ extern "C" int nx_cmd_render_draw(nx_cmd_buf *c, const nx_cmd_draw_3d *d)
         vs.SIMD8DispatchEnable = d->pipe.vs.simd8_dispatch != 0;
         vs.StatisticsEnable = false;
         vs.SamplerCount = Nosamplersused;
-        vs.BindingTableEntryCount = 0;
+        vs.BindingTableEntryCount = vs_entries;
         vs.FloatingPointMode = IEEE754;
         vs.MaximumNumberofThreads = d->pipe.vs.max_threads_minus1;
         vs.VertexURBEntryReadLength = d->pipe.vs.urb_read_length;
@@ -541,7 +673,22 @@ extern "C" int nx_cmd_render_draw(nx_cmd_buf *c, const nx_cmd_draw_3d *d)
         struct GFX125_3DSTATE_SBE sbe = { GFX125_3DSTATE_SBE_header };
         const uint32_t varyings = d->pipe.ps.num_varying_inputs;
         sbe.VertexURBEntryReadOffset = 1;
-        sbe.VertexURBEntryReadLength = varyings ? (varyings + 1) / 2 : 1;
+        struct GFX125_3DSTATE_SBE_SWIZ swiz = { GFX125_3DSTATE_SBE_SWIZ_header };
+        if (varyings > NX_MAX_VARYING_SOURCES)
+            return -ENOTSUP;
+        sbe.VertexURBEntryReadLength = 1;
+        for (unsigned i = 0; i < varyings; i++) {
+            const unsigned location = d->pipe.ps.varying_locations[i];
+            if (!location || location > NX_MAX_USER_VARYINGS)
+                return -EINVAL;
+            const unsigned slot = d->pipe.vs.varying_slots[location - 1];
+            if (slot < 3 || slot > 34)
+                return -EINVAL;
+            const unsigned source = slot - 3; /* remove the two header slots and the +1 bias */
+            swiz.Attribute[i].SourceAttribute = source;
+            if (sbe.VertexURBEntryReadLength < (source / 2 + 1))
+                sbe.VertexURBEntryReadLength = source / 2 + 1;
+        }
         sbe.NumberofSFOutputAttributes = varyings;
         sbe.ConstantInterpolationEnable = d->pipe.ps.flat_inputs;
         sbe.ForceVertexURBEntryReadLength = true;
@@ -551,6 +698,10 @@ extern "C" int nx_cmd_render_draw(nx_cmd_buf *c, const nx_cmd_draw_3d *d)
             sbe.AttributeActiveComponentFormat[i] = ACF_XYZW;
         ret = nx_pack_emit(c, GFX125_3DSTATE_SBE_length, sbe, GFX125_3DSTATE_SBE_pack);
         if (ret) return ret;
+        if (varyings) {
+            ret = nx_pack_emit(c, GFX125_3DSTATE_SBE_SWIZ_length, swiz, GFX125_3DSTATE_SBE_SWIZ_pack);
+            if (ret) return ret;
+        }
     }
     {
         struct GFX125_3DSTATE_WM wm = { GFX125_3DSTATE_WM_header };
@@ -564,8 +715,8 @@ extern "C" int nx_cmd_render_draw(nx_cmd_buf *c, const nx_cmd_draw_3d *d)
         struct GFX125_3DSTATE_PS ps = { GFX125_3DSTATE_PS_header };
         ps.SingleProgramFlow = false;
         ps.VectorMaskEnable = d->pipe.ps.uses_vmask != 0;
-        ps.SamplerCount = 0;
-        ps.BindingTableEntryCount = 1;
+        ps.SamplerCount = sampled ? _14Samplers : Nosamplersused;
+        ps.BindingTableEntryCount = ps_entries;
         ps.PushConstantEnable = false;
         ps.MaximumNumberofThreadsPerPSD = d->pipe.ps.max_threads_per_psd_minus1;
         ps.DualSIMD8DispatchEnable = d->pipe.ps.dispatch_multi != 0;
@@ -672,43 +823,15 @@ extern "C" int nx_cmd_render_draw(nx_cmd_buf *c, const nx_cmd_draw_3d *d)
     /* ---- VF：vertex_id 走 SGVS 元素槽 ---- */
     {
         const nx_vs_meta &vs = d->pipe.vs;
-        const bool uses_sgvs = vs.uses_vertexid || vs.uses_instanceid ||
-                               vs.uses_firstvertex || vs.uses_baseinstance ||
-                               vs.uses_drawid;
-        const uint32_t sgvs_count = (vs.uses_vertexid || vs.uses_instanceid ||
-                                     vs.uses_firstvertex || vs.uses_baseinstance)
-                                        ? 1u : 0u;
-        const uint32_t total_sgvs = sgvs_count + (vs.uses_drawid ? 1u : 0u);
-        const bool needs_sgvs_elem = total_sgvs > 1 || !vs.uses_drawid;
-        const uint32_t id_slot = 0;           /* M2 无应用顶点输入（input_count == 0） */
-        const uint32_t drawid_slot = id_slot + (needs_sgvs_elem ? 1u : 0u);
-
-        uint32_t ve_dw[3] = {};
-        struct GFX125_3DSTATE_VERTEX_ELEMENTS ve = {
-            GFX125_3DSTATE_VERTEX_ELEMENTS_header
-        };
-        GFX125_3DSTATE_VERTEX_ELEMENTS_pack(nullptr, ve_dw, &ve);
-        struct GFX125_VERTEX_ELEMENT_STATE elem{};
-        if (uses_sgvs && needs_sgvs_elem) {
-            /* ANV_SVGS_VB_INDEX = HW_MAX_VBS - 2 = 31；gen11+ 由 extra parameter slots 提供值。 */
-            elem.VertexBufferIndex = 31;
-            elem.Valid = true;
-            elem.SourceElementFormat = ISL_FORMAT_R32G32_UINT;
-            elem.Component0Control = VFCOMP_STORE_0;
-            elem.Component1Control = VFCOMP_STORE_0;
-            elem.Component2Control = VFCOMP_STORE_0;
-            elem.Component3Control = VFCOMP_STORE_0;
-        } else {
-            elem.VertexBufferIndex = 0;
-            elem.Valid = true;
-            elem.SourceElementFormat = ISL_FORMAT_R32G32B32A32_FLOAT;
-            elem.Component0Control = VFCOMP_STORE_0;
-            elem.Component1Control = VFCOMP_STORE_0;
-            elem.Component2Control = VFCOMP_STORE_0;
-            elem.Component3Control = VFCOMP_STORE_0;
+        const uint32_t id_slot = vs.input_count;
+        if (vs.input_count) {
+            struct GFX125_PIPE_CONTROL pc = { GFX125_PIPE_CONTROL_header };
+            pc.CommandStreamerStallEnable = true;
+            pc.VFCacheInvalidationEnable = true;
+            ret = nx_pack_emit(c, GFX125_PIPE_CONTROL_length, pc, GFX125_PIPE_CONTROL_pack);
+            if (ret) return ret;
         }
-        GFX125_VERTEX_ELEMENT_STATE_pack(nullptr, ve_dw + 1, &elem);
-        ret = nx_cmd_emit_array(c, ve_dw, 3);
+        ret = nx_emit_vertex_elements(c, d, mocs);
         if (ret) return ret;
 
         struct GFX125_3DSTATE_VF_STATISTICS vfs = {
@@ -739,20 +862,22 @@ extern "C" int nx_cmd_render_draw(nx_cmd_buf *c, const nx_cmd_draw_3d *d)
         sgvs2.XP1SourceSelect = 0; /* StartingInstanceLocation */
         sgvs2.XP1ComponentNumber = 1;
         sgvs2.XP1ElementOffset = id_slot;
-        sgvs2.XP2Enable = vs.uses_drawid;
-        sgvs2.XP2ComponentNumber = 0;
-        sgvs2.XP2ElementOffset = drawid_slot;
         ret = nx_pack_emit(c, GFX125_3DSTATE_VF_SGVS_2_length, sgvs2,
                            GFX125_3DSTATE_VF_SGVS_2_pack);
         if (ret) return ret;
 
         struct GFX125_3DSTATE_VF_INSTANCING vfi = { GFX125_3DSTATE_VF_INSTANCING_header };
-        vfi.VertexElementIndex = id_slot;
         vfi.InstancingEnable = false;
         vfi.InstanceDataStepRate = 1;
-        ret = nx_pack_emit(c, GFX125_3DSTATE_VF_INSTANCING_length, vfi,
-                           GFX125_3DSTATE_VF_INSTANCING_pack);
-        if (ret) return ret;
+        const bool has_sgvs = vs.uses_vertexid || vs.uses_instanceid ||
+                              vs.uses_firstvertex || vs.uses_baseinstance;
+        const unsigned elements = vs.input_count + (has_sgvs || !vs.input_count ? 1u : 0u);
+        for (unsigned i = 0; i < elements; i++) {
+            vfi.VertexElementIndex = i;
+            ret = nx_pack_emit(c, GFX125_3DSTATE_VF_INSTANCING_length, vfi,
+                               GFX125_3DSTATE_VF_INSTANCING_pack);
+            if (ret) return ret;
+        }
 
         struct GFX125_3DSTATE_VF vf = { GFX125_3DSTATE_VF_header };
         vf.GeometryDistributionEnable = false;
@@ -797,6 +922,8 @@ extern "C" int nx_cmd_render_draw(nx_cmd_buf *c, const nx_cmd_draw_3d *d)
         struct GFX125_3DSTATE_BINDING_TABLE_POINTERS_VS bvs = {
             GFX125_3DSTATE_BINDING_TABLE_POINTERS_VS_header
         };
+        if (vs_entries)
+            bvs.PointertoVSBindingTable = kOffVSBindTable;
         ret = nx_pack_emit(c, GFX125_3DSTATE_BINDING_TABLE_POINTERS_VS_length, bvs,
                            GFX125_3DSTATE_BINDING_TABLE_POINTERS_VS_pack);
         if (ret) return ret;
@@ -825,6 +952,15 @@ extern "C" int nx_cmd_render_draw(nx_cmd_buf *c, const nx_cmd_draw_3d *d)
         ret = nx_pack_emit(c, GFX125_3DSTATE_BINDING_TABLE_POINTERS_PS_length, btp,
                            GFX125_3DSTATE_BINDING_TABLE_POINTERS_PS_pack);
         if (ret) return ret;
+        if (sampled) {
+            struct GFX125_3DSTATE_SAMPLER_STATE_POINTERS_PS sp = {
+                GFX125_3DSTATE_SAMPLER_STATE_POINTERS_PS_header
+            };
+            sp.PointertoPSSamplerState = kOffSampler;
+            ret = nx_pack_emit(c, GFX125_3DSTATE_SAMPLER_STATE_POINTERS_PS_length, sp,
+                               GFX125_3DSTATE_SAMPLER_STATE_POINTERS_PS_pack);
+            if (ret) return ret;
+        }
     }
 
     /* 深度/模板/HiZ 全部关闭。 */
