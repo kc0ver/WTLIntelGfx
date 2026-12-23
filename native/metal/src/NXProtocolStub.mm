@@ -74,7 +74,10 @@ extern "C" BOOL nx_install_protocol_stub(Class cls, Protocol *proto, SEL sel)
         imp = (IMP)nx_stub_zero;
         break;
     }
-    return class_addMethod(cls, sel, imp, d.types) ? YES : NO;
+    if (!class_addMethod(cls, sel, imp, d.types))
+        return NO;
+    nx_log_msg("protocol stub installed: -[%s %s]", class_getName(cls), sel_getName(sel));
+    return YES;
 }
 
 namespace {
@@ -94,7 +97,10 @@ extern "C" BOOL nx_install_catchall_stub(Class cls, SEL sel)
 {
     if (!cls || !sel)
         return NO;
+    if (!class_addMethod(cls, sel, (IMP)nx_stub_catchall, "@@:"))
+        return NO;
     nx_log_msg("catch-all stub installed: +[%s resolveInstanceMethod:%s]",
                class_getName(cls), sel_getName(sel));
-    return class_addMethod(cls, sel, (IMP)nx_stub_catchall, "@@:") ? YES : NO;
+    nx_oslog_msg("catch-all stub installed: -[%s %s]", class_getName(cls), sel_getName(sel));
+    return YES;
 }

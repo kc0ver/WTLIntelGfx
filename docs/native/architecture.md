@@ -47,7 +47,7 @@
 - 职责：
   - 实现 Metal 对象的**语义**：`MTLDevice`、`MTLCommandQueue`、`MTLCommandBuffer`、`MTLComputeCommandEncoder`、`MTLRenderCommandEncoder`、`MTLBlitCommandEncoder`、`MTLBuffer`、`MTLTexture`、`MTLSamplerState`、`MTLRenderPipelineState`、`MTLComputePipelineState`、`MTLLibrary`。
   - 拿到 `.metallib` 的 AIR → 交给 `air-to-nir` → `nir-to-xe`；结果进 `NXShaderCache`（磁盘缓存，key = AIR 的 sha256 + devinfo 指纹 + 编译器版本）。
-  - 每个 encoder 收集状态到 `nx_plan`；`commit` 时把 plan 交给 `xe-plan` / `xe-cmd` 生成命令流，再 `nx_submit_exec`。
+  - 每个 encoder 收集状态到 `nx_plan`；`commit` 把 command buffer 异步派发到设备级串行队列，执行时把 plan 交给 `xe-plan` / `xe-cmd` 生成命令流，再 `nx_submit_exec`。
   - `MTLIOAccelDevice` 的 accelerator port 转交给后端（xnu-i915）。
 - 边界：`native/metal` 不写寄存器，不认识 `3DSTATE_*`；它只说“Metal 要什么”。
 
@@ -88,11 +88,11 @@
 - 职责：把 `xe-plan` 的计划写成 dword 命令流。
 - 打包函数来自 Mesa `src/intel/genxml/` 生成的 `genX_*_pack()` / 结构体，**不手写寄存器位域**。
 - 命令类别：
-  - 通用：`STATE_BASE_ADDRESS`、`PIPELINE_SELECT`、`MI_*`；
-  - compute：`MEDIA_VFE_STATE`、`MEDIA_CURBE_LOAD`、`MEDIA_INTERFACE_DESCRIPTOR_LOAD`、`GPGPU_WALKER`；
-  - 3D：`3DSTATE_VS/HS/DS/GS/PS`、`3DSTATE_VF*`、`3DSTATE_VERTEX_ELEMENTS`、`3DSTATE_VERTEX_BUFFERS`、`3DSTATE_INDEX_BUFFER`、`3DSTATE_SURFACE_STATE` / 绑定表、`3DSTATE_SAMPLER_STATE_POINTERS_*`、`3DSTATE_BLEND_STATE_POINTERS`、`3DSTATE_CC_STATE_POINTERS`、`3DSTATE_DEPTH_STENCIL_STATE_POINTERS`、`3DSTATE_*_RT`、`3DPRIMITIVE`；
-  - 地址回填：命令里的地址用 `nx_addr` 记录，提交前按 BO 的 GPU 地址 patch。
-- `nx_cmd_buf` 目前只有最基础的动态数组与 `MI_NOOP` / `MI_BATCH_BUFFER_END`。
+  - 通用：`STATE_BASE_ADDRESS`、`PIPELINE_SELECT`、`MI_*`、`PIPE_CONTROL`；
+  - compute：`CFE_STATE`、`COMPUTE_WALKER`（Xe-LPG 路径）；
+  - 3D：`3DSTATE_VS/HS/DS/GS/PS`、`3DSTATE_VF*`、`3DSTATE_VERTEX_ELEMENTS`、`3DSTATE_VERTEX_BUFFERS`、`3DSTATE_INDEX_BUFFER`、`3DSTATE_SURFACE_STATE` / 绑定表、`3DSTATE_SAMPLER_STATE_POINTERS_*`、`3DSTATE_BLEND_STATE_POINTERS`、`3DSTATE_CC_STATE_POINTERS`、`3DSTATE_WM_DEPTH_STENCIL` / `3DSTATE_DEPTH_BOUNDS`、ISL `emit_depth_stencil_hiz_s`、`3DSTATE_*_RT`、`3DPRIMITIVE`；
+  - 地址回填：地址在分配时由后端 softpin 固定，命令直接写入 BO 的 GPU 地址。
+- `nx_cmd_buf` 已有动态数组、`MI_NOOP` / `MI_BATCH_BUFFER_END`、`nx_cmd_emit_compute`、`nx_cmd_render_draw` / `nx_cmd_render_end`（M3，离屏真机 PASS）。
 
 ### 2.6 backend —— 提交后端
 
@@ -110,21 +110,26 @@ int        nx_submit_exec(nx_device *d, const nx_submit *s, char *err, size_t er
 - `backend/xnu-i915`：macOS 上对接 WTLIntelGfx 的 i915-on-XNU（M1 已实现 `nx_backend.h`，`src/nx_backend_xnu.cpp` + `src/nx_xnu_ioctl.cpp`）。Tiger Lake 之后 i915 拒绝 relocations / pread / pwrite，kext 也不能给设备节点做 `mmap(2)`：
   映射统一走 `DRM_IOCTL_I915_GEM_MMAP_OFFSET`（WC）+ `'N' 0x40` ioctl（`{offset,size,prot,flags,addr}`），munmap 走 `'N' 0x41`，GTT 类型不可用；
   ioctl 走补丁版 libdrm 的 `drmXeGfxOpen` / `drmXeGfxRawIoctl`（WindowServer 沙盒里转成 `NMXAccel` 服务的 `'XGDR'` user client，method 0，in = {minor, request, arg}，out = errno）。细节见 `backend/xnu-i915/README.md` 与 [findings.md](findings.md) §2–§3。
+  `xnu-i915` 在 `nx_device` 内用递归互斥锁串行化所有 ioctl 与 VA 池分配（含 `GEM_WAIT` 期间），使 Metal 侧的异步提交队列可安全调用。
 
 ## 3. 内存模型
 
 - Xe-LPG 是核显：**没有独立显存**，所有 BO 都在系统内存里，i915 通过 GGTT/ppGTT 映射给 GPU。
 - `MTLStorageModeShared` / `Private` 都分配普通 BO；`MTLHeap` 先按最简单的“每次独立分配”实现。
-- 纹理布局：起步用线性（linear）；M4 再评估 Tile4 / Tile-Y。压缩（CCS）在 M4 之前不启用——要启用就必须 main + aux 成对分配。
-- M1 直绑 buffer：不使用 surface state / 绑定表；`setBuffer:offset:atIndex:` 的 BO GPU VA 放进 `COMPUTE_WALKER.InlineData`（每槽 64-bit，最多 4 个），`nx_compile` 把 NIR 的 SSBO/UBO 访问改写成全局 load/store。超过 4 个 buffer、纹理/采样器、`setBytes:` 返回 `-ENOTSUP`。
+- 纹理布局：颜色纹理/采样纹理用线性（linear），2D 颜色纹理支持 2…16 级 mip 链（`nx_cmd_texture_layout()` 按 ISL linear 布局给出各级偏移/行距，CPU 读写与 surface state 共用同一份布局）；深度/模板附件用 Tile4（ISL 要求基址 1 MiB 对齐，ppGTT VA 池按 1 MiB 对齐）；M4 再评估颜色 Tile4 / Tile-Y。压缩（CCS/HiZ）在 M4 之前不启用——要启用就必须 main + aux 成对分配。
+- M1 直绑 buffer：不使用 surface state / 绑定表；`setBuffer:offset:atIndex:` 的 BO GPU VA 放进 `COMPUTE_WALKER.InlineData`（每槽 64-bit），`nx_compile` 把 NIR 的 SSBO/UBO 访问改写成全局 load/store。槽 ≥ 4 时改为 InlineData[0..1] 指向一张 32 项 GPU VA 指针表（`uses_buffer_table`）。`setBytes:` 仍返回 `-ENOTSUP`。
+- 进程可见性：`NXDevice initWithAcceleratorPort:` 先查 `/Library/GPUBundles/nvmtl-allow.txt`（`-name` 拒绝、`!name` 仅 armed 时放行、`*`/`fnmatch` 通配），未列出的进程拿不到设备；进程内测试用 `NX_TEST_PLUGIN` 放行。
+- 编译隔离：`nx_compile()` 在 fork 出来的子进程里跑 Mesa brw 编译，子进程崩溃或超时只返回错误，避免 Mesa 内部 trap 打死 WindowServer 这类宿主进程。
 - IOSurface：present 用的 surface 从 `IOSurfaceRef` 的物理页/映射导入 BO；具体导入方式参考上游 `plugin/` 的 IOSurface 处理（只读参考，不照抄 Vulkan 部分）。
 - `nx_addr { gpu, offset }`：`xe-cmd` 里任何设备地址都先记成对的 BO + 偏移，提交前统一 patch。
 - **地址由后端在分配时固定（softpin）**：`nx_bo_gpu_addr()` 返回后端 VA 池分给该 BO 的 48-bit ppGTT 地址，分配后不变；提交时对象带 `EXEC_OBJECT_PINNED` 与 `I915_EXEC_NO_RELOC`，所以 `xe-cmd` 可以在编码时就写入最终 GPU 地址，不存在“内核首次提交才随机分配偏移”的 relocation 流程。
 
 ## 4. 同步
 
-- 粒度：`MTLCommandBuffer` 的 `commit` = 一次 `nx_submit_exec`；`waitUntilCompleted` = `nx_sync_wait`。
-- 第一版用“提交即等待”（同步提交）跑通功能；`MTLFence` / `MTLEvent` / `MTLSharedEvent` 留到 M3 之后再细化。
+- 粒度：`MTLCommandBuffer` 的 `commit` 异步派发到设备级串行 GCD 队列（`NXDevice._execQueue`）；队列上每个 command buffer 依次执行各 encoder，每个 encoder 内部仍是一次 `nx_submit_exec` + `GEM_WAIT`；`waitUntilCompleted` 等状态到 `Completed` / `Error`。
+- 状态机：`NotEnqueued → Enqueued → Committed → Scheduled → Completed/Error`，由 `NSCondition` 保护。队列开始处理 command buffer 时进入 `Scheduled` 并唤醒 `waitUntilScheduled`，随后运行 scheduled handlers 和各 encoder。后端 `nx_device` 用递归互斥锁串行化 ioctl 与 VA 池。
+- CoreDisplay 的私有 SPI `commitAndWaitUntilSubmitted` 调用 `commit` 并等到 encoder 执行结束。当前后端每个 GPU encoder 都同步执行提交与 `GEM_WAIT`，因此成功返回时 CoreDisplay 可交接已写完的 IOSurface。执行出错时返回 `NO`。
+- `MTLFence` 已实现（各 encoder 按顺序同步执行，update/wait 语义自然满足）；`MTLEvent` / `MTLSharedEvent` 与真正的 GPU 异步 fence 仍待实现。
 - GPU 侧 barrier / cache 失效：在 `xe-plan` 的依赖阶段插入对应的 `PIPE_CONTROL`（由 `xe-cmd` 打包）。
 - **上游在 Intel 上踩过的 Metal 语义坑**（见 [findings.md](findings.md) §6）：
   - 非 WindowServer 进程的 command buffer 若写 IOSurface，`commit` 必须等其完成（否则 WindowServer 会合成到半成品，桌面横纹）；

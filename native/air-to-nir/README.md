@@ -46,7 +46,7 @@
 
 | 文件 | 内容 |
 |---|---|
-| `include/nx_air.h` | 对外接口：`nx_air_parse` / `nx_air_to_nir_ex`（带 Intel NIR options 与 local_size） |
+| `include/nx_air.h` | 对外接口 `nx_air_parse` 和 `nx_air_to_nir_ex`。翻译选项可返回 AIR 内联采样器的反射记录 |
 | `include/air_to_nir/*` + `src/{mtlb_parser,bitcode_reader,air_metadata,air_to_nir}.cpp` | NativeMetal AIR 2.4–2.9 前端（保留 BSD-2-Clause-Patent 文件头）；去掉 `ir3` / `air_cache` / Adreno 后端 |
 | `src/air_to_nir_internal.hpp` | 去掉 `freedreno/*`，NIR options 由调用方传入（Mesa 26.2.5 同一份头文件/ABI） |
 | `src/air_reader.cpp` | `nx_air_module` 容器、入口点枚举、NativeMetal lowering 包装；M1 只开放 compute，`bindless=false`、`allow_fp16=false`、`local_size` 来自 `nx_air_options` |

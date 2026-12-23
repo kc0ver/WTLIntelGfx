@@ -46,19 +46,28 @@ bool nx_blit_texture(NXDevice *device, id<MTLTexture> resource, NSUInteger slice
                       MTLOrigin origin, MTLSize size, NXBlitSpan *span)
 {
     if (![resource isKindOfClass:[NXTexture class]] || resource.device != device ||
-        slice || level || origin.z || size.depth != 1)
+        origin.z || size.depth != 1)
         return false;
     NXTexture *texture = (NXTexture *)resource;
-    if (origin.x > texture->_width || size.width > texture->_width - origin.x ||
-        origin.y > texture->_height || size.height > texture->_height - origin.y)
+    if (!texture->_cpu || level >= texture.mipmapLevelCount ||
+        slice >= (texture->_arrayLength ? texture->_arrayLength : 1))
         return false;
-    NSUInteger rowBytes, x, y, end, offset;
-    const NSUInteger pitch = texture->_bytesPerRow;
-    if (__builtin_mul_overflow(size.width, 4u, &rowBytes) ||
-        __builtin_mul_overflow(origin.x, 4u, &x) ||
+    const nx_cmd_texture_level &lv = texture->_levels[level];
+    const NSUInteger bpp = texture->_bpp ? texture->_bpp : 4;
+    if (origin.x > lv.width || size.width > lv.width - origin.x ||
+        origin.y > lv.height || size.height > lv.height - origin.y)
+        return false;
+    NSUInteger rowBytes, x, y, sliceBytes, sliceOff, end, offset;
+    const NSUInteger pitch = lv.pitch;
+    if (__builtin_mul_overflow(size.width, bpp, &rowBytes) ||
+        __builtin_mul_overflow(origin.x, bpp, &x) ||
         __builtin_mul_overflow(origin.y, pitch, &y) ||
+        __builtin_mul_overflow((NSUInteger)lv.height, pitch, &sliceBytes) ||
+        __builtin_mul_overflow(slice, sliceBytes, &sliceOff) ||
+        __builtin_add_overflow(sliceOff, (NSUInteger)lv.offset, &sliceOff) ||
         __builtin_add_overflow(x, rowBytes, &end) || end > pitch ||
-        __builtin_add_overflow(y, x, &offset) ||
+        __builtin_add_overflow(sliceOff, y, &offset) ||
+        __builtin_add_overflow(offset, x, &offset) ||
         !nx_blit_range_fits(texture->_allocSize, offset, pitch, rowBytes, size.height))
         return false;
     *span = {nil, texture, offset, pitch};
@@ -73,7 +82,10 @@ typedef void (^NXBlitOperation)(void);
 
 + (BOOL)resolveInstanceMethod:(SEL)selector
 {
-    if (nx_install_protocol_stub(self, @protocol(MTLCommandEncoder), selector))
+    if (nx_install_protocol_stub(self, @protocol(MTLBlitCommandEncoder), selector) ||
+        nx_install_protocol_stub(self, @protocol(MTLCommandEncoder), selector))
+        return YES;
+    if (nx_install_catchall_stub(self, selector))
         return YES;
     return [super resolveInstanceMethod:selector];
 }
@@ -82,6 +94,9 @@ typedef void (^NXBlitOperation)(void);
 - (NSString *)label { return _label; }
 - (void)setLabel:(NSString *)label { _label = [label copy]; }
 - (void)endEncoding { _ended = YES; }
+- (void)updateFence:(id<MTLFence>)fence { (void)fence; }
+- (void)waitForFence:(id<MTLFence>)fence { (void)fence; }
+- (void)memoryBarrier { }
 
 - (void)nx_recordOperation:(NXBlitOperation)operation
 {
@@ -143,13 +158,15 @@ typedef void (^NXBlitOperation)(void);
     if (!size.width || !size.height)
         return;
     NXBlitSpan src{}, dst{};
-    if (!nx_blit_texture(_device, source, sourceSlice, sourceLevel, sourceOrigin, size, &src) ||
+    const NSUInteger bpp = nx_mtl_format_bpp(source.pixelFormat);
+    if (!bpp ||
+        !nx_blit_texture(_device, source, sourceSlice, sourceLevel, sourceOrigin, size, &src) ||
         !nx_blit_texture(_device, destination, destinationSlice, destinationLevel, destinationOrigin, size, &dst) ||
         source.pixelFormat != destination.pixelFormat) {
         _error = nx_make_error(@"NativeXe: invalid blit texture copy region or format");
         return;
     }
-    [self nx_recordCopyFrom:src to:dst rowBytes:size.width * 4 rows:size.height];
+    [self nx_recordCopyFrom:src to:dst rowBytes:size.width * bpp rows:size.height];
 }
 
 - (void)copyFromTexture:(id<MTLTexture>)source sourceSlice:(NSUInteger)sourceSlice
@@ -157,14 +174,35 @@ typedef void (^NXBlitOperation)(void);
        destinationSlice:(NSUInteger)destinationSlice destinationLevel:(NSUInteger)destinationLevel
              sliceCount:(NSUInteger)sliceCount levelCount:(NSUInteger)levelCount
 {
-    if (sliceCount != 1 || levelCount != 1 || source.width != destination.width ||
-        source.height != destination.height) {
-        _error = nx_make_error(@"NativeXe: whole-texture blit requires matching single-level 2D textures");
+    if (!sliceCount || !levelCount || source.pixelFormat != destination.pixelFormat) {
+        _error = nx_make_error(@"NativeXe: invalid blit whole-texture copy count or format");
         return;
     }
-    [self copyFromTexture:source sourceSlice:sourceSlice sourceLevel:sourceLevel sourceOrigin:MTLOriginMake(0, 0, 0)
-               sourceSize:MTLSizeMake(source.width, source.height, 1) toTexture:destination
-         destinationSlice:destinationSlice destinationLevel:destinationLevel destinationOrigin:MTLOriginMake(0, 0, 0)];
+    for (NSUInteger level = 0; level < levelCount; level++) {
+        const NSUInteger srcLevel = sourceLevel + level;
+        const NSUInteger dstLevel = destinationLevel + level;
+        if (srcLevel >= source.mipmapLevelCount || dstLevel >= destination.mipmapLevelCount) {
+            _error = nx_make_error(@"NativeXe: blit whole-texture copy level out of range");
+            return;
+        }
+        const NSUInteger sw = source.width >> srcLevel ? source.width >> srcLevel : 1;
+        const NSUInteger sh = source.height >> srcLevel ? source.height >> srcLevel : 1;
+        const NSUInteger dw = destination.width >> dstLevel ? destination.width >> dstLevel : 1;
+        const NSUInteger dh = destination.height >> dstLevel ? destination.height >> dstLevel : 1;
+        if (sw != dw || sh != dh) {
+            _error = nx_make_error(@"NativeXe: blit whole-texture copy size mismatch");
+            return;
+        }
+        for (NSUInteger slice = 0; slice < sliceCount; slice++) {
+            [self copyFromTexture:source sourceSlice:sourceSlice + slice sourceLevel:srcLevel
+                     sourceOrigin:MTLOriginMake(0, 0, 0)
+                       sourceSize:MTLSizeMake(sw, sh, 1) toTexture:destination
+                 destinationSlice:destinationSlice + slice destinationLevel:dstLevel
+                destinationOrigin:MTLOriginMake(0, 0, 0)];
+            if (_error)
+                return;
+        }
+    }
 }
 
 - (void)copyFromTexture:(id<MTLTexture>)source toTexture:(id<MTLTexture>)destination
@@ -182,13 +220,14 @@ typedef void (^NXBlitOperation)(void);
     if (!size.width || !size.height)
         return;
     NXBlitSpan src{}, dst{};
-    if (options != MTLBlitOptionNone ||
+    const NSUInteger bpp = nx_mtl_format_bpp(destination.pixelFormat);
+    if (options != MTLBlitOptionNone || !bpp ||
         !nx_blit_texture(_device, destination, slice, level, origin, size, &dst) ||
-        !nx_blit_buffer(_device, source, offset, pitch, size.width * 4, size.height, &src)) {
+        !nx_blit_buffer(_device, source, offset, pitch, size.width * bpp, size.height, &src)) {
         _error = nx_make_error(@"NativeXe: invalid blit buffer-to-texture copy");
         return;
     }
-    [self nx_recordCopyFrom:src to:dst rowBytes:size.width * 4 rows:size.height];
+    [self nx_recordCopyFrom:src to:dst rowBytes:size.width * bpp rows:size.height];
 }
 
 - (void)copyFromBuffer:(id<MTLBuffer>)source sourceOffset:(NSUInteger)offset
@@ -210,13 +249,14 @@ destinationBytesPerImage:(NSUInteger)imagePitch options:(MTLBlitOption)options
     if (!size.width || !size.height)
         return;
     NXBlitSpan src{}, dst{};
-    if (options != MTLBlitOptionNone ||
+    const NSUInteger bpp = nx_mtl_format_bpp(source.pixelFormat);
+    if (options != MTLBlitOptionNone || !bpp ||
         !nx_blit_texture(_device, source, slice, level, origin, size, &src) ||
-        !nx_blit_buffer(_device, destination, offset, pitch, size.width * 4, size.height, &dst)) {
+        !nx_blit_buffer(_device, destination, offset, pitch, size.width * bpp, size.height, &dst)) {
         _error = nx_make_error(@"NativeXe: invalid blit texture-to-buffer copy");
         return;
     }
-    [self nx_recordCopyFrom:src to:dst rowBytes:size.width * 4 rows:size.height];
+    [self nx_recordCopyFrom:src to:dst rowBytes:size.width * bpp rows:size.height];
 }
 
 - (void)copyFromTexture:(id<MTLTexture>)source sourceSlice:(NSUInteger)slice sourceLevel:(NSUInteger)level
@@ -229,6 +269,43 @@ destinationBytesPerImage:(NSUInteger)imagePitch
  destinationBytesPerImage:imagePitch options:MTLBlitOptionNone];
 }
 
+- (void)generateMipmapsForTexture:(id<MTLTexture>)texture
+{
+    if (![texture isKindOfClass:[NXTexture class]] || texture.device != _device) {
+        _error = nx_make_error(@"NativeXe: invalid blit generateMipmaps texture");
+        return;
+    }
+    NXTexture *t = (NXTexture *)texture;
+    if (t->_mipmapLevels <= 1 || !t->_cpu ||
+        (t->_pixelFormat != MTLPixelFormatBGRA8Unorm && t->_pixelFormat != MTLPixelFormatRGBA8Unorm)) {
+        _error = nx_make_error(@"NativeXe: generateMipmaps requires a mipmapped 8-bit unorm color texture");
+        return;
+    }
+    [self nx_recordOperation:^{
+        for (NSUInteger level = 1; level < t->_mipmapLevels; level++) {
+            const nx_cmd_texture_level &src = t->_levels[level - 1];
+            const nx_cmd_texture_level &dst = t->_levels[level];
+            const uint8_t *sp = (const uint8_t *)t->_cpu + src.offset;
+            uint8_t *dp = (uint8_t *)t->_cpu + dst.offset;
+            for (uint32_t y = 0; y < dst.height; y++) {
+                const uint32_t y0 = y * 2 < src.height ? y * 2 : src.height - 1;
+                const uint32_t y1 = y * 2 + 1 < src.height ? y * 2 + 1 : src.height - 1;
+                for (uint32_t x = 0; x < dst.width; x++) {
+                    const uint32_t x0 = x * 2 < src.width ? x * 2 : src.width - 1;
+                    const uint32_t x1 = x * 2 + 1 < src.width ? x * 2 + 1 : src.width - 1;
+                    const uint8_t *a = sp + (NSUInteger)y0 * src.pitch + x0 * 4;
+                    const uint8_t *b = sp + (NSUInteger)y0 * src.pitch + x1 * 4;
+                    const uint8_t *c = sp + (NSUInteger)y1 * src.pitch + x0 * 4;
+                    const uint8_t *d = sp + (NSUInteger)y1 * src.pitch + x1 * 4;
+                    uint8_t *out = dp + (NSUInteger)y * dst.pitch + x * 4;
+                    for (unsigned ch = 0; ch < 4; ch++)
+                        out[ch] = (uint8_t)((a[ch] + b[ch] + c[ch] + d[ch] + 2) >> 2);
+                }
+            }
+        }
+    }];
+}
+
 - (void)synchronizeResource:(id<MTLResource>)resource
 {
     if (resource.device != _device)
@@ -238,7 +315,7 @@ destinationBytesPerImage:(NSUInteger)imagePitch
 
 - (void)synchronizeTexture:(id<MTLTexture>)texture slice:(NSUInteger)slice level:(NSUInteger)level
 {
-    if (slice || level)
+    if (level || (texture && slice >= (texture.arrayLength ? texture.arrayLength : 1)))
         _error = nx_make_error(@"NativeXe: invalid blit synchronization slice or level");
     else
         [self synchronizeResource:texture];

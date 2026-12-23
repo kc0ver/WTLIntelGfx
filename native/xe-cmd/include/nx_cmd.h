@@ -52,14 +52,109 @@ typedef struct nx_cmd_compute {
  * 成功返回 0；失败返回负 errno。 */
 int nx_cmd_emit_compute(nx_cmd_buf *c, const nx_cmd_compute *s);
 
-/* ---- M2：3D render pass（单 color attachment、linear、1x MSAA、无深度/混合/纹理）---- */
+/* ---- M2/M3：3D render pass（单 color attachment、linear、1x MSAA；支持顶点/索引/混合/常量/
+ * 多纹理与采样器/深度与模板附件）---- */
 
 #define NX_CMD_RT_RGBA8 1u  /* ISL_FORMAT_R8G8B8A8_UNORM */
 #define NX_CMD_RT_BGRA8 2u  /* ISL_FORMAT_B8G8R8A8_UNORM */
+#define NX_CMD_RT_BGR10A2 3u /* ISL_FORMAT_B10G10R10A2_UNORM */
+#define NX_CMD_TEX_R32F 4u   /* ISL_FORMAT_R32_FLOAT */
+#define NX_CMD_FMT_RGBA8_SRGB 5u
+#define NX_CMD_FMT_BGRA8_SRGB 6u
+#define NX_CMD_FMT_R8_UNORM 7u
+#define NX_CMD_FMT_R8_UINT 8u
+#define NX_CMD_FMT_R8_SINT 9u
+#define NX_CMD_FMT_RG8_UNORM 10u
+#define NX_CMD_FMT_RG8_UINT 11u
+#define NX_CMD_FMT_R16_UNORM 12u
+#define NX_CMD_FMT_R16_FLOAT 13u
+#define NX_CMD_FMT_R16_UINT 14u
+#define NX_CMD_FMT_RG16_UNORM 15u
+#define NX_CMD_FMT_RG16_FLOAT 16u
+#define NX_CMD_FMT_RG16_UINT 17u
+#define NX_CMD_FMT_RGBA16_FLOAT 18u
+#define NX_CMD_FMT_RGBA16_UINT 19u
+#define NX_CMD_FMT_RGBA8_UINT 20u
+#define NX_CMD_FMT_R32_UINT 21u
+#define NX_CMD_FMT_RG32_FLOAT 22u
+#define NX_CMD_FMT_RGBA32_FLOAT 23u
+
+/* 深度/模板附件格式（Tile4，1x MSAA）。 */
+typedef enum nx_cmd_depth_format {
+    NX_CMD_DS_DEPTH32_FLOAT = 1,           /* R32_FLOAT */
+    NX_CMD_DS_DEPTH16_UNORM = 2,           /* R16_UNORM */
+    NX_CMD_DS_STENCIL8 = 3,                /* R8_UINT，仅模板 */
+    NX_CMD_DS_DEPTH32_FLOAT_STENCIL8 = 4,  /* R32_FLOAT + R8_UINT */
+    NX_CMD_DS_DEPTH24_UNORM_STENCIL8 = 5,  /* R24_UNORM_X8_TYPELESS + R8_UINT */
+    NX_CMD_DS_DEPTH16_UNORM_STENCIL8 = 6,  /* R16_UNORM + R8_UINT */
+} nx_cmd_depth_format;
+
+/* 比较函数与 Metal MTLCompareFunction 同序。 */
+typedef enum nx_cmd_compare {
+    NX_CMP_NEVER = 0,
+    NX_CMP_LESS = 1,
+    NX_CMP_EQUAL = 2,
+    NX_CMP_LEQUAL = 3,
+    NX_CMP_GREATER = 4,
+    NX_CMP_NOTEQUAL = 5,
+    NX_CMP_GEQUAL = 6,
+    NX_CMP_ALWAYS = 7,
+    NX_CMP_COUNT
+} nx_cmd_compare;
+
+/* 模板操作与 Metal MTLStencilOperation 同序。 */
+typedef enum nx_cmd_stencil_op {
+    NX_STENCIL_KEEP = 0,
+    NX_STENCIL_ZERO = 1,
+    NX_STENCIL_REPLACE = 2,
+    NX_STENCIL_INCR_CLAMP = 3,
+    NX_STENCIL_DECR_CLAMP = 4,
+    NX_STENCIL_INVERT = 5,
+    NX_STENCIL_INCR_WRAP = 6,
+    NX_STENCIL_DECR_WRAP = 7,
+    NX_STENCIL_OP_COUNT
+} nx_cmd_stencil_op;
+
+typedef struct nx_cmd_stencil_face {
+    uint8_t compare;        /* nx_cmd_compare */
+    uint8_t fail;           /* nx_cmd_stencil_op */
+    uint8_t depth_fail;     /* nx_cmd_stencil_op */
+    uint8_t pass;           /* nx_cmd_stencil_op */
+    uint8_t read_mask;
+    uint8_t write_mask;
+} nx_cmd_stencil_face;
+
+typedef struct nx_cmd_depth_stencil {
+    uint32_t format;        /* nx_cmd_depth_format；0 = 无深度/模板附件 */
+    uint32_t has_depth;     /* format 是否含深度 */
+    uint32_t has_stencil;   /* format 是否含模板 */
+    uint64_t depth_addr;    /* 深度 surface 基址（1 MiB 对齐） */
+    uint64_t stencil_addr;  /* 独立模板 surface 基址（1 MiB 对齐） */
+    uint32_t width;
+    uint32_t height;
+    uint32_t depth_test;    /* DepthTestEnable */
+    uint32_t depth_write;   /* DepthBufferWriteEnable */
+    uint32_t depth_compare; /* nx_cmd_compare */
+    uint32_t stencil_test;  /* StencilTestEnable */
+    uint32_t stencil_write; /* StencilBufferWriteEnable */
+    uint32_t double_sided;
+    uint32_t ref_front;
+    uint32_t ref_back;
+    nx_cmd_stencil_face front;
+    nx_cmd_stencil_face back;
+    uint32_t bounds_enable;
+    float bounds_min;
+    float bounds_max;
+} nx_cmd_depth_stencil;
+
+/* 查询深度/模板附件在目标设备上的 BO 需求（字节，0 表示不含该平面）。 */
+int nx_cmd_depth_surface_size(uint32_t pci_device, uint32_t format,
+                              uint32_t width, uint32_t height,
+                              size_t *depth_size, size_t *stencil_size);
 
 /* GPU 可见的状态内存（surface state、dynamic state、绑定表）由调用方提供：
  * 一块 16KB、页对齐、WC 映射的 BO；map 与 gpu_addr 指向同一块内存。 */
-#define NX_CMD_STATE_MEM_SIZE 16384
+#define NX_CMD_STATE_MEM_SIZE 65536
 typedef struct nx_cmd_state_mem {
     void *map;
     uint64_t gpu_addr;
@@ -71,9 +166,35 @@ typedef struct nx_cmd_render_target {
     uint32_t width;         /* pixels */
     uint32_t height;
     uint32_t pitch;         /* bytes per row（IOSurface 的 bpr 或 BO 对齐后的行距） */
-    uint32_t format;        /* NX_CMD_RT_* */
+    uint32_t format;        /* NX_CMD_RT_* / NX_CMD_TEX_* */
     uint32_t mocs;
+    uint32_t dim_1d;        /* 1 = 1D surface (1D / 1D array texture) */
+    uint32_t array_len;     /* 1 for 2D; >1 for 1D array */
+    uint32_t levels;        /* mip 级数（0/1 = 单级）；RT 只渲染 level 0，采样可访问全部级 */
+    uint64_t offset;        /* texture byte offset within a linear buffer BO */
+    uint64_t buffer_size;   /* backing BO bytes when using a buffer view */
+    uint32_t volume_depth;  /* nonzero for a 3D sampling surface */
 } nx_cmd_render_target;
+
+/* 线性 2D 纹理（含 mip 链）的 ISL 布局。offset/pitch 都是字节；
+ * 行距对各级相同，每级有效像素为 width×height。 */
+typedef struct nx_cmd_texture_level {
+    uint64_t offset;        /* 相对纹理基址的字节偏移 */
+    uint32_t width;
+    uint32_t height;
+    uint32_t pitch;         /* bytes per row */
+} nx_cmd_texture_level;
+
+/* 查询线性 2D 纹理（width×height，levels 级 mip）在目标设备上的 BO 需求
+ * 与各级布局（与 RENDER_SURFACE_STATE 使用的 ISL 布局一致）。
+ * levels_out 至少能放 max_levels 项；成功返回 0。 */
+int nx_cmd_texture_layout(uint32_t pci_device, uint32_t format,
+                          uint32_t width, uint32_t height, uint32_t levels,
+                          size_t *total_size, nx_cmd_texture_level *levels_out,
+                          uint32_t max_levels);
+int nx_cmd_volume_layout(uint32_t pci_device, uint32_t format,
+                         uint32_t width, uint32_t height, uint32_t depth,
+                         size_t *total_size, uint32_t *pitch, size_t *slice_pitch);
 
 typedef struct nx_cmd_pipeline_3d {
     uint64_t vs_addr;       /* VS code BO GPU VA */
@@ -92,15 +213,57 @@ typedef struct nx_cmd_vertex_buffer {
     uint32_t stride;
 } nx_cmd_vertex_buffer;
 
+typedef enum nx_cmd_vertex_format {
+    NX_VERTEX_FLOAT1 = 1,
+    NX_VERTEX_FLOAT2,
+    NX_VERTEX_FLOAT3,
+    NX_VERTEX_FLOAT4,
+    NX_VERTEX_UCHAR4_NORMALIZED,
+} nx_cmd_vertex_format;
+
 typedef struct nx_cmd_vertex_attribute {
     uint32_t offset;
-    uint32_t components;     /* 1–4 float32 components */
+    nx_cmd_vertex_format format;
 } nx_cmd_vertex_attribute;
 
 typedef struct nx_cmd_constant_buffer {
     uint64_t addr;
     uint32_t size;
+    uint8_t bti;             /* stage binding table index（>0 for PS，0 起 for VS） */
 } nx_cmd_constant_buffer;
+
+/* 采样器坐标模式（与 Metal MTLSamplerAddressMode 同序）。 */
+typedef enum nx_cmd_address_mode {
+    NX_ADDR_CLAMP_TO_EDGE = 0,
+    NX_ADDR_MIRROR_CLAMP_TO_EDGE = 1,
+    NX_ADDR_REPEAT = 2,
+    NX_ADDR_MIRROR_REPEAT = 3,
+    NX_ADDR_CLAMP_TO_ZERO = 4,
+    NX_ADDR_CLAMP_TO_BORDER = 5,
+    NX_ADDR_COUNT
+} nx_cmd_address_mode;
+
+typedef enum nx_cmd_border_color {
+    NX_BORDER_TRANSPARENT_BLACK = 0,
+    NX_BORDER_OPAQUE_BLACK = 1,
+    NX_BORDER_OPAQUE_WHITE = 2,
+} nx_cmd_border_color;
+
+typedef struct nx_cmd_sampler {
+    uint8_t present;
+    uint8_t normalized;
+    uint8_t min_linear;
+    uint8_t mag_linear;
+    uint8_t mip_filter;      /* 0 = none, 1 = nearest, 2 = linear */
+    uint8_t address_u;       /* nx_cmd_address_mode */
+    uint8_t address_v;
+    uint8_t address_w;
+    uint8_t border_color;    /* nx_cmd_border_color */
+    uint8_t max_anisotropy;  /* 1..16 */
+    float lod_min;
+    float lod_max;
+    float lod_bias;
+} nx_cmd_sampler;
 
 typedef enum nx_cmd_blend_factor {
     NX_BLEND_ZERO, NX_BLEND_ONE,
@@ -144,12 +307,14 @@ typedef struct nx_cmd_draw_3d {
     uint32_t first_vertex;          /* 0 */
     uint32_t topology;              /* 0 = triangle list */
     uint32_t flip_y;                /* 1 = Metal NDC（+Y 向上）：viewport m11 取负 */
+    uint32_t have_scissor;          /* 1 = 使用下面的 scissor 矩形，否则 scissor = viewport */
+    uint32_t scissor_x, scissor_y, scissor_width, scissor_height;
     nx_cmd_vertex_buffer vertex_buffer;
     nx_cmd_vertex_attribute attributes[NX_CMD_MAX_VERTEX_ATTRIBUTES]; /* packed VS inputs */
-    nx_cmd_render_target sampled_texture; /* addr == 0 if FS has no texture */
-    uint32_t sampler_min_linear;
-    uint32_t sampler_mag_linear;
-    float sampler_max_lod;
+    nx_cmd_render_target sampled_textures[NX_MAX_RENDER_TEXTURES]; /* indexed by Metal texture slot */
+    uint8_t texture_bti[NX_MAX_RENDER_TEXTURES]; /* BTI per texture slot; 0 = unused */
+    nx_cmd_sampler samplers[NX_MAX_RENDER_SAMPLERS]; /* indexed by sampler slot */
+    nx_cmd_depth_stencil ds;              /* format == 0 表示无深度/模板附件 */
     nx_cmd_constant_buffer vs_constants[NX_MAX_RENDER_BUFFERS];
     nx_cmd_constant_buffer ps_constants[NX_MAX_RENDER_BUFFERS];
     nx_cmd_index_buffer indices;

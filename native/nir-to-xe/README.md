@@ -40,11 +40,25 @@ FS（`red_fs` / `green_fs` 112B，SIMD8+SIMD16）经该路径编译并 GPU 出�
 **M3 离屏子集**：把 AIR 的输入编号转换为 Mesa 的 NIR intrinsic `base`。
 VS 用 Mesa 属性槽编号进行紧凑化，FS 用 Mesa varying 槽编号索引 `urb_setup`。
 VS 记录顶点属性掩码和 VUE 输出槽，FS 记录输入槽映射，供命令层配置 VF 和 SBE。
-单张非数组 2D 纹理以 `texture(0)`、`sampler(0)` 绑定，映射到硬件表项 BTI 1、sampler 0（BTI 0 留给 RT）。
 系统 CoreDisplay 的 `TextureCopy` 可经 CPU 探针编成 Xe 机器码。
 
-**M3 render 常量缓冲**：保留 AIR 的 NIR `load_ubo`，由 Mesa 编译为按绑定表读取的指令。
-VS 的 `buffer(n)` 对应 BTI `n`，FS 对应 BTI `n + 2`。编译产物记录每个 Metal 槽需绑定的最小字节数。
-动态描述符索引和可写 render 存储缓冲区待支持。
+编译前先用 Mesa 的 `nir_lower_continue_constructs()` 规范化 AIR 循环。
+`nir_opt_loop` 要求循环体的尾块提供隐式回边，独立的 continue 构造需要先降级。
+`native/metal/build-mesa-macos.sh` 还为锁定的 26.2.5 检查实际回边。
+遇到 QuartzCore 的提前 continue，循环剥离会跳过这个不适用的形状。
+
+**M3 纹理/采样器/常量绑定**：保留 AIR 的 NIR `load_ubo` 与 `nir_tex_instr`，由 Mesa 编译为按绑定表读取的指令。
+编译产物记录 `constant_bti[16]`（Metal buffer 槽 → 阶段 BTI）、`texture_bti[16]`（Metal texture 槽 → BTI）、
+`sampler_used_mask`（硬件 sampler 槽）和每个常量槽的最小字节数。FS 的 BTI 0 留给颜色 RT，
+使用到的纹理槽按升序占 1..T，使用到的常量槽随后继续编号（总共最多 31 项）；VS 使用独立绑定表，
+常量从 BTI 0 开始。显式 sampler 保留原槽号。AIR 内联 sampler 使用空闲槽，映射记录在 `inline_sampler_slots[]`。
+render 阶段的 `load_ubo` / `load_ssbo` / `store_ssbo` 按 Metal buffer 槽统一映射到绑定表 raw buffer surface state（偏移 4 字节对齐）；
+纹理槽空间 256（`texture_bti[]` 和 `texture_dimension[]`），支持 1D array、2D 和单 mip 3D 纹理，
+采样操作支持 `tex`/`txl`/`txd`/`txb`/`txf`/`txs`/`query_levels`
+（`txf`/`txs` 不占 sampler）；compute 的 buffer 槽 ≥ 4 时改用 InlineData[0..1] 指向的 32 项 GPU VA 指针表（`uses_buffer_table`）。
+
+**编译隔离**：`nx_compile()` 把 Mesa brw 编译放进 fork 出来的子进程，子进程崩溃（SIGILL）或超时只返回错误，
+不会打死宿主（WindowServer）。`NX_COMPILE_INPROCESS=1` 可退回进程内编译。
+数组、阴影、整数/mip 采样、动态描述符索引和可写 render 存储缓冲区待支持。
 
 **M1 实测**：macOS 26 上用 Mesa 26.2.5 静态库编译 `CoreImage/default.metallib` 的 compute 入口点通过；M0 fill shader 仍输出 `336 bytes / SIMD16`；真机 `m1_metal_compute` 经该路径编出 `272 bytes / SIMD16` 并 GPU 执行读回 1024/1024 正确（`docs/native/m1-run.md`）。注意 `nx_compile` 在 `brw_compile` 前必须先 `nir_shader_gather_info` + `brw_preprocess_nir`（见 `docs/native/findings.md` §9.1）。

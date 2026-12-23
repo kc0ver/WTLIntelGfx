@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: BSD-2-Clause
-// NativeXe — NXCommandQueue（M1：单队列、同步提交）。
+// NativeXe — NXCommandQueue（设备级串行提交队列）。
 
 #import "NXMetal.h"
 

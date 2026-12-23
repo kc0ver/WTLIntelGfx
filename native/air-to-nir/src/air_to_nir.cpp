@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: BSD-2-Clause-Patent
 #include "air_to_nir_internal.hpp"
+#include "nx_air.h"
 
 #include <algorithm>
 #include <cmath>
@@ -752,7 +753,7 @@ private:
     };
 
     std::map<std::pair<const AirModule *, uint32_t>, PointerRef> const_global_ptrs_;
-    std::map<std::pair<uint64_t, uint64_t>, uint32_t> inline_sampler_slot_by_raw_;
+    std::map<std::pair<uint64_t, uint64_t>, std::pair<uint32_t, uint32_t>> inline_sampler_slot_by_raw_;
     std::unordered_map<const nir_variable *, std::vector<uint32_t>> const_global_shadow_;
     std::unordered_map<const nir_variable *, std::unordered_map<uint64_t, LocalPtrSlot>> local_alloca_ptrs_;
     std::unordered_map<const nir_variable *, std::vector<uint64_t>> local_alloca_ptr_offsets_;
@@ -4493,7 +4494,8 @@ private:
             uint32_t slot = 0;
             uint32_t stage_idx = 0;
             if (auto rkit = inline_sampler_slot_by_raw_.find(raw_key); rkit != inline_sampler_slot_by_raw_.end()) {
-                slot = rkit->second;
+                slot = rkit->second.first;
+                stage_idx = rkit->second.second;
             } else {
                 stage_idx = static_cast<uint32_t>(meta_.inline_samplers.size());
                 if (stage_idx >= 16u) {
@@ -4507,7 +4509,7 @@ private:
                     if (cs != UINT32_MAX) slot = cs;
                 }
                 mark_compact_slot_used(slot);
-                inline_sampler_slot_by_raw_[raw_key] = slot;
+                inline_sampler_slot_by_raw_[raw_key] = {slot, stage_idx};
 
                 NmAirInlineSamplerInfo si{};
                 si.desc_slot = slot;
@@ -7394,7 +7396,8 @@ private:
                 tex->dest_type = dest_alu;
                 if (!opts_.bindless) {
                     tex->texture_index = stex_ptr.metal_index;
-                    tex->sampler_index = smp_ptr.metal_index;
+                    tex->sampler_index = smp_ptr.metal_index +
+                        (smp_ptr.kind == PtrKind::InlineSampler ? NX_AIR_INLINE_SAMPLER_BASE : 0u);
                 }
                 for (size_t i = 0; i < srcs.size(); ++i) tex->src[i] = srcs[i];
                 const uint32_t tex_comps = nir_tex_instr_dest_size(tex);

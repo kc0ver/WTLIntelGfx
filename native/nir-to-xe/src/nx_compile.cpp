@@ -13,7 +13,12 @@
 #include <string.h>
 
 #include <algorithm>
+#include <mutex>
 #include <new>
+#include <poll.h>
+#include <signal.h>
+#include <sys/wait.h>
+#include <unistd.h>
 
 #include "compiler/nir/nir.h"
 #include "compiler/nir/nir_builder.h"
@@ -57,6 +62,7 @@ struct NxCompiler {
         if (!debug_once) {
             /* Mesa 的 brw SIMD 选择读取全局 intel_simd；独立进程（非 ANV）要手动初始化。 */
             process_intel_debug_variable();
+            glsl_type_singleton_init_or_ref();
             debug_once = true;
         }
         mem_ctx = ralloc_context(NULL);
@@ -148,73 +154,210 @@ void dump_asm(const nx_shader_bin *bin)
 int nx_lower_render_resources(nir_shader *nir, nx_shader_bin *out, char *err, size_t errlen)
 {
     /* The AIR indices are Metal binding slots. Hardware BTI 0 is the render target.
-     * The first sampled surface is BTI 1, with its sampler at hardware slot 0. */
+     * FS: sampled textures take BTI 1..T, buffer slots (UBO and SSBO) follow.
+     * VS has its own binding table with buffer slots starting at BTI 0. */
+    const bool is_frag = nir->info.stage == MESA_SHADER_FRAGMENT;
+    bool tex_used[NX_MAX_RENDER_TEXTURES] = {};
+    uint32_t sampler_used = 0;
+    uint32_t inline_used = 0;
+    uint32_t const_used = 0;
+    bool saw_store = false;
+
+    auto buffer_access = [&](nir_intrinsic_instr *intrin, nir_src index, nir_src offset,
+                             uint64_t access_size) -> bool {
+        const bool is_ubo = intrin->intrinsic == nir_intrinsic_load_ubo;
+        const uint64_t required = nir_src_is_const(offset)
+            ? (uint64_t)nir_src_as_uint(offset) + access_size
+            : (is_ubo ? (uint64_t)nir_intrinsic_range_base(intrin) + nir_intrinsic_range(intrin)
+                      : access_size);
+        if (!nir_src_is_const(index) || index.ssa->bit_size != 32 ||
+            nir_src_as_uint(index) >= NX_MAX_RENDER_BUFFERS ||
+            offset.ssa->bit_size != 32 || required < access_size ||
+            required > NX_RENDER_CONSTANT_MAX_SIZE) {
+            if (err && errlen)
+                snprintf(err, errlen, "nx_compile: unsupported render buffer access");
+            return false;
+        }
+        const unsigned slot = nir_src_as_uint(index);
+        out->constant_min_size[slot] =
+            std::max(out->constant_min_size[slot], (uint32_t)required);
+        const_used |= 1u << slot;
+        return true;
+    };
+
+    {
+        nir_foreach_function_impl(impl, nir) {
+            nir_foreach_block(block, impl) {
+                nir_foreach_instr(instr, block) {
+                    if (instr->type == nir_instr_type_intrinsic) {
+                        nir_intrinsic_instr *intrin = nir_instr_as_intrinsic(instr);
+                        if (intrin->intrinsic == nir_intrinsic_load_input ||
+                            intrin->intrinsic == nir_intrinsic_load_interpolated_input) {
+                            /* brw_nir_lower_vs_inputs compacts Mesa attribute slots.
+                             * brw_interp_reg indexes urb_setup by Mesa varying slot.
+                             * AIR's base is the Metal input index in both stages. */
+                            nir_intrinsic_set_base(intrin, nir_intrinsic_io_semantics(intrin).location);
+                        }
+                        if (intrin->intrinsic == nir_intrinsic_load_ubo ||
+                            intrin->intrinsic == nir_intrinsic_load_ssbo) {
+                            const uint64_t access_size = intrin->def.num_components *
+                                                         (intrin->def.bit_size / 8u);
+                            if (!buffer_access(intrin, intrin->src[0], intrin->src[1], access_size))
+                                return -ENOTSUP;
+                        } else if (intrin->intrinsic == nir_intrinsic_store_ssbo) {
+                            nir_def *val = intrin->src[0].ssa;
+                            const uint64_t access_size = val->num_components *
+                                                         (val->bit_size / 8u);
+                            if (!buffer_access(intrin, intrin->src[1], intrin->src[2], access_size))
+                                return -ENOTSUP;
+                            saw_store = true;
+                        } else if (intrin->intrinsic == nir_intrinsic_load_ssbo_intel ||
+                                   intrin->intrinsic == nir_intrinsic_store_ssbo_intel) {
+                            if (err && errlen)
+                                snprintf(err, errlen, "nx_compile: unsupported render SSBO opcode");
+                            return -ENOTSUP;
+                        }
+                    }
+                    if (instr->type != nir_instr_type_tex)
+                        continue;
+                    nir_tex_instr *tex = nir_instr_as_tex(instr);
+                    unsigned dimension = 0;
+                    if (tex->sampler_dim == GLSL_SAMPLER_DIM_1D && tex->is_array)
+                        dimension = 1;
+                    else if (tex->sampler_dim == GLSL_SAMPLER_DIM_2D && !tex->is_array)
+                        dimension = 2;
+                    else if (tex->sampler_dim == GLSL_SAMPLER_DIM_3D && !tex->is_array)
+                        dimension = 3;
+                    const bool op_ok = tex->op == nir_texop_tex || tex->op == nir_texop_txl ||
+                                       tex->op == nir_texop_txd || tex->op == nir_texop_txb ||
+                                       tex->op == nir_texop_txf || tex->op == nir_texop_txs ||
+                                       tex->op == nir_texop_query_levels;
+                    if (!is_frag || !dimension || !op_ok ||
+                        tex->is_shadow || tex->is_sparse ||
+                        tex->texture_index >= NX_MAX_RENDER_TEXTURES ||
+                        tex->sampler_index >= NX_AIR_INLINE_SAMPLER_BASE + NX_AIR_MAX_INLINE_SAMPLERS ||
+                        nir_tex_instr_src_index(tex, nir_tex_src_texture_offset) >= 0 ||
+                        nir_tex_instr_src_index(tex, nir_tex_src_sampler_offset) >= 0 ||
+                        nir_tex_instr_src_index(tex, nir_tex_src_texture_handle) >= 0 ||
+                        nir_tex_instr_src_index(tex, nir_tex_src_sampler_handle) >= 0) {
+                        if (err && errlen)
+                            snprintf(err, errlen,
+                                     "nx_compile: unsupported %s texture op=%u dim=%u array=%u "
+                                     "shadow=%u sparse=%u texture=%u sampler=%u",
+                                     is_frag ? "fragment" : "vertex", tex->op, tex->sampler_dim,
+                                     tex->is_array, tex->is_shadow, tex->is_sparse,
+                                     tex->texture_index, tex->sampler_index);
+                        if (dump_wants("nir")) {
+                            nir_print_instr(instr, stderr);
+                            fputc('\n', stderr);
+                        }
+                        return -ENOTSUP;
+                    }
+                    if (tex_used[tex->texture_index] &&
+                        out->texture_dimension[tex->texture_index] != dimension) {
+                        if (err && errlen)
+                            snprintf(err, errlen, "nx_compile: conflicting texture dimensions at slot %u",
+                                     tex->texture_index);
+                        return -ENOTSUP;
+                    }
+                    out->texture_dimension[tex->texture_index] = dimension;
+                    tex_used[tex->texture_index] = true;
+                    /* txf / txs / query_levels 不使用 sampler。 */
+                    if (tex->op != nir_texop_txf && tex->op != nir_texop_txs &&
+                        tex->op != nir_texop_query_levels) {
+                        if (tex->sampler_index >= NX_AIR_INLINE_SAMPLER_BASE)
+                            inline_used |= 1u << (tex->sampler_index - NX_AIR_INLINE_SAMPLER_BASE);
+                        else
+                            sampler_used |= 1u << tex->sampler_index;
+                    }
+                }
+            }
+        }
+    }
+
+    if (nir->info.num_images) {
+        if (err && errlen)
+            snprintf(err, errlen, "nx_compile: render storage images unsupported");
+        return -ENOTSUP;
+    }
+    (void)saw_store;
+
+    unsigned next_bti = is_frag ? 1u : 0u; /* FS BTI 0 = color render target */
+    unsigned tex_count = 0;
+    for (unsigned slot = 0; slot < NX_MAX_RENDER_TEXTURES; slot++) {
+        out->texture_bti[slot] = 0;
+        if (!tex_used[slot])
+            continue;
+        tex_count++;
+        if (next_bti >= 31) {
+            if (err && errlen)
+                snprintf(err, errlen, "nx_compile: too many fragment textures/constants for BTI table");
+            return -ENOTSUP;
+        }
+        out->texture_bti[slot] = (uint8_t)next_bti++;
+    }
+    for (unsigned slot = 0; slot < NX_MAX_RENDER_BUFFERS; slot++)
+        out->constant_bti[slot] = 0xff;
+    for (unsigned slot = 0; slot < NX_MAX_RENDER_BUFFERS; slot++) {
+        if (!(const_used & (1u << slot)))
+            continue;
+        if (next_bti >= 31) {
+            if (err && errlen)
+                snprintf(err, errlen, "nx_compile: too many fragment textures/constants for BTI table");
+            return -ENOTSUP;
+        }
+        out->constant_bti[slot] = (uint8_t)next_bti++;
+    }
+    memset(out->inline_sampler_slots, 0xff, sizeof(out->inline_sampler_slots));
+    for (unsigned i = 0; i < NX_AIR_MAX_INLINE_SAMPLERS; i++) {
+        if (!(inline_used & (1u << i)))
+            continue;
+        const uint32_t free_samplers = ((1u << NX_MAX_RENDER_SAMPLERS) - 1) & ~sampler_used;
+        if (!free_samplers) {
+            if (err && errlen)
+                snprintf(err, errlen, "nx_compile: no hardware slot for inline sampler");
+            return -ENOTSUP;
+        }
+        const unsigned slot = __builtin_ctz(free_samplers);
+        out->inline_sampler_slots[i] = slot;
+        sampler_used |= 1u << slot;
+    }
+    out->surface_count = tex_count;
+    out->sampler_used_mask = is_frag ? sampler_used : 0;
+    out->sampler_count = (uint32_t)__builtin_popcount(out->sampler_used_mask);
+
+    /* Second pass: rewrite binding slots to hardware BTI / sampler slots. */
     nir_foreach_function_impl(impl, nir) {
         nir_foreach_block(block, impl) {
             nir_foreach_instr_safe(instr, block) {
                 if (instr->type == nir_instr_type_intrinsic) {
                     nir_intrinsic_instr *intrin = nir_instr_as_intrinsic(instr);
-                    if (intrin->intrinsic == nir_intrinsic_load_input ||
-                        intrin->intrinsic == nir_intrinsic_load_interpolated_input) {
-                        /* brw_nir_lower_vs_inputs compacts Mesa attribute slots.
-                         * brw_interp_reg indexes urb_setup by Mesa varying slot.
-                         * AIR's base is the Metal input index in both stages. */
-                        nir_intrinsic_set_base(intrin, nir_intrinsic_io_semantics(intrin).location);
+                    if (intrin->intrinsic == nir_intrinsic_load_ubo ||
+                        intrin->intrinsic == nir_intrinsic_load_ssbo) {
+                        const unsigned slot = nir_src_as_uint(intrin->src[0]);
+                        nir_builder b = nir_builder_at(nir_before_instr(instr));
+                        nir_src_rewrite(&intrin->src[0],
+                                        nir_imm_int(&b, out->constant_bti[slot]));
+                    } else if (intrin->intrinsic == nir_intrinsic_store_ssbo) {
+                        const unsigned slot = nir_src_as_uint(intrin->src[1]);
+                        nir_builder b = nir_builder_at(nir_before_instr(instr));
+                        nir_src_rewrite(&intrin->src[1],
+                                        nir_imm_int(&b, out->constant_bti[slot]));
                     }
-                    if (intrin->intrinsic == nir_intrinsic_load_ubo) {
-                        const nir_src index = intrin->src[0];
-                        const nir_src offset = intrin->src[1];
-                        const uint64_t access_size = intrin->def.num_components *
-                                                     (intrin->def.bit_size / 8u);
-                        const uint64_t required = nir_src_is_const(offset)
-                            ? (uint64_t)nir_src_as_uint(offset) + access_size
-                            : (uint64_t)nir_intrinsic_range_base(intrin) + nir_intrinsic_range(intrin);
-                        if (!nir_src_is_const(index) || index.ssa->bit_size != 32 ||
-                            nir_src_as_uint(index) >= NX_MAX_RENDER_BUFFERS ||
-                            offset.ssa->bit_size != 32 || required < access_size ||
-                            required > NX_RENDER_CONSTANT_MAX_SIZE) {
-                            if (err && errlen)
-                                snprintf(err, errlen, "nx_compile: unsupported render constant buffer access");
-                            return -ENOTSUP;
-                        }
-                        const unsigned slot = nir_src_as_uint(index);
-                        out->constant_min_size[slot] =
-                            std::max(out->constant_min_size[slot], (uint32_t)required);
-                        if (nir->info.stage == MESA_SHADER_FRAGMENT) {
-                            nir_builder b = nir_builder_at(nir_before_instr(instr));
-                            nir_src_rewrite(&intrin->src[0],
-                                            nir_imm_int(&b, slot + NX_RENDER_PS_CONSTANT_BTI));
-                        }
+                } else if (instr->type == nir_instr_type_tex) {
+                    nir_tex_instr *tex = nir_instr_as_tex(instr);
+                    const unsigned slot = tex->texture_index;
+                    tex->texture_index = out->texture_bti[slot];
+                    if (tex->sampler_index >= NX_AIR_INLINE_SAMPLER_BASE) {
+                        const uint8_t slot = out->inline_sampler_slots[
+                            tex->sampler_index - NX_AIR_INLINE_SAMPLER_BASE];
+                        tex->sampler_index = slot == 0xff ? 0 : slot;
                     }
                 }
-                if (instr->type != nir_instr_type_tex)
-                    continue;
-                nir_tex_instr *tex = nir_instr_as_tex(instr);
-                if (nir->info.stage != MESA_SHADER_FRAGMENT ||
-                    tex->sampler_dim != GLSL_SAMPLER_DIM_2D || tex->is_array ||
-                    tex->is_shadow || tex->is_sparse || tex->texture_index != 0 ||
-                    tex->sampler_index != 0 ||
-                    (tex->op != nir_texop_tex && tex->op != nir_texop_txl) ||
-                    nir_tex_instr_src_index(tex, nir_tex_src_texture_offset) >= 0 ||
-                    nir_tex_instr_src_index(tex, nir_tex_src_sampler_offset) >= 0 ||
-                    nir_tex_instr_src_index(tex, nir_tex_src_texture_handle) >= 0 ||
-                    nir_tex_instr_src_index(tex, nir_tex_src_sampler_handle) >= 0) {
-                    if (err && errlen)
-                        snprintf(err, errlen, "nx_compile: unsupported render texture operation");
-                    return -ENOTSUP;
-                }
-                tex->texture_index = 1;
-                out->surface_count = 1;
-                out->sampler_count = 1;
             }
         }
     }
-
-    if (nir->info.num_ssbos || nir->info.num_images) {
-        if (err && errlen)
-            snprintf(err, errlen, "nx_compile: render storage buffers and images unsupported");
-        return -ENOTSUP;
-    }
+    nir->info.num_ssbos = 0;
     return 0;
 }
 
@@ -223,9 +366,42 @@ int nx_lower_render_resources(nir_shader *nir, nx_shader_bin *out, char *err, si
  * GPU VA + 全局 load/store。绑定槽 k 对应 InlineData[2k..2k+1]（最多 4 个 buffer），
  * 与 Metal 侧 NXComputeCommandEncoder 填的 inline data 布局一致。
  * TODO(M2)：纹理/采样器和超过 4 个 buffer 走真正的绑定表/描述符。 */
-int nx_lower_mem_to_inline(struct nir_shader *nir, char *err, size_t errlen)
+int nx_lower_mem_to_inline(struct nir_shader *nir, nx_shader_bin *out, char *err, size_t errlen)
 {
+    /* 第一遍：找出最大的 buffer 槽。槽 >= 4 时 InlineData 放不下，改用指针表：
+     * InlineData[0..1] = 表的 GPU VA，表项 i = buffer(i) 的 GPU VA。 */
+    uint32_t max_slot = 0;
     bool any = false;
+    nir_foreach_function_impl(impl, nir) {
+        nir_foreach_block_safe(block, impl) {
+            nir_foreach_instr_safe(instr, block) {
+                if (instr->type != nir_instr_type_intrinsic)
+                    continue;
+                nir_intrinsic_instr *ii = nir_instr_as_intrinsic(instr);
+                const bool is_store_ssbo = ii->intrinsic == nir_intrinsic_store_ssbo;
+                const bool is_load = ii->intrinsic == nir_intrinsic_load_ssbo ||
+                                     ii->intrinsic == nir_intrinsic_load_ubo;
+                if (!is_store_ssbo && !is_load)
+                    continue;
+                nir_src *desc_src = is_store_ssbo ? &ii->src[1] : &ii->src[0];
+                nir_const_value *cv = nir_src_as_const_value(*desc_src);
+                if (!cv) {
+                    if (err && errlen)
+                        snprintf(err, errlen, "nx_compile: non-constant buffer descriptor index");
+                    return -ENOTSUP;
+                }
+                max_slot = std::max(max_slot, cv->u32);
+                any = true;
+            }
+        }
+    }
+    if (!any) {
+        out->uses_buffer_table = 0;
+        return 0;
+    }
+    const bool table = max_slot >= 4;
+    out->uses_buffer_table = table ? 1 : 0;
+
     nir_foreach_function_impl(impl, nir) {
         nir_foreach_block_safe(block, impl) {
             nir_foreach_instr_safe(instr, block) {
@@ -247,15 +423,21 @@ int nx_lower_mem_to_inline(struct nir_shader *nir, char *err, size_t errlen)
                     return -ENOTSUP;
                 }
                 const uint32_t slot = cv->u32;
-                if (slot >= 4) {
-                    if (err && errlen)
-                        snprintf(err, errlen, "nx_compile: M1 inline data supports 4 buffers, got slot %u", slot);
-                    return -ENOTSUP;
-                }
 
                 nir_builder b = nir_builder_at(nir_before_instr(instr));
-                nir_def *base = nir_load_inline_data_intel(&b, 1, 64,
-                                                           nir_imm_int(&b, (int)(slot * 8u)));
+                nir_def *base;
+                if (table) {
+                    nir_def *tbl = nir_load_inline_data_intel(&b, 1, 64, nir_imm_int(&b, 0));
+                    nir_def *slot_off = nir_u2u64(&b, nir_imm_int(&b, (int)(slot * 8u)));
+                    struct _nir_load_global_indices tidx{};
+                    tidx.access = ACCESS_CAN_REORDER;
+                    tidx.align_mul = 8;
+                    tidx.align_offset = 0;
+                    base = _nir_build_load_global(&b, 1, 64, nir_iadd(&b, tbl, slot_off), tidx);
+                } else {
+                    base = nir_load_inline_data_intel(&b, 1, 64,
+                                                      nir_imm_int(&b, (int)(slot * 8u)));
+                }
                 nir_def *off = off_src->ssa;
                 if (!off) {
                     if (err && errlen)
@@ -285,14 +467,11 @@ int nx_lower_mem_to_inline(struct nir_shader *nir, char *err, size_t errlen)
                     _nir_build_store_global(&b, val, addr, idx);
                     nir_instr_remove(instr);
                 }
-                any = true;
             }
         }
     }
-    if (any) {
-        nir->info.num_ssbos = 0;
-        nir->info.num_ubos = 0;
-    }
+    nir->info.num_ssbos = 0;
+    nir->info.num_ubos = 0;
     return 0;
 }
 
@@ -417,8 +596,8 @@ extern "C" int nx_build_m0_fill_shader(const nx_devinfo *dev, struct nir_shader 
     return 0;
 }
 
-extern "C" int nx_compile(nx_air_stage stage, const nx_devinfo *dev, struct nir_shader *nir,
-                          nx_shader_bin *out, char *err, size_t errlen)
+static int nx_compile_inprocess(nx_air_stage stage, const nx_devinfo *dev, struct nir_shader *nir,
+                                nx_shader_bin *out, char *err, size_t errlen)
 {
     if (!dev || !nir || !out) {
         if (err && errlen) snprintf(err, errlen, "nx_compile: bad argument");
@@ -453,9 +632,13 @@ extern "C" int nx_compile(nx_air_stage stage, const nx_devinfo *dev, struct nir_
     if (ret)
         return ret;
 
+    // AIR emits explicit continue constructs. brw's loop optimizer expects
+    // the trivial back edge to come from the loop body, not a continue list.
+    nir_lower_continue_constructs(nir);
+
     if (stage == NX_AIR_STAGE_KERNEL) {
         /* AIR 直绑 buffer（NIR SSBO/UBO）-> InlineData GPU VA 的全局访问。 */
-        ret = nx_lower_mem_to_inline(nir, err, errlen);
+        ret = nx_lower_mem_to_inline(nir, out, err, errlen);
         if (ret)
             return ret;
     }
@@ -615,10 +798,15 @@ extern "C" int nx_compile(nx_air_stage stage, const nx_devinfo *dev, struct nir_
         for (unsigned i = 0; i < prog_data.urb_setup_attribs_count; i++) {
             unsigned location = prog_data.urb_setup_attribs[i];
             int input = prog_data.urb_setup[location];
+            if (location == VARYING_SLOT_PNTC && input >= 0 && input < NX_MAX_VARYING_SOURCES) {
+                ps.point_coord_inputs |= 1u << input;
+                continue;
+            }
             if (location < VARYING_SLOT_VAR0 || location >= VARYING_SLOT_VAR0 + NX_MAX_USER_VARYINGS ||
                 input < 0 || input >= NX_MAX_VARYING_SOURCES) {
                 if (err && errlen)
-                    snprintf(err, errlen, "nx_compile: unsupported fragment varying");
+                    snprintf(err, errlen, "nx_compile: unsupported fragment varying location=%u input=%d count=%u",
+                             location, input, ps.num_varying_inputs);
                 return -ENOTSUP;
             }
             ps.varying_locations[input] = location - VARYING_SLOT_VAR0 + 1;
@@ -659,5 +847,130 @@ extern "C" int nx_compile(nx_air_stage stage, const nx_devinfo *dev, struct nir_
     out->reg_count = stage_prog_data->grf_used;
 
     dump_asm(out);
+    return 0;
+}
+
+namespace {
+
+bool nx_write_all(int fd, const void *p, size_t n)
+{
+    const uint8_t *b = (const uint8_t *)p;
+    while (n) {
+        ssize_t w = write(fd, b, n);
+        if (w <= 0)
+            return false;
+        b += w;
+        n -= (size_t)w;
+    }
+    return true;
+}
+
+bool nx_read_all(int fd, void *p, size_t n, int timeout_ms)
+{
+    uint8_t *b = (uint8_t *)p;
+    while (n) {
+        struct pollfd pfd = { fd, POLLIN, 0 };
+        int pr = poll(&pfd, 1, timeout_ms);
+        if (pr <= 0)
+            return false;
+        ssize_t r = read(fd, b, n);
+        if (r <= 0)
+            return false;
+        b += r;
+        n -= (size_t)r;
+    }
+    return true;
+}
+
+} // namespace
+
+/* Mesa 的 brw 后端对个别着色器会命中 __builtin_trap（SIGILL）。在 WindowServer 里这会
+ * 直接打死整个图形服务，所以把编译放进 fork 出来的子进程：子进程崩溃/超时只返回错误。 */
+extern "C" int nx_compile(nx_air_stage stage, const nx_devinfo *dev, struct nir_shader *nir,
+                          nx_shader_bin *out, char *err, size_t errlen)
+{
+    if (!dev || !nir || !out) {
+        if (err && errlen)
+            snprintf(err, errlen, "nx_compile: bad argument");
+        return -EINVAL;
+    }
+    memset(out, 0, sizeof(*out));
+    if (getenv("NX_COMPILE_INPROCESS"))
+        return nx_compile_inprocess(stage, dev, nir, out, err, errlen);
+
+    static std::mutex compile_mutex;
+    std::lock_guard<std::mutex> lock(compile_mutex);
+
+    int fds[2];
+    if (pipe(fds) != 0)
+        return nx_compile_inprocess(stage, dev, nir, out, err, errlen);
+    const pid_t pid = fork();
+    if (pid < 0) {
+        close(fds[0]);
+        close(fds[1]);
+        return nx_compile_inprocess(stage, dev, nir, out, err, errlen);
+    }
+    if (pid == 0) {
+        close(fds[0]);
+        alarm(120);
+        nx_shader_bin bin{};
+        char cerr[512] = {};
+        const int ret = nx_compile_inprocess(stage, dev, nir, &bin, cerr, sizeof(cerr));
+        const int32_t status = ret;
+        bool ok = nx_write_all(fds[1], &status, sizeof(status)) &&
+                  nx_write_all(fds[1], cerr, sizeof(cerr));
+        if (ok && ret == 0) {
+            const uint64_t size = bin.size;
+            ok = nx_write_all(fds[1], &bin, sizeof(bin)) &&
+                 nx_write_all(fds[1], &size, sizeof(size)) &&
+                 (size == 0 || nx_write_all(fds[1], bin.code, (size_t)size));
+        }
+        close(fds[1]);
+        _exit(ok ? 0 : 1);
+    }
+    close(fds[1]);
+
+    int32_t status = -EFAULT;
+    char cerr[512] = {};
+    nx_shader_bin bin{};
+    uint64_t code_size = 0;
+    uint8_t *code = NULL;
+    bool ok = nx_read_all(fds[0], &status, sizeof(status), 180000) &&
+              nx_read_all(fds[0], cerr, sizeof(cerr), 10000);
+    if (ok && status == 0) {
+        ok = nx_read_all(fds[0], &bin, sizeof(bin), 10000) &&
+             nx_read_all(fds[0], &code_size, sizeof(code_size), 10000);
+        if (ok && code_size) {
+            code = (uint8_t *)malloc((size_t)code_size);
+            ok = code && nx_read_all(fds[0], code, (size_t)code_size, 120000);
+        }
+    }
+    close(fds[0]);
+    if (!ok)
+        kill(pid, SIGKILL);
+    int wstatus = 0;
+    waitpid(pid, &wstatus, 0);
+
+    if (!ok || !WIFEXITED(wstatus) || WEXITSTATUS(wstatus) != 0) {
+        free(code);
+        if (err && errlen) {
+            if (WIFSIGNALED(wstatus))
+                snprintf(err, errlen, "nx_compile: compiler subprocess killed by signal %d",
+                         WTERMSIG(wstatus));
+            else
+                snprintf(err, errlen, "nx_compile: compiler subprocess failed (%s)",
+                         ok ? "non-zero exit" : "timeout or broken pipe");
+        }
+        return -EFAULT;
+    }
+    if (status != 0) {
+        free(code);
+        if (err && errlen)
+            snprintf(err, errlen, "%s", cerr[0] ? cerr : "nx_compile: failed");
+        return status;
+    }
+    bin.code = code;
+    bin.size = (size_t)code_size;
+    *out = bin;
     return 0;
 }

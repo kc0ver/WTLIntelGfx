@@ -16,6 +16,7 @@
 #include <stdlib.h>
 #include <string.h>
 
+#include <algorithm>
 #include <new>
 #include <string>
 #include <vector>
@@ -26,6 +27,8 @@
 struct nx_air_function {
     std::string name;
     uint8_t type;
+    bool fc_loaded = false;
+    std::vector<nx_air_func_constant_info> fc;
 };
 
 struct nx_air_module {
@@ -103,11 +106,50 @@ extern "C" nx_air_stage nx_air_function_stage(const nx_air_module *m, size_t i)
                                       : NX_AIR_STAGE_KERNEL;
 }
 
+extern "C" size_t nx_air_function_constant_list(nx_air_module *m, size_t i,
+                                                nx_air_func_constant_info *out, size_t max)
+{
+    if (!m || i >= m->arc.functions.size())
+        return 0;
+    nx_air_function &f = m->funcs[i];
+    if (!f.fc_loaded) {
+        f.fc_loaded = true;
+        const nm::air::MtlbFunctionEntry &fe = m->arc.functions[i];
+        if (fe.has_bitcode && fe.bitcode_ptr && fe.bitcode_size) {
+            nm::air::AirModule mod;
+            std::string perr;
+            if (nm::air::parse_air_bitcode(fe.bitcode_ptr, fe.bitcode_size, mod, perr) &&
+                nm::air::parse_air_metadata(mod, perr)) {
+                for (const auto &fc : mod.func_constants) {
+                    nx_air_func_constant_info info{};
+                    info.index = fc.index;
+                    info.type = nm::air::encode_air_fc_type_str(fc.type_name);
+                    info.required = fc.required ? 1u : 0u;
+                    snprintf(info.name, sizeof(info.name), "%s", fc.user_name.c_str());
+                    f.fc.push_back(info);
+                }
+            }
+        }
+    }
+    if (out && max) {
+        const size_t n = f.fc.size() < max ? f.fc.size() : max;
+        for (size_t k = 0; k < n; k++)
+            out[k] = f.fc[k];
+    }
+    return f.fc.size();
+}
+
 extern "C" struct nir_shader *
 nx_air_to_nir_ex(nx_air_module *m, size_t i,
                  const struct nir_shader_compiler_options *nir_options,
                  const nx_air_options *opts, char *err, size_t errlen)
 {
+    /* Mesa 26.2 的 glsl_type 缓存需要进程级初始化（array/struct 类型在这里分配）。 */
+    static const bool glsl_types_ready = [] {
+        glsl_type_singleton_init_or_ref();
+        return true;
+    }();
+    (void)glsl_types_ready;
     if (!m || i >= m->arc.functions.size()) {
         nx_set_err(err, errlen, "nx_air_to_nir: invalid function index");
         return NULL;
@@ -169,6 +211,18 @@ nx_air_to_nir_ex(nx_air_module *m, size_t i,
         for (int d = 0; d < 3; d++)
             lopts.local_size_override[d] = opts->local_size[d] ? opts->local_size[d] : 1u;
     }
+    if (opts && opts->func_constants && opts->func_constant_count) {
+        for (uint32_t i = 0; i < opts->func_constant_count; i++) {
+            const nx_air_func_constant &in = opts->func_constants[i];
+            nm::air::FuncConstBinding b{};
+            b.index = in.index;
+            b.type = in.type;
+            b.size = in.size > sizeof(b.data) ? (uint32_t)sizeof(b.data) : in.size;
+            if (b.size)
+                memcpy(b.data, in.data, b.size);
+            lopts.func_constants[in.index] = b;
+        }
+    }
 
     nm::air::NirBuildOutput res = nm::air::lower_air_to_nir(nir_options, mod, *entry, lopts);
     if (!res.nir || res.status != NM_AIR_OK) {
@@ -179,6 +233,10 @@ nx_air_to_nir_ex(nx_air_module *m, size_t i,
         if (res.nir)
             ralloc_free(res.nir);
         return NULL;
+    }
+    if (opts && opts->inline_samplers) {
+        memset(opts->inline_samplers, 0, sizeof(NmAirInlineSamplerInfo) * NX_AIR_MAX_INLINE_SAMPLERS);
+        std::copy(res.meta.inline_samplers.begin(), res.meta.inline_samplers.end(), opts->inline_samplers);
     }
 
     /* nir_builder 借用了传入的 options 指针；shader 生命周期比调用方的

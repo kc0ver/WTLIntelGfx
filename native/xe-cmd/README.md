@@ -28,7 +28,7 @@
 
 | 文件 | 内容 |
 |---|---|
-| `include/nx_cmd.h` | `nx_cmd_buf` 的基础接口 + M2 的 `nx_cmd_state_mem` / `nx_cmd_render_target` / `nx_cmd_pipeline_3d` / `nx_cmd_draw_3d` / `nx_cmd_render_draw` / `nx_cmd_render_end` |
+| `include/nx_cmd.h` | `nx_cmd_buf` 的基础接口 + M2 的 `nx_cmd_state_mem` / `nx_cmd_render_target` / `nx_cmd_pipeline_3d` / `nx_cmd_draw_3d` / `nx_cmd_render_draw` / `nx_cmd_render_end`，M3 的 `nx_cmd_texture_layout` / `nx_cmd_texture_level` |
 | `src/nx_cmd_buffer.cpp` | 动态数组 + `nx_cmd_noop` / `nx_cmd_batch_end`（**已实现**） |
 | `src/nx_state_compute.cpp` | M1：compute 状态包（`PIPE_CONTROL` → `STATE_BASE_ADDRESS` → `PIPELINE_SELECT(GPGPU)` → `CFE_STATE` → `COMPUTE_WALKER` → 尾部 flush） |
 | `src/nx_state_render.cpp` | M2：3D render pass 全量状态序列（见下） |
@@ -42,19 +42,45 @@
 `3DSTATE_CLIP/SF/RASTER/SBE/WM/PS/PS_EXTRA` → blend / CC 指针 + `WM_DEPTH_STENCIL` / `DEPTH_BOUNDS` →
 viewport / scissor 指针 → `3DSTATE_VERTEX_ELEMENTS` + `VF_STATISTICS/VF_SGVS/VF_SGVS_2/VF_INSTANCING/VF/VF_TOPOLOGY` →
 `3DSTATE_BINDING_TABLE_POINTERS_VS/HS/DS/GS/PS` → `3DSTATE_DRAWING_RECTANGLE` →
-`3DSTATE_PRIMITIVE_REPLICATION` → ISL depth/stencil/HiZ 空状态 → `3DPRIMITIVE` → 尾部 `PIPE_CONTROL`
-（RT/depth/HDC/untyped + `DCFlush`/`TileCacheFlush`/`FlushLLC`/`L3FabricFlush`）。
+`3DSTATE_PRIMITIVE_REPLICATION` → ISL depth/stencil（无附件时为空的 `3DSTATE_DEPTH_BUFFER` /
+`3DSTATE_STENCIL_BUFFER` / `3DSTATE_HIER_DEPTH_BUFFER` / `3DSTATE_CLEAR_PARAMS`；有附件时为 Tile4 surface）→
+`3DPRIMITIVE` → 尾部 `PIPE_CONTROL`（RT/depth/HDC/untyped + `DCFlush`/`TileCacheFlush`/`FlushLLC`/`L3FabricFlush`）。
 
-状态内存（`nx_cmd_state_mem`，16 KB 页对齐 BO）布局：surface state `0x0`、CC_VIEWPORT `0x40`、
+状态内存（`nx_cmd_state_mem`，16 KB 页对齐 BO）布局：RT surface state `0x0`、CC_VIEWPORT `0x40`、
 BLEND_STATE `0x80`（entry `0x84`）、COLOR_CALC_STATE `0x100`、SCISSOR_RECT `0x140`、
-SF_CLIP_VIEWPORT `0x180`、绑定表 `0x1000`（entry[0] = 0）。RT surface state 由 ISL `isl_surf_fill_state_s` 生成
+SF_CLIP_VIEWPORT `0x180`、采样纹理 surface state 16×64B `0x200`、sampler state 16×32B `0x600`、
+border color state 16×64B `0x800`、VS 常量 surface state 16×64B `0xc00`、PS 绑定表 `0x1000`、
+VS 绑定表 `0x1100`、PS 常量 surface state 16×64B `0x1200`。RT surface state 由 ISL `isl_surf_fill_state_s` 生成
 （`isl_view.swizzle = ISL_SWIZZLE_IDENTITY`）。
 
-M3 离屏绘制可通过 `nx_cmd_draw_3d` 提供一块顶点缓冲、按 VS 输入顺序排列的 Float 属性，
-以及一张 FS 采样纹理和 min/mag 过滤模式。VF 发出缓冲与元素状态，SBE 按 VS VUE 槽重排
-FS 输入。采样纹理的 surface state 位于 `0x1c0`（绑定表 entry[1]），sampler state 位于 `0x200`。
-VS 常量缓冲使用 `0x1100` 处的独立绑定表，FS 常量缓冲使用 PS 绑定表的 entry[2] 起。
-命令层为各常量缓冲生成 ISL raw buffer surface state，着色器通过对应 BTI 读取。
+M3 离屏绘制可通过 `nx_cmd_draw_3d` 提供一块顶点缓冲、按 VS 输入顺序排列的 Float 或 UChar4Normalized 属性、
+最多 16 张 FS 采样纹理（每个槽带 BTI）、最多 16 个 sampler（含 min/mag/mip 过滤、各轴地址模式、
+border color、anisotropy、LOD 钳制与 bias）、深度/模板附件与动态状态。
+VF 发出缓冲与元素状态。`nx_cmd_vertex_attribute.format` 描述属性格式，UChar4Normalized 使用
+`ISL_FORMAT_R8G8B8A8_UNORM`。SBE 按 VS VUE 槽重排 FS 输入，并为 point coordinate 设置硬件生成位。
+缓冲区纹理视图在 `nx_cmd_render_target` 中保留 BO 基址、视图偏移与 BO 大小，surface state 以
+ISL 返回的对齐和大小约束该视图。`nx_cmd_volume_layout` 返回单 mip 3D 线性纹理的行距和切片间距。
+采样纹理 surface state 写在 `0x200 + 64*slot`，绑定表项由 `texture_bti[slot]` 决定；
+sampler 状态写在 `0x600 + 32*slot`，`3DSTATE_SAMPLER_STATE_POINTERS_PS` 指向 `0x600`；
+`ClampToZero` / `ClampToBorderColor` 使用 `TCM_CLAMP_BORDER` 与 `0x800 + 64*slot` 处的 border color。
+VS/FS 常量缓冲各用独立绑定表，`nx_cmd_constant_buffer.bti` 给出表项；命令层为每个常量缓冲生成
+ISL raw buffer surface state（VS 在 `0xc00`，PS 在 `0x1200`），着色器通过对应 BTI 读取。
+
+颜色/采样 surface：`nx_cmd_render_target` 增加 `dim_1d` / `array_len`，格式除 BGRA8/RGBA8 外还支持 `NX_CMD_RT_BGR10A2`（`ISL_FORMAT_B10G10R10A2_UNORM`）、`NX_CMD_TEX_R32F`、sRGB 变体与一组 R/RG/RGBA 的 8/16/32 位 unorm/float/uint 格式（整数格式不能做渲染目标）；1D array 走 ISL `ISL_SURF_DIM_1D`（行距由 ISL 计算，128B 对齐）。
+采样纹理的 surface state 按使用顺序紧凑编号（不再用 Metal 槽号当偏移），绑定表项仍由 `texture_bti[slot]` 决定；状态内存从 16 KB 扩到 64 KB（`NX_CMD_STATE_MEM_SIZE`），绑定表项数仍受 `BindingTableEntryCount`（5 bit，最多 31 项）限制。`nx_cmd_draw_3d` 支持独立 scissor 矩形（`have_scissor`），未设置时 scissor 等于 viewport。
+
+Mipmap：`nx_cmd_render_target.levels` 给出底层线性 2D surface 的 mip 级数（0/1 = 单级）。
+`nx_cmd_texture_layout()` 用 ISL 计算 linear 2D mip 链的总字节数、行距与各级偏移/宽高（`nx_cmd_texture_level`），
+Metal 侧按同一份布局分配 BO、读写各级；采样 surface state 用 `init.levels = levels`、`view.levels = levels`
+（ISL 写 `MIPCountLOD = levels - 1`、`SurfaceMinLOD = 0`、`MipTailStartLOD = levels`），渲染目标视图固定
+`view.levels = 1`、`view.base_level = 0`。sampler state 的 `MipModeFilter` / `MinLOD` / `MaxLOD` / `TextureLODBias`
+对应 Metal 的 mipFilter / lodMinClamp / lodMaxClamp / lodBias。
+
+深度/模板：`nx_cmd_depth_stencil` 描述格式（D32F、D16、S8、D32F+S8、D24S8、D16+S8）、
+depth/stencil Tile4 基址、深度比较/写使能、各面模板操作/掩码/参考值以及 depth bounds。
+`3DSTATE_WM_DEPTH_STENCIL` 在 Gen12+ 直接携带深度/模板动态状态，`3DSTATE_DEPTH_BOUNDS` 携带 bounds；
+附件由 ISL `emit_depth_stencil_hiz_s` 发出（暂不启用 HiZ）。深度/模板纹理 BO 由
+`nx_cmd_depth_surface_size()` 按同一 ISL 描述计算，基址需 1 MiB 对齐（见 backend VA 对齐）。
 
 两个必踩的坑（已修）：`3DSTATE_DRAWING_RECTANGLE` 不设就裁剪到 (0,0)..(0,0)；FS 编译时
 `brw_fs_prog_key.nr_color_regions` 为 0 会让 `brw_emit_fb_writes` 走 null RT 丢弃全部像素输出（见 `native/nir-to-xe`）。

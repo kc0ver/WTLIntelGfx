@@ -7,10 +7,17 @@ B=${NX_OUT:-$HOME/src/NativeXe-build}
 PLUGIN=$(bash "$R/native/metal/build.sh")
 echo "plugin: $PLUGIN"
 
-for test in m3_tex_draw m3_blit_constants m3_indexed_blend; do
+tests=(m3_tex_draw m3_blit_constants m3_indexed_blend m3_depth_stencil m3_texture_sampler
+       m3_fence_multiencoder m3_onscreen_compat m3_mipmap m3_async_submit m3_submit_state
+       m3_quartzcore)
+for test in "${tests[@]}"; do
+  frameworks=(-framework Foundation -framework Metal -framework IOKit)
+  if [[ "$test" == m3_quartzcore ]]; then
+    frameworks+=(-framework QuartzCore -framework CoreGraphics)
+  fi
   xcrun clang -arch x86_64 -fobjc-arc -O2 -mmacosx-version-min=26.0 \
     -Wall -Wextra -o "$B/$test" "$R/tests/$test.m" \
-    -framework Foundation -framework Metal -framework IOKit
+    "${frameworks[@]}"
 done
 
-echo "tests: $B/m3_tex_draw $B/m3_blit_constants $B/m3_indexed_blend"
+printf 'tests in %s: %s\n' "$B" "${tests[*]}"

@@ -43,6 +43,37 @@ if changed:
     open(p, "w").write(s)
 PY
 
+# Mesa 26.2.5 loop peeling moves the header to the body's last block.
+# That block can be unreachable when an earlier block supplies the back edge.
+python3 - "$MS/src/compiler/nir/nir_opt_loop.c" <<'PY'
+import sys
+from pathlib import Path
+
+path = Path(sys.argv[1])
+source = path.read_text()
+old = """   /* The loop must have exactly one continue block. */
+   if (nir_block_num_preds(header_block) != 2)
+      return false;
+
+   nir_cf_node *if_node = nir_cf_node_next(&header_block->cf_node);
+"""
+new = """   /* Peeling reinserts code at the preheader and the body's last block.
+    * Both must be actual header predecessors. An earlier continue can
+    * leave the body's last block unreachable.
+    */
+   if (nir_block_num_preds(header_block) != 2 ||
+       !nir_block_has_pred(header_block, prev_block) ||
+       !nir_block_has_pred(header_block, nir_loop_last_block(loop)))
+      return false;
+
+   nir_cf_node *if_node = nir_cf_node_next(&header_block->cf_node);
+"""
+if new not in source:
+    if source.count(old) != 1:
+        raise SystemExit("unexpected Mesa nir_opt_loop.c; check the pinned loop peeling patch")
+    path.write_text(source.replace(old, new))
+PY
+
 if [ ! -f "$MB/build.ninja" ]; then
   meson setup "$MB" "$MS" -Dbuildtype=release -Dplatforms= -Dgallium-drivers= \
     -Dvulkan-drivers= -Dglx=disabled -Degl=disabled -Dgles1=disabled -Dgles2=disabled

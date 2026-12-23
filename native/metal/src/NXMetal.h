@@ -8,6 +8,7 @@
 #import <Foundation/Foundation.h>
 #import <Metal/Metal.h>
 #import <IOSurface/IOSurface.h>
+#include <dispatch/dispatch.h>
 #include <mach/mach.h>
 
 #include "nx_air.h"
@@ -17,6 +18,7 @@
 
 @interface MTLIOAccelDevice : NSObject
 - (instancetype)initWithAcceleratorPort:(mach_port_t)port;
+- (void)initLimits;
 @end
 
 @protocol MTLDeviceSPI <NSObject>
@@ -32,6 +34,7 @@
 @class NXSamplerState;
 @class NXRenderPipelineState;
 @class NXRenderCommandEncoder;
+@class NXDepthStencilState;
 struct nx_shader_bin;
 
 static inline NSError *nx_make_error(NSString *msg)
@@ -42,6 +45,7 @@ static inline NSError *nx_make_error(NSString *msg)
 
 // 日志：NX_LOG=info / all / plan / cmd 控制；默认静默。
 void nx_log_msg(const char *fmt, ...) __attribute__((format(printf, 1, 2)));
+void nx_oslog_msg(const char *fmt, ...) __attribute__((format(printf, 1, 2)));
 int nx_log_enabled(void);
 
 // M2：MTL* 协议里未实现的选择器兜底（返回类型为 void/id/标量时装 no-op）。
@@ -52,6 +56,12 @@ extern "C" BOOL nx_install_catchall_stub(Class cls, SEL sel);
 // 内部辅助：把 NSError 写回 out 并返回 nil。
 id nx_fail(NSError **out, NSString *msg);
 
+// 像素格式 → nx_cmd 格式码 / 每像素字节数；不支持的格式返回 0。
+uint32_t nx_mtl_cmd_format(MTLPixelFormat fmt);
+uint32_t nx_mtl_format_bpp(MTLPixelFormat fmt);
+BOOL nx_mtl_format_supported(MTLPixelFormat fmt);
+BOOL nx_mtl_format_renderable(MTLPixelFormat fmt);
+
 // Metal 设备。一个进程一个实例；持有 backend（xnu-i915）的 nx_device。
 @interface NXDevice : MTLIOAccelDevice <MTLDevice, MTLDeviceSPI> {
 @public
@@ -59,14 +69,22 @@ id nx_fail(NSError **out, NSString *msg);
     mach_port_t _accelPort;
     nx_devinfo _devinfo;
     NSMutableDictionary *_clearPipelineCache;
+    dispatch_queue_t _execQueue;   /* 设备级串行执行队列：command buffer 异步提交按顺序执行 */
 }
 - (id)nx_newLibraryWithData:(NSData *)bytes error:(NSError **)err;
 - (id<MTLTexture>)newTextureWithDescriptor:(MTLTextureDescriptor *)descriptor
                                  iosurface:(IOSurfaceRef)surface
                                      plane:(NSUInteger)plane;
-- (NXRenderPipelineState *)nx_clearPipelineForFormat:(MTLPixelFormat)format
-                                               color:(MTLClearColor)color
-                                               error:(NSError **)err;
+- (NXRenderPipelineState *)nx_clearPipelineWithColorFormat:(MTLPixelFormat)colorFormat
+                                                writeColor:(BOOL)writeColor
+                                                     color:(MTLClearColor)color
+                                               depthFormat:(MTLPixelFormat)depthFormat
+                                                writeDepth:(BOOL)writeDepth
+                                                clearDepth:(float)depthValue
+                                             stencilFormat:(MTLPixelFormat)stencilFormat
+                                              writeStencil:(BOOL)writeStencil
+                                            clearStencil:(uint8_t)stencilValue
+                                                     error:(NSError **)err;
 @end
 
 // Metal buffer：一块 GEM BO + WC CPU 映射。
@@ -99,28 +117,44 @@ id nx_fail(NSError **out, NSString *msg);
     NSUInteger _index;
     NSString *_name;
     MTLFunctionType _type;
+    NSData *_funcConstants;       /* nx_air_func_constant[] */
+    uint32_t _funcConstantCount;
 }
 @end
 
-// texture：自有 BO（linear）或直接导入 IOSurface 的页（GEM_USERPTR，GPU 写入后 CPU 直接可见）。
+// 纹理可持有自有 BO、导入 IOSurface，或引用 NXBuffer 中的一段线性内存。
+#define NX_MAX_TEXTURE_MIP_LEVELS 16
 @interface NXTexture : NSObject <MTLTexture> {
 @public
     NXDevice *_device;
     nx_bo *_bo;
+    nx_bo *_stencil_bo;
     void *_cpu;
     IOSurfaceRef _surface;
-    NSUInteger _width, _height;
+    NXBuffer *_buffer;
+    NSUInteger _bufferOffset;
+    NSUInteger _width, _height, _depth;
+    NSUInteger _arrayLength;
     NSUInteger _bytesPerRow;
+    NSUInteger _volumeSlicePitch;
+    uint32_t _bpp;
     NSUInteger _allocSize;
     MTLPixelFormat _pixelFormat;
     MTLTextureUsage _usage;
     MTLStorageMode _storageMode;
     MTLTextureType _textureType;
     NSInteger _textureTypeRaw;
+    NSUInteger _mipmapLevels;
+    nx_cmd_texture_level _levels[NX_MAX_TEXTURE_MIP_LEVELS];
     NSString *_label;
 }
 - (instancetype)initWithDevice:(NXDevice *)dev
                     descriptor:(MTLTextureDescriptor *)desc;
+- (instancetype)initWithBuffer:(NXBuffer *)buffer
+                    descriptor:(MTLTextureDescriptor *)desc
+                        offset:(NSUInteger)offset
+                   bytesPerRow:(NSUInteger)bytesPerRow
+                 bytesPerImage:(NSUInteger)bytesPerImage;
 - (instancetype)initWithDevice:(NXDevice *)dev
                     descriptor:(MTLTextureDescriptor *)desc
                      iosurface:(IOSurfaceRef)surface
@@ -131,9 +165,36 @@ id nx_fail(NSError **out, NSString *msg);
 @public
     NXDevice *_device;
     NSString *_label;
+    BOOL _normalized;
     BOOL _minLinear;
     BOOL _magLinear;
-    float _maxLOD;
+    uint8_t _mipFilter;        /* 0 none, 1 nearest, 2 linear */
+    uint8_t _address[3];       /* MTLSamplerAddressMode */
+    uint8_t _borderColor;      /* MTLSamplerBorderColor */
+    uint8_t _maxAnisotropy;    /* 1..16 */
+    float _lodMin, _lodMax, _lodBias;
+}
+@end
+
+// MTLFence：单 command buffer 内 encoder 之间的同步标记。本实现各 encoder 同步串行，
+// update/wait 语义由执行顺序直接满足（记录并校验对象设备）。
+@interface NXFence : NSObject <MTLFence> {
+@public
+    NXDevice *_device;
+    NSString *_label;
+}
+@end
+
+// MTLDepthStencilState：保存深度比较/写使能与前后模板状态（8-bit 模板掩码）。
+@interface NXDepthStencilState : NSObject <MTLDepthStencilState> {
+@public
+    NXDevice *_device;
+    NSString *_label;
+    uint8_t _depth_compare;
+    BOOL _depth_write;
+    BOOL _double_sided;
+    nx_cmd_stencil_face _front;
+    nx_cmd_stencil_face _back;
 }
 @end
 
@@ -147,10 +208,14 @@ id nx_fail(NSError **out, NSString *msg);
     nx_shader_bin _fs_bin;
     nx_bo *_vs_bo;
     nx_bo *_fs_bo;
+    NSUInteger _vertexBufferIndex;
     uint32_t _vertexStride;
     nx_cmd_vertex_attribute _vertexAttributes[NX_CMD_MAX_VERTEX_ATTRIBUTES];
+    nx_cmd_sampler _inlineSamplers[NX_MAX_RENDER_SAMPLERS];
     nx_cmd_blend _blend;
     MTLPixelFormat _pixelFormat;
+    MTLPixelFormat _depthFormat;
+    MTLPixelFormat _stencilFormat;
     NSString *_label;
     BOOL _compiled;
 }
@@ -177,10 +242,18 @@ typedef struct nx_mtl_draw {
     NXRenderPipelineState *pipeline;
     nx_mtl_buffer_binding vertexBuffers[NX_MAX_RENDER_BUFFERS];
     nx_mtl_buffer_binding fragmentBuffers[NX_MAX_RENDER_BUFFERS];
-    NXTexture *fragmentTexture;
-    NXSamplerState *fragmentSampler;
+    NXTexture *fragmentTextures[NX_MAX_RENDER_TEXTURES];
+    NXSamplerState *fragmentSamplers[NX_MAX_RENDER_SAMPLERS];
+    NXDepthStencilState *depthState;
     MTLViewport viewport;
     BOOL haveViewport;
+    MTLScissorRect scissor;
+    BOOL haveScissor;
+    uint8_t stencilRefFront;
+    uint8_t stencilRefBack;
+    BOOL depthBoundsEnable;
+    float depthMinBound;
+    float depthMaxBound;
     float blendColor[4];
 } nx_mtl_draw;
 
@@ -190,15 +263,31 @@ typedef struct nx_mtl_draw {
     NXDevice *_device;
     NXRenderPipelineState *_pipeline;
     NXTexture *_colorTexture;
+    NXTexture *_depthTexture;
+    NXTexture *_stencilTexture;
     nx_mtl_buffer_binding _vertexBuffers[NX_MAX_RENDER_BUFFERS];
     nx_mtl_buffer_binding _fragmentBuffers[NX_MAX_RENDER_BUFFERS];
-    NXTexture *_fragmentTexture;
-    NXSamplerState *_fragmentSampler;
+    NXTexture *_fragmentTextures[NX_MAX_RENDER_TEXTURES];
+    NXSamplerState *_fragmentSamplers[NX_MAX_RENDER_SAMPLERS];
+    NXDepthStencilState *_depthStencilState;
     MTLLoadAction _loadAction;
     MTLStoreAction _storeAction;
+    MTLLoadAction _depthLoadAction;
+    MTLStoreAction _depthStoreAction;
+    MTLLoadAction _stencilLoadAction;
+    MTLStoreAction _stencilStoreAction;
     MTLClearColor _clearColor;
+    double _clearDepth;
+    uint32_t _clearStencil;
+    uint8_t _stencilRefFront;
+    uint8_t _stencilRefBack;
+    BOOL _depthBoundsEnable;
+    float _depthMinBound;
+    float _depthMaxBound;
     MTLViewport _viewport;
     BOOL _haveViewport;
+    MTLScissorRect _scissor;
+    BOOL _haveScissor;
     float _blendColor[4];
     nx_mtl_draw _draws[64];
     unsigned _numDraws;
@@ -233,7 +322,7 @@ typedef struct nx_mtl_draw {
 - (int)nx_ensureCompiledForLocalSize:(const uint32_t *)ls error:(NSError **)err;
 @end
 
-// 命令队列（第一版单队列，同步提交）。
+// 命令队列（设备级串行队列；command buffer 异步提交）。
 @interface NXCommandQueue : NSObject <MTLCommandQueue> {
 @public
     NXDevice *_device;
@@ -242,6 +331,7 @@ typedef struct nx_mtl_draw {
 @end
 
 // 一个 command buffer 可以带多个 encoder（compute / render），按顺序提交。
+// commit 异步返回：encoder 在设备级串行队列上按提交顺序执行，状态经 _cond 保护。
 @interface NXCommandBuffer : NSObject <MTLCommandBuffer> {
 @public
     NXCommandQueue *_queue;
@@ -251,7 +341,9 @@ typedef struct nx_mtl_draw {
     NSError *_error;
     NSString *_label;
     NSMutableDictionary *_userDictionary;
-    MTLCommandBufferHandler _completedHandler;
+    NSMutableArray *_scheduledHandlers;
+    NSMutableArray *_completedHandlers;
+    NSCondition *_cond;
     NSTimeInterval _kernelStartTime;
     NSTimeInterval _kernelEndTime;
     NSTimeInterval _gpuStartTime;
@@ -265,11 +357,11 @@ typedef struct nx_mtl_draw {
 @public
     NXDevice *_device;
     NXComputePipelineState *_pipeline;
-    NXBuffer *_buffers[8];
-    NSUInteger _offsets[8];
+    NXBuffer *_buffers[32];
+    NSUInteger _offsets[32];
     uint8_t _bytesData[8][64];
     uint32_t _bytesLen[8];
-    BOOL _hasBytes[8];
+    BOOL _hasBytes[32];
     uint32_t _local_size[3];
     uint32_t _num_groups[3];
     BOOL _haveDispatch;

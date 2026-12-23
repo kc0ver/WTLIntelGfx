@@ -30,8 +30,10 @@ typedef struct nx_devinfo {
 #define NX_MAX_VARYING_SOURCES 16
 #define NX_MAX_USER_VARYINGS 32
 #define NX_MAX_RENDER_BUFFERS 16
+#define NX_MAX_RENDER_TEXTURES 256 /* Metal 纹理槽空间（QuartzCore 用到 192+） */
+#define NX_MAX_RENDER_SAMPLERS 16  /* 硬件 sampler 表上限 */
 #define NX_RENDER_CONSTANT_MAX_SIZE 65536u
-#define NX_RENDER_PS_CONSTANT_BTI 2u /* BTI 0 = render target, 1 = sampled texture. */
+#define NX_RENDER_PS_CONSTANT_BTI 2u /* no longer used; FS BTI 布局由 constant_bti/texture_bti 决定 */
 
 typedef struct nx_vs_meta {
     uint32_t simd8_dispatch;      /* 3DSTATE_VS.SIMD8DispatchEnable */
@@ -64,6 +66,7 @@ typedef struct nx_ps_meta {
     uint32_t prog_offset_32;
     uint32_t num_varying_inputs;
     uint32_t flat_inputs;
+    uint32_t point_coord_inputs;
     uint32_t uses_vmask;
     uint32_t uses_omask;
     uint32_t computed_depth_mode;
@@ -99,6 +102,12 @@ typedef struct nx_shader_bin {
     nx_vs_meta vs;           /* M2：仅 vertex stage 有效 */
     nx_ps_meta ps;           /* M2：仅 fragment stage 有效 */
     uint32_t constant_min_size[NX_MAX_RENDER_BUFFERS]; /* bytes required at each Metal buffer slot */
+    uint8_t constant_bti[NX_MAX_RENDER_BUFFERS]; /* Metal buffer slot -> stage BTI (0xff unused) */
+    uint8_t texture_bti[NX_MAX_RENDER_TEXTURES]; /* Metal texture slot -> BTI (0 unused) */
+    uint8_t texture_dimension[NX_MAX_RENDER_TEXTURES]; /* 1 = 1D array, 2 = 2D, 3 = 3D */
+    uint8_t uses_buffer_table; /* compute：buffer 槽 >= 4 时经 InlineData[0..1] 指向指针表 */
+    uint32_t sampler_used_mask; /* bit N = hardware sampler slot N referenced */
+    uint8_t inline_sampler_slots[NX_AIR_MAX_INLINE_SAMPLERS]; /* hardware slot, 0xff unused */
 } nx_shader_bin;
 
 void nx_devinfo_init_arc130t(nx_devinfo *d);

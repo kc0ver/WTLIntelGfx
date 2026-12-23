@@ -7,9 +7,9 @@
 上游 `userland/BUILD.md` 记录的 Mesa 提交：`bffd91947efc1932da99aca69fc540d6d4201b0c`（26.3.0-devel，2026-10-10）。
 UniXNU/NativeMetal 的 `cpp/air-to-nir` 锁的是 `85fda3b36405bcaea8bffc64aa4f2651dc90770d`。
 
-**提交要统一**：既然 `native/air-to-nir` 复用 NativeMetal 的代码（见 [findings.md](findings.md) §1），就整个项目只用**一份** Mesa 源码——
-以 NativeMetal 锁的 `85fda3b36405bcaea8bffc64aa4f2651dc90770d` 为默认，`nir` / `intel/compiler` / `genxml` 全部从它构建；
-上游脚本里的 `bffd9194` 只作对照参考。升级前跑一遍 `tests/`。
+**提交要统一**：M0–M3 实测使用 Mesa 26.2.5 发布版。`nir`、`intel/compiler`、`genxml` 与 ISL
+须来自同一源码树与构建目录。上面的两个提交用于上游对照。升级 Mesa 时重新核对编译器接口，
+并跑 `tests/` 中的编译和真机回归。
 
 **M0 实际构建版本**：2026-12-20 用 `archive.mesa3d.org/mesa-26.2.5.tar.xz`（26.2.5 release，目录结构与 pin 的 `brw/` 新布局一致）在云主机配置、编译、链接验证；`scripts/build-mesa.sh` 会在 Live 机器上自动下载并构建同一版本（约 69MB 压缩包，首次构建几分钟）。M1 接入 `air-to-nir` 时若必须回到 `85fda3b`，需重新核对 `brw_*` API 并跑 `m0_compile_cs`。
 
@@ -67,7 +67,7 @@ ln -sf ~/.local/bin/python3.12 ~/nx-deps/pybin/python
 chmod +x ~/nx-deps/py312/bin/meson
 export PATH=$HOME/nx-deps/pybin:$HOME/nx-deps/py312/bin:$PATH PYTHONPATH=$HOME/nx-deps/py312
 
-# 3) 构建 Mesa 静态库（脚本会幂等地修正 Mesa 的两处驱动门控，不改本仓库内核栈）
+# 3) 构建 Mesa 静态库。脚本对依赖源码应用驱动门控和 NIR 循环回边检查。
 bash native/metal/build-mesa-macos.sh        # 默认 ~/nx-deps/mesa-26.2.5 -> ~/nx-deps/mesa-build
 
 # 4) 构建 NXMTLDriver + M1/M2 测试（默认输出到 ~/src/NativeXe-build；可用 NX_OUT 覆盖）
@@ -75,6 +75,10 @@ NX_OUT=/tmp/NativeXe-build bash tests/build_m1.sh
 ```
 
 产物：`$NX_OUT/metal/NXMTLDriver`（bundle）、`$NX_OUT/m1_backend_submit`、`$NX_OUT/m1_metal_compute`、`$NX_OUT/m1_compile_air`。
+
+用旧的 `mesa-build` 目录构建 M3 时，先重跑 `native/metal/build-mesa-macos.sh`，
+再运行 `tests/build_m3.sh` 重新链接插件。循环回边检查解决 QuartzCore 的 `Xgc` 编译崩溃，
+GPU 执行状态见 [M3 交接](m3-handoff.md)。
 
 ## 其他第三方
 

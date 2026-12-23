@@ -117,9 +117,50 @@ WindowServer 持续运行。`m1_metal_compute`、`m2_clear` 和 `m2_triangle` �
 **离屏扩展（2026-12-22）**：`m3_blit_constants` 验证 blit 填充和复制、VS/FS 常量缓冲
 以及 blit → GPU render → blit 的执行顺序。真机连续 3 次回读全部 4096 个像素正确，
 越界填充与过短常量绑定触发命令缓冲错误。
+
+**深度/模板、多纹理/采样器与 fence（2026-12-22）**：新增 `m3_depth_stencil`（Depth32Float、
+Depth32Float_Stencil8、独立 Stencil8 的测试/写使能/清除/比较、depth bounds、模板 Replace/清除及格式不匹配拒绝）、
+`m3_texture_sampler`（稀疏 texture/sampler/常量槽联合绑定，clamp/repeat/mirror/zero/border color、
+linear 过滤与 anisotropy 采样器）和 `m3_fence_multiencoder`（同一命令缓冲内 blit→render→blit→compute→blit
+多 encoder + `MTLFence`）。三者在 0x7D51 真机全部 PASS。
+
+**Mipmap / LOD 采样（2026-12-22）**：`m3_mipmap` 真机连续 3 次 PASS：8×8 BGRA8 4 级 mip 链逐级上传/回读、
+`generateMipmapsForTexture:`、多级 blit 复制、txl 显式级采样、LOD 0.5 三线性混合、LOD 钳制、无 mip 过滤 sampler
+与 `get_num_mip_levels()`，以及级数超限/非 mip 纹理 generateMipmaps/越界级复制三条错误路径。
+**异步提交（2026-12-22）**：`m3_async_submit` 真机连续 3 次 PASS：`commit` 在 completed handler 阻塞时立即返回、
+scheduled/completed handler 状态正确、连续两个 command buffer 按序执行、`enqueue` 与完成后补加 handler、
+空 compute encoder 报 `Error` 后后续命令缓冲仍可完成。`NXDevice` 持设备级串行 GCD 队列，状态由 `NSCondition` 保护，
+后端 `xnu-i915` 用递归互斥锁串行化所有 ioctl 与 VA 池分配。
+剩余：`MTLEvent` / `MTLSharedEvent` 与真正的 GPU 异步 fence、2D 数组/立方纹理、3D mip、
+阴影采样、间接绘制、MRT、`m3_desktop` 与一小时稳定性。
 复现命令、实现边界和剩余工作见 [M3 离屏阶段交接](m3-handoff.md)。
 
-**风险**：Metal 的隐藏状态（`MTLDeviceSPI`、WindowServer 专用 SPI）；IOSurface 的 tiling/layout。
+**上屏尝试（2026-12-22 起，2026-12-23 继续）**：已补齐函数常量（索引/命名/`MTLFunctionDescriptor`）、render 阶段
+device/SSBO 缓冲、256 号纹理槽、`txf`/`txs`、BGR10A2 与一组整型/浮点像素格式、1DArray R32Float LUT、
+compute 指针表、scissor、进程 allow-list，并把 Mesa 编译放进 fork 子进程（Mesa 内部 trap 不再打死宿主）。
+2026-12-22 三次重启 WindowServer 的崩溃点依次前移：QuartzCore 着色器特化 → SkyLight 软件合成 →
+`CoreDisplay::DisplaySurface::GetMTLTexture` 抛异常（GPUPass 管线与函数常量已通过）。
+2026-12-23 重试：`GetMTLTexture` / IOSurface 导入已通过（WindowServer 日志
+`texture import iosurface 2880x1800 bpr=11520 alloc=20828160 va=0x400000`，`GEM_USERPTR` 按 `bpr * height` 取 size）；
+随后 CoreDisplay `SurfaceColorFill` 调用未实现的 `commitAndWaitUntilSubmitted`，回退的 `waitUntilScheduled` 永久等待。
+本地源码已实现该 SPI，并在进入 `Scheduled` 时唤醒等待者。2026-12-23 00:43，修复后的插件通过
+13 项 M1–M3 真机离屏回归及 `m3_submit_state`，含新增 SPI 回归的 `m3_async_submit` 连续三次通过。
+00:49 的拷贝上屏复测已越过调度等待，QuartzCore 管线 `PBGRAXb_Xc` 因顶点布局被拒绝而终止。
+随后白名单拒绝加速器时 CoreDisplay 断言退出，用户重启后恢复软件桌面。已补非零顶点缓冲槽与
+`UChar4Normalized`。01:08 真机验证通过原有 14 项离屏回归，新增的 QuartzCore CARenderer 探针
+在 `PBGRAXb_Xgc` 管线的 Mesa 编译阶段失败，同时发现缓冲区线性纹理视图缺失，暂缓上屏。
+01:12 的第二次拷贝上屏试验确认同一个 `Xgc` 编译崩溃会终止 WindowServer。内核完成 49 次面板拷贝，
+用户观察到全屏花屏，像素异常原因待定位。看护限制设备访问后，后续 WindowServer 仍在 CoreDisplay 断言退出。
+后续修复已使 `Xgc` 编译通过，并补齐线性视图、3D 采样、内联 sampler 与颜色附件自采样。
+独立的 QuartzCore 离屏合成仍可触发 GPU HANG，桌面上屏尚未验收。
+watchdog 40 s 杀 WindowServer 并循环重启导致系统卡死；看护脚本已去掉 `kmutil unload`（它会在 NMXAccel 被使用时内核死锁），
+只写 allow-list `-WindowServer`。当前机器回到软件桌面（XeGfxAccel 未加载、allow-list `-WindowServer`）。
+QuartzCore 180 个着色器中 150 个可编译，剩 16 个 imageblock 内核与 14 个 Mesa trap。
+`m3_desktop`、GPU 翻页计数与一小时稳定性仍未验收。细节见 [M3 交接](m3-handoff.md)。
+
+**风险**：Metal 的隐藏状态（`MTLDeviceSPI`、WindowServer 专用 SPI）；IOSurface 的 tiling/layout；
+崩溃循环会触发内核 panic（`org.nativexe.onscreenwatch` 现在只写 allow-list `-WindowServer`，不再 `kmutil unload`；
+不要在 NMXAccel 正被 WindowServer 使用时执行 `kmutil unload`）。
 **回退方案**：保留 `plugin/`（legacy）随时切回对照，找出是状态问题还是 Metal 语义问题。
 
 ## M4 — 性能

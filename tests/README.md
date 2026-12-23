@@ -56,10 +56,18 @@ M2 尚未完成的验收项：WindowServer 上屏可见（需重启 WindowServer
 
 | 用例 | 做什么 | 通过标准 |
 |---|---|---|
-| `m3_tex_draw` | 顶点缓冲 + 2×2 BGRA8 纹理 + nearest 采样器画一个带纹理的三角形 | **离屏 PASS（2026-12-22，0x7D51 真机）**：连续 3 次 64×64 回读 `0 of 4096 pixels wrong` |
+| `m3_tex_draw` | `buffer(1)`、UChar4Normalized、缓冲区线性纹理视图、颜色附件自采样与快照刷新 | **离屏 PASS（0x7D51）**：64×64 回读 4096 像素正确，两次自采样读取各自上一次绘制的结果 |
 | `m3_blit_constants` | blit 填充/上传 → VS 和 FS 读取常量并采样 → blit 回读 | **离屏 PASS（2026-12-22，0x7D51 真机）**：连续 3 次 4096 个像素全部正确，行尾填充和常量字节一致，越界填充和过短绑定返回错误 |
 | `m3_indexed_blend` | 16/32 位索引与顺序绘制、基顶点和基实例、alpha/常量混合及写掩码 | **离屏 PASS（0x7D51 真机）**：192 个像素全部正确，越界索引读取返回错误且保留目标纹理 |
-| `m3_desktop` | WindowServer 桌面走原生路径合成 | 桌面完整、拖动正常、无回退；连续 ≥ 1 小时不 panic |
+| `m3_depth_stencil` | Depth32Float / Depth32Float_Stencil8 / 独立 Stencil8 的深度测试、清除、写使能、相等比较、depth bounds、模板比较/Replace/清 5、颜色 Load + 仅清深度及格式不匹配拒绝 | **离屏 PASS（0x7D51 真机）**：深度各段 0 错误像素，模板各段 0 错误像素，格式不匹配返回 `Error` 且保留目标 |
+| `m3_texture_sampler` | 稀疏 `texture(0/2)` + `sampler(0/3)` + `buffer(5)` 常量联合绑定、缺失纹理拒绝；sampler 地址模式（clamp/repeat/mirror/clamp-to-zero/border color）、linear 过滤、anisotropy | **离屏 PASS（0x7D51 真机）**：多纹理混合 0 错误，12 个 sampler 单元 0 错误，缺失纹理索引返回错误且保留目标 |
+| `m3_fence_multiencoder` | 同一 command buffer 内 blit 上传 → render 采样 → blit 回读 → compute 加一 → blit 同步，encoder 间用 `MTLFence` 连接 | **离屏 PASS（0x7D51 真机）**：渲染像素 512/512 正确，compute 结果 512/512 正确，fence 有效且完成回调被调用 |
+| `m3_onscreen_compat` | BGR10A2、1DArray R32Float LUT、单 mip 3D 纹理、内联与显式 sampler、函数常量、2D 纹理尺寸上限 | **离屏 PASS（0x7D51）**：含 3D 两层上传、回读与混合 sampler 绑定 |
+| `m3_mipmap` | 8×8 BGRA8 4 级 mip 纹理：逐级上传/回读、`generateMipmapsForTexture:`、多级 blit 复制、txl 显式级采样、LOD 0.5 三线性混合、LOD 钳制、无 mip 过滤 sampler、`get_num_mip_levels()`；级数超限/非 mip 纹理 generateMipmaps/越界级复制应报错 | **离屏 PASS（2026-12-22，0x7D51 真机）**：连续 3 次 `cpu 0 wrong, generate 0 wrong, gpu 0 wrong, 0 failures` |
+| `m3_async_submit` | 命令缓冲异步提交、handler 状态、提交顺序、错误后恢复，以及 CoreDisplay SPI 返回后的计算结果回读和错误返回 | **离屏 PASS（2026-12-23，0x7D51 真机）**：含新增 SPI 场景，连续 3 次 `PASS (0 failures)` |
+| `m3_submit_state` | 进程内验证 `waitUntilScheduled` 在 encoder 执行前返回，以及 CoreDisplay SPI 的成功与失败状态 | 无需 NMXAccel，输出 `m3_submit_state: PASS` |
+| `m3_quartzcore` | 用系统 CARenderer 离屏合成红色背景和带圆角的绿色子层，回读背景和中心 | **未通过（0x7D51）**：`PBGRAXb_Xgc` 已编译成功，离屏提交出现 i915 GPU HANG，像素回读错误 |
+| `m3_desktop` | WindowServer 桌面走原生路径合成 | **未完成**。01:12 上屏试验完成 49 次面板拷贝，用户观察到花屏，QuartzCore 的 `PBGRAXb_Xgc` 管线编译失败导致 WindowServer 退出 |
 
 离屏绘制用例通过进程内插件加载，需已有 `NMXAccel` 与 `/dev/dri/renderD128`。
 `m1_compile_air` 指定函数名时也可从系统 metallib 单独编译片段着色器，该命令可在未加载加速器时运行。
@@ -67,9 +75,17 @@ M2 尚未完成的验收项：WindowServer 上屏可见（需重启 WindowServer
 ```bash
 export NX_OUT="$PWD/out"
 bash tests/build_m3.sh
+NX_TEST_PLUGIN="$NX_OUT/metal/NXMTLDriver" "$NX_OUT/m3_submit_state"
 NX_TEST_PLUGIN="$NX_OUT/metal/NXMTLDriver" "$NX_OUT/m3_tex_draw"
 NX_TEST_PLUGIN="$NX_OUT/metal/NXMTLDriver" "$NX_OUT/m3_blit_constants"
 NX_TEST_PLUGIN="$NX_OUT/metal/NXMTLDriver" "$NX_OUT/m3_indexed_blend"
+NX_TEST_PLUGIN="$NX_OUT/metal/NXMTLDriver" "$NX_OUT/m3_depth_stencil"
+NX_TEST_PLUGIN="$NX_OUT/metal/NXMTLDriver" "$NX_OUT/m3_texture_sampler"
+NX_TEST_PLUGIN="$NX_OUT/metal/NXMTLDriver" "$NX_OUT/m3_fence_multiencoder"
+NX_TEST_PLUGIN="$NX_OUT/metal/NXMTLDriver" "$NX_OUT/m3_onscreen_compat"
+NX_TEST_PLUGIN="$NX_OUT/metal/NXMTLDriver" "$NX_OUT/m3_mipmap"
+NX_TEST_PLUGIN="$NX_OUT/metal/NXMTLDriver" "$NX_OUT/m3_async_submit"
+NX_TEST_PLUGIN="$NX_OUT/metal/NXMTLDriver" "$NX_OUT/m3_quartzcore"
 bash tests/build_m1.sh
 "$NX_OUT/m1_compile_air" /System/Library/Frameworks/CoreDisplay.framework/Versions/A/Resources/default.metallib TextureCopy
 ```
@@ -85,4 +101,4 @@ bash tests/build_m1.sh
 - 每个用例都接受 `NX_LOG=info,plan,cmd`、`NX_DUMP=<dir>` 输出中间结果（NIR、命令流）。
 - 结果以读回 buffer / 像素为准，不看“看起来正常”。
 - 用例失败时写清楚：哪一层（编译 / 打包 / 提交 / 结果）、哪个 BO、期望值 vs 实际值。
-- `m0_*` 在 Linux 用 i915；M1 起的 `m*_*` 在 macOS 26 / `8086:7D51` 真机上跑，同步语义先按“提交即等待 + 写 IOSurface 的 command buffer commit 时等待完成”。`m1_compile_air` 是纯 CPU 用例，可在加载内核栈之前运行；`m1_backend_submit` / `m1_metal_compute` 需要已加载 XeGfx（未加载时分别报 `/dev/dri` 不存在 / `no NMXAccel service`）。系统级 `m1_metal_compute` 需要已执行 `tools/nx/install-m1-plugin.sh` 并重启 + `arm-gpu.sh --no-ws`；进程内模式只需 `/dev/dri/renderD128` 与 `NMXAccel` 服务。
+- `m0_*` 在 Linux 用 i915；M1 起的 `m*_*` 在 macOS 26 / `8086:7D51` 真机上跑。`commit` 异步派发到设备级串行队列，需要结果可见时用 `waitUntilCompleted`（各 encoder 内部仍是同步提交 + `GEM_WAIT`）。`m1_compile_air` 是纯 CPU 用例，可在加载内核栈之前运行；`m1_backend_submit` / `m1_metal_compute` 需要已加载 XeGfx（未加载时分别报 `/dev/dri` 不存在 / `no NMXAccel service`）。系统级 `m1_metal_compute` 需要已执行 `tools/nx/install-m1-plugin.sh` 并重启 + `arm-gpu.sh --no-ws`；进程内模式只需 `/dev/dri/renderD128` 与 `NMXAccel` 服务。

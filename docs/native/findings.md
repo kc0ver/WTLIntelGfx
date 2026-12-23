@@ -225,3 +225,108 @@ id dev = [[NSClassFromString(@"NVMTLDevice") alloc] initWithAcceleratorPort:svc]
 - **额外踩坑**：系统 Metal 源码编译器在 `_MTLGetMTLCompilerLLVMVersionForDevice` 里向设备对象发私有 SPI `featureProfile`（以及 `doubleFPConfig`/`halfFPConfig`/`singleFPConfig` 等），缺失会抛 `NSInvalidArgumentException`；NXDevice 已补齐返回 `featureProfile=10002` 等。
 - **系统级 `m1_device` 真机（2026-12-21）**：`kexts/XeGfxAccel/accel/xe/Info.plist` 切到 `MetalPluginName=../../../Library/GPUBundles/NXMTLDriver`、`MetalPluginClassName=NXDevice`；`tools/nx/install-m1-plugin.sh` 备份并重签 `/Library/Extensions/XeGfxAccel.kext`、安装 `/Library/GPUBundles/NXMTLDriver.bundle`、重建 AuxKC。重启后 `sudo bash /Users/xiake/Desktop/xegfx/package/scripts/arm-gpu.sh --no-ws`，不设 `NX_TEST_PLUGIN` 运行 `out/m1_metal_compute` 输出 `Metal devices: 1`、`Intel Arc 130T (NativeXe) | registryID 0x7d51 | lowPower 0 | headless 0`、`m1_device: PASS`、`m1_metal_compute: PASS`（`0 of 1024 wrong`）。注意 `xegfx-arm.sh` 未安装到 `/usr/local/bin`，需用完整路径。
 - **待验证**：WindowServer 沙盒下 `'XGDR'` 转发通路（M2）。
+
+## 10. 上屏（WindowServer）实测记录（2026-12-22）
+
+在装好最新插件、`arm-gpu.sh --no-ws` 武装加速器后重启 WindowServer，三次尝试的崩溃点依次前移：
+
+| 尝试 | 崩溃点 | 结论 |
+|---|---|---|
+| 1 | `QuartzCore CA::OGL::MetalContext::create_fragment_shader` abort（日志 `Metal failed to specialize fragment function`） | QuartzCore 用 `MTLFunctionDescriptor` 做函数特化，必须实现 `newFunctionWithDescriptor:error:` |
+| 1（guard 生效后） | `CoreDisplay_CreateDisplayForCGXDisplayDevice` 断言 | 加速器已 armed 但白名单拒绝 WindowServer 时，CoreDisplay 直接断言——不能把“拒绝”当作安全回退 |
+| 2 | `SkyLight layer_blit_byte_ARGB8_RGB8` SIGSEGV（软件合成路径） | 同上，仍是设备被拒状态下的回退崩溃 |
+| 3 | `CoreDisplay::DisplaySurface::GetMTLTexture` 抛 ObjC 异常（`SurfaceColorFill` → `GetNextSurface`） | GPUPass 管线与两个函数常量已通过，剩下的是显示 surface 取 MTLTexture 这一步 |
+
+其它实测结论：
+
+- **函数常量**：`MTLFunctionConstantValues` 的内容只能靠私有 `newIndexedConstantArray` / `newNamedConstantArray` 取
+  （元素类分别是 `MTLIndexedConstantValue` / `MTLNamedConstantValue`，ivar 为 `_index`/`_name`、`_dataType`、`_data`）。
+  命名常量要用 AIR 的 `!air.function_constants` 里的 `user_name` 建索引映射。
+- **QuartzCore 着色器覆盖面**：`QuartzCore.framework/Resources/default.metallib` 有 180 个入口点；补齐
+  `txf`/`txs`、256 号纹理槽（QuartzCore 用到 192/194）、`load_ssbo` 与 compute 指针表后，150 个可编成 Xe 机器码；
+  剩下 16 个是 imageblock 内核（AIR lowering 需要 bindless），14 个在 brw 编译期 `__builtin_trap`。
+- **崩溃循环会引发内核 panic**：连续崩溃后出现 `pmap_recycle_page` 内核 panic（`Retired/Kernel-*.panic`）。
+  最初用 `org.nativexe.onscreenwatch`（LaunchDaemon）在**首次**崩溃时 disarm + `kmutil unload -b org.watchthelight.XeGfxAccel`；
+  2026-12-23 证实 `kmutil unload` 在 NMXAccel 正被 WindowServer 使用时会导致内核死锁
+  （`NMXAccel::terminate(kIOServiceSynchronous): THREAD_TIMED_OUT`），脚本已改为只把白名单写成 `-WindowServer`
+  （不再 `kmutil unload` / 改 sysctl），见 §13。
+- **诊断手段**：`nx_fail`、函数常量/编译错误和 IOSurface 导入失败写 os_log（前缀 `NativeXe:`）。
+  `NXProtocolStub.mm` 的 catch-all stub 在安装成功时按类和选择器记录一次。
+  `log show --predicate 'eventMessage CONTAINS "NativeXe"'` 可看到这些诊断。
+
+详见 [m3-handoff.md](m3-handoff.md)。
+
+## 11. M3 离屏：linear mip 布局与 LOD 采样（2026-12-22）
+
+**ISL linear 2D mip 布局**（Arc 130T / gfx 12.70，`isl_surf_init_s` + `ISL_TILING_LINEAR_BIT`）：
+- 所有 mip 级共用同一个 `row_pitch_B`，它覆盖对齐后的整条 mip 链宽度；`init.row_pitch_B` 一旦传入 ISL 就按它排版，
+  所以 Metal 侧必须用**同一份** ISL 布局（`nx_cmd_texture_layout()`），不能按 level 0 的 `align64(w*bpp)` 算。
+- 实测 8×8 BGRA8 4 级：`row_pitch=256`、`size_B=4096`，各级偏移 `L0=0`、`L1=2048`（x=0,y=8）、
+  `L2=2176`（x=32,y=8）、`L3=3200`（x=32,y=12）；64×64 BGRA8 7 级：`row_pitch=256`、
+  `L1=16384`、`L2=16512`（x=32）、`L3=20608`、`L4=22656`、`L5=23680`、`L6=24704`。
+  即 L0 在 (0,0)，L1 在 L0 下方（y 按 `image_align_el.h=4` 对齐），L2 起在 x=32 处向下堆叠。
+- `isl_surf_fill_state_s` 对采样 surface 写 `MIPCountLOD = view.levels - 1`、`SurfaceMinLOD = view.base_level`、
+  `MipTailStartLOD = surf.miptail_start_level`（linear 无 miptail，等于 levels）；RT 把 `MIPCountLOD` 当渲染 LOD，
+  所以渲染目标视图固定 `view.levels = 1, base_level = 0`，底层 `isl_surf` 仍用完整级数（否则行距对不上）。
+- sampler state 的 `MipModeFilter` / `MinLOD` / `MaxLOD` / `TextureLODBias` 对应 Metal 的
+  mipFilter / lodMinClamp / lodMaxClamp / lodBias，`LODPreClampMode = CLAMP_MODE_OGL`。
+
+**真机验证（`m3_mipmap`，连续 3 次 PASS）**：
+- `sample(s, uv, level(n))` 走 `nir_texop_txl`，四级 solid 颜色逐级采样正确；
+- `lodMinClamp = lodMaxClamp = 0.5` + `mipFilter = linear` 的三线性混合得到 R≈G≈128（红/绿各 50%），
+  `lodMinClamp = lodMaxClamp = 2` 精确取到 level 2；
+- `mipFilter = NotMipmapped`（`MIPFILTER_NONE`）时采样只取 level 0；
+- `get_num_mip_levels()` 走 `nir_texop_query_levels`，不占 sampler 槽，返回级数正确；
+- CPU box filter `(a+b+c+d+2)>>2` 生成的 `generateMipmapsForTexture:` 结果与预期逐字节一致（8×8 四象限 → 1×1 为 `0xff808080`）。
+
+## 12. M3 异步提交与后端锁（2026-12-22）
+
+- 设计：`NXDevice` 持设备级串行 GCD 队列 `_execQueue`；`commit` 在锁内把状态置为 `Committed` 后 `dispatch_async`
+  到该队列并立即返回；队列 block 执行 `nx_run`：`Scheduled`（取走并调用 scheduled handlers）→ 依次执行所有 encoder
+  （每个 encoder 内部仍同步提交并 `GEM_WAIT`）→ 写 `Completed`/`Error`（取走 completed handlers）→ 锁外调用 completed handlers
+  → `broadcast` 唤醒等待者。先调用 handler 再唤醒 `waitUntilCompleted`，保证等待返回时完成回调已执行
+  （`m3_fence_multiencoder` 依赖此顺序）。
+- 状态与 `error` 由 `NSCondition` 保护；`enqueue` 置 `Enqueued`；`addScheduledHandler:` 在状态 ≥ `Scheduled` 时立即调用，
+  `addCompletedHandler:` 在 `Completed`/`Error` 时立即调用；`blitCommandEncoder` 在已 `commit` 后返回 nil。
+- 后端 `xnu-i915` 的 `nx_device` 加递归 `pthread_mutex_t`，`nx_bo_alloc` / `nx_bo_import_host` / `nx_bo_free` / `nx_bo_map`
+  与 `nx_submit_exec`（含 `GEM_WAIT`）全部加锁；递归锁允许 `nx_submit_exec` 内部再次进入 `nx_bo_map`，VA 池分配在并发提交下安全。
+- 真机验证（`m3_async_submit`，连续 3 次 PASS）：completed handler 在信号量上阻塞 2 s 时 `commit` 立即返回
+  （同步实现会超时失败）；scheduled handler 看到 `Scheduled`、completed handler 看到 `Completed`；
+  两个未等待的 command buffer 依次执行（结果 0→1→2→3）；`enqueue` 状态为 `Enqueued`、完成后补加的 completed handler 立即被调用；
+  空 compute encoder 使 command buffer 进入 `Error` 且 error 非空、completed handler 仍被调用、后续 command buffer 正常完成。
+- 全量回归（同批）：`m3_tex_draw`、`m3_blit_constants`、`m3_indexed_blend`、`m3_depth_stencil`、`m3_texture_sampler`、
+  `m3_fence_multiencoder`、`m3_onscreen_compat`、`m3_mipmap`、`m2_clear`、`m2_triangle`、`m1_metal_compute` 全部 PASS。
+- 限制：GPU 侧仍是一次 `nx_submit_exec` + `GEM_WAIT`（设备级串行队列保证顺序），`MTLEvent` / `MTLSharedEvent`
+  与真正的异步 GPU fence 尚未实现；`commit` 后写 IOSurface 的结果需 `waitUntilCompleted` 后才可见。
+
+## 13. M3 上屏重试：GetMTLTexture 通过，commitAndWaitUntilSubmitted 挂死（2026-12-23）
+
+**IOSurface 导入（GetMTLTexture）已通过**：
+- WindowServer 的显示 surface 为 2880×1800 BGRA8（`IOSurfaceAllocSize=20828160`，`bpr=11520`），
+  `GEM_USERPTR` 只应 pin 平面实际需要的 `bpr * surfaceHeight`（20736000，页对齐后 20738048），不能用
+  `IOSurfaceGetAllocSize`（多出的尾部 padding 会让 `mincore` 越界失败）。
+- 2026-12-23 00:15 干净重试日志：`WindowServer[4278] NativeXe: texture import iosurface 2880x1800 bpr=11520
+  alloc=20828160 va=0x400000`，`GetMTLTexture` 成功；22:39 的 `GetMTLTexture` 异常不再出现。
+
+**新阻塞点：CoreDisplay `SurfaceColorFill` 调用私有 SPI `commitAndWaitUntilSubmitted`**：
+- `CoreDisplay::MetalDevice::SurfaceColorFill` 在 `endEncoding` 后调用 `[cb commitAndWaitUntilSubmitted]`
+  （返回 BOOL）；若返回 NO 才调用 `[cb waitUntilScheduled]`。
+- `NXCommandBuffer` 未实现 `commitAndWaitUntilSubmitted`，被 `NXProtocolStub.mm` 的 catch-all stub 兜底成
+  返回 0 的 no-op（未 commit）；随后 `waitUntilScheduled` 等待一个永远不会 commit 的命令缓冲，WindowServer
+  主线程永久阻塞。
+- Stackshot/spin 证据（`WindowServer_2026-12-23-001707_xiakes-MacBook-Pro.userspace_watchdog_timeout.spin`）：
+  `ws_main_thread` 12 个采样全在 `CoreDisplay + 937287`（`SurfaceColorFill`）→ `NXMTLDriver + 43978`
+  （符号化 `-[NXCommandBuffer waitUntilScheduled] + 74`）→ `libsystem_kernel.dylib + 14098`（`__psynch_cvwait`）；
+  watchdog 40 s 后杀 WindowServer（`WindowServer-2026-12-23-001617.ips`、`001707.ips`），随后 4669/5052 重复同样挂死。
+- 已独立核对系统二进制的调用顺序和挂死栈的命令缓冲等待位置。修复后的 `commitAndWaitUntilSubmitted`
+  先 commit 再等执行结束，确保成功返回时 IOSurface 可以交接；`nx_run` 进入 `Scheduled` 时立即广播。
+  `m3_submit_state` 在旧插件复现漏唤醒，在新构建通过。上屏待复测，详见 [M3 交接](m3-handoff.md)。
+
+**看护脚本导致的第一次卡死（00:01）**：
+- 旧 `onscreen-watch.sh` 在主动重启 WindowServer 时误判崩溃并执行 `kmutil unload -b org.watchthelight.XeGfxAccel`；
+  NMXAccel 正被使用，内核日志 `NMXAccel[0x100000c02]::terminate(kIOServiceSynchronous): THREAD_TIMED_OUT.
+  Attempting to auto-resolve your deadlock. PLEASE FIX!`，系统卡死。
+- NMXAccel 拆除期间 `GEM_USERPTR(20738048)` 返回 EIO（`nx_bo_import_host: GEM_USERPTR(20738048): Input/output error`），
+  CoreDisplay 创建纹理失败并抛异常（`WindowServer-2026-12-23-000124.ips`）；这是拆除竞态，不是 IOSurface 导入本身的问题。
+- 已修脚本：去掉 `kmutil unload` 与 sysctl disarm。非预期 PID 变化或连续三次查不到 PID 时写 allow-list
+  `-WindowServer`；`NX_WATCH_EXPECT_RESTART=1` 跳过第一次 PID 变化。连续缺失和恢复由模拟 PID 序列验证。

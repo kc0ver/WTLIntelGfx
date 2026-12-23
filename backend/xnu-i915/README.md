@@ -69,9 +69,10 @@ XNU（IOKit / Mach / BSD KPI）
 
 实现要点：
 
-- `nx_device_open`：`GETPARAM(CHIPSET_ID/HAS_EXEC_SOFTPIN)` 后建一次 context；VA 池从 `0x100000` 起、64 KiB 对齐、只增不复用，分配后 `nx_bo_gpu_addr()` 固定。
+- `nx_device_open`：`GETPARAM(CHIPSET_ID/HAS_EXEC_SOFTPIN)` 后建一次 context；VA 池从 `0x200000` 起、1 MiB 对齐、只增不复用，分配后 `nx_bo_gpu_addr()` 固定（Tile4 深度/模板 surface 的 ISL 基址对齐要求 1 MiB）。
 - `nx_bo_map`：`GEM_MMAP_OFFSET(I915_MMAP_OFFSET_WC)` → 对同一 fd 发 `'N' 0x40`；`nx_bo_free` 发 `'N' 0x41` 再 `GEM_CLOSE`。
 - `nx_submit_exec`：`bos[]` 最后一项是 batch；命令从 `s->cmd` 拷进 batch BO，`EXECBUFFER2` 的 `flags = engine | I915_EXEC_NO_RELOC`、`rsvd1 = ctx_id`，随后 `GEM_WAIT`（5 s）。
+- 线程安全（2026-12-22）：`nx_device` 内持递归 `pthread_mutex_t`，`nx_bo_alloc` / `nx_bo_import_host` / `nx_bo_free` / `nx_bo_map` 与 `nx_submit_exec`（含 `GEM_WAIT` 期间）全部加锁，供 `NXCommandBuffer` 的设备级异步提交队列并发调用；递归锁允许 `nx_submit_exec` 内部再次进入 `nx_bo_map`。
 - `NX_RING_RENDER/COMPUTE → I915_EXEC_RENDER`，`NX_RING_COPY → I915_EXEC_BLT`。v1 不给 BO 加 `EXEC_OBJECT_WRITE`（接口没有写标记），同步 `GEM_WAIT` 后读回。
 - accelerator port：`NXDevice -initWithAcceleratorPort:` 保存 port 并交给 `nx_device_open`（M2 再用于 IOSurface / present）。
 
@@ -91,7 +92,7 @@ $NX_OUT/m1_backend_submit
 ## M1 之后（未做）
 
 - present（M2）：沿用上游上屏链；Arrow Lake-H（7D51）当前拷贝上屏（上游 issue #14）。
-- 异步 fence / 资源写标记（M3）：接口再扩。
+- 真正的异步 fence / 资源写标记（M3/M4）：接口再扩；当前 `nx_submit_exec` 仍在内部 `GEM_WAIT`，命令缓冲的异步提交由 Metal 侧串行队列实现。
 
 ## 不要做的
 
