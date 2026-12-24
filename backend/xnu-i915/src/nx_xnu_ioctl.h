@@ -33,8 +33,12 @@ struct nx_drm_munmap {
 int nx_xnu_open(const char *path, int flags);
 int nx_xnu_ioctl(int fd, unsigned long request, void *arg);
 
-/* 尝试走 'XGDR' 通道；不是 clone 节点返回 0（调用方走本地 ioctl）。 */
+/* 尝试走 'XGDR' 通道；不是 clone 节点返回 -1（调用方走本地 ioctl）。 */
 int nx_xnu_is_remote(int fd);
+
+/* 'XGDR' selector 1：WindowServer IOSurface 完成标记（surface_id=0 为探测）。
+ * 返回 0 表示内核接受标记；返回 -ENOTSUP 表示未启用或非 WindowServer。 */
+int nx_xnu_ws_surface_mark(uint32_t surface_id, int pending);
 
 #ifdef __cplusplus
 }

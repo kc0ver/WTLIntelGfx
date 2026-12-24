@@ -330,3 +330,111 @@ id dev = [[NSClassFromString(@"NVMTLDevice") alloc] initWithAcceleratorPort:svc]
   CoreDisplay 创建纹理失败并抛异常（`WindowServer-2026-12-23-000124.ips`）；这是拆除竞态，不是 IOSurface 导入本身的问题。
 - 已修脚本：去掉 `kmutil unload` 与 sysctl disarm。非预期 PID 变化或连续三次查不到 PID 时写 allow-list
   `-WindowServer`；`NX_WATCH_EXPECT_RESTART=1` 跳过第一次 PID 变化。连续缺失和恢复由模拟 PID 序列验证。
+
+## 14. M3 离屏修复：URB 容量、顶点输入槽与 m3_quartzcore（2026-12-23 晚）
+
+- **URB 容量必须用 GuC HWCONFIG 的实际值**：`backend/xnu-i915` 的 `nx_device_urb_size_kb()` 查
+  `DRM_I915_QUERY_HWCONFIG_BLOB` 的 key 68（Mesa `INTEL_HWCONFIG_URB_SIZE_PER_SLICE_IN_KB`），
+  本机 `0x7D51` 报告 **480 KiB**，而 Mesa 静态 devinfo 的 `urb.size` 默认是 768 KiB。
+  Xe-LPG（`verx10 == 125`）的 `get_l3_list()` 返回 `empty_l3_list`，`dev.l3 == NULL`，
+  `intel_get_urb_config()` 回退到 `devinfo->urb.size`；`nx_cmd_draw_3d` 把 `urb_devinfo.urb.size = state->urb_size_kb`
+  传入即可让 `3DSTATE_URB_ALLOC_VS`（`VSNumberofURBEntries`/起始地址）与硬件一致。
+  此前 1/2 行 URB 切换时配置超容量，`m3_quartzcore` 的 `Xgc` 绘制会 i915 GPU HANG / `GEM_WAIT` 超时。
+  修复后 `m3_urb_transition`（交替 2/6 varying）连续 4 帧 PASS。
+- **VS 顶点输入槽按最终 NIR 的 `load_input.base` 排布**：Mesa `brw_nir_lower_vs_inputs()` 会把活跃输入压缩为连续槽，
+  `3DSTATE_VERTEX_ELEMENTS` 的第 i 个元素必须对应 `base == i` 的 Metal attribute。`prog_data.inputs_read`
+  可能残留被 DCE 掉的输入位（例：loc 2 未用、loc 0/1/3 活跃时按 4 个槽排元素，使 loc 3 颜色落到槽 3，
+  而着色器读 `base=2` 得到全 0）。`nx_vs_meta` 增加 `input_metal_index[16]`，从最终 NIR 的 `load_input`
+  （`location - VERT_ATTRIB_GENERIC0`）提取；`NXDevice` 与 `NXRender` 按其映射 `_vertexAttributes` 与
+  `nx_cmd_draw_3d.attributes`。修复后 `m3_quartzcore` 中心绿色正确（`0xff00ff00`）。
+- **m3_quartzcore “红背景缺失”是测试配置问题，不是驱动差异**：用 QuartzCore 自己的 CPU 参考
+  `[root renderInContext:ctx]` 渲染同一图层树（`opaque=YES` + `setNeedsDisplay` + `CGColorCreateGenericRGB`），
+  得到 `corner=ff000000 center=ff00f900`，与驱动输出逐位一致；`opaque=NO` 时两边都是
+  `corner=ffff2600 center=ff00f900`。原因：`opaque=YES` 且没有自定义绘制时 CA 会创建空的 backing store
+  并跳过 backgroundColor 填充；GenericRGB 颜色经 CA 色彩空间转换后也不是精确的 `0xffff0000`/`0xff00ff00`。
+  测试改用 sRGB 颜色（`kCGColorSpaceSRGB`）并去掉 `root.opaque = YES` 后，驱动输出
+  `corner=0xffff0000 center=0xff00ff00`，连续 3 次 PASS。
+- **`NXCommandBuffer` 附带修复**：`renderCommandEncoderWithDescriptor:label:` 原来显式返回 `nil`，
+  `computeCommandEncoder` / `blitCommandEncoder` 补 `_encoders` 惰性初始化，compute encoder 检查已提交状态。
+- **警告：不要用 GEM_USERPTR 实现 `newBufferWithBytesNoCopy` 的零拷贝**。把
+  `newBufferWithBytesNoCopy` 改成 `nx_bo_import_host`（pin 调用方页）后，多次运行 `m3_quartzcore` 后系统出现
+  `panic: pmap_recycle_page: page ... is referenced @pmap.c:1511`（panic 线程在 WindowServer 的 `munmap`，
+  而看护日志确认 WindowServer `mapped=0`，从未加载 NXMTLDriver）。已回退为拷贝实现；在验证 XNU i915 shim 的
+  userptr 释放路径之前不要启用。
+
+## 15. M3 上屏花屏根因与 fix20 实测（2026-12-24 晚）
+
+- **8×8 均匀色块花屏根因**：QuartzCore 内容层着色器 `fixed_frag_lpf_cpf` 使用非透视插值
+  （`INTERP_MODE_NOPERSPECTIVE`，`3DSTATE_WM.BarycentricInterpolationMode = 0x8`）。对照 Mesa 26.2.5
+  `src/intel/vulkan/genX_gfx_state.c:1614` 与 `src/intel/compiler/brw/brw_from_nir.cpp:1994`，
+  启用线性插值时硬件要求 **`3DSTATE_CLIP.NonPerspectiveBarycentricEnable = true`**，而
+  `native/xe-cmd/src/nx_state_render.cpp` 漏设了该位。
+  独立对照测试（透视 vs 非透视、有无纹理、有无 `txb`）证实：透视插值 `A_persp_tex` 四象限完全正确，
+  而非透视插值（哪怕无纹理仅输出 UV）全部碎成 8×8 均匀色块。
+- **修复**：`nx_ps_meta` 增加 `uses_nonperspective_interp_modes`（`nx_compile.h` / `nx_compile.cpp` 透传
+  `prog_data.uses_nonperspective_interp_modes`），`nx_state_render.cpp` 在 `3DSTATE_CLIP` 置
+  `clip.NonPerspectiveBarycentricEnable = d->pipe.ps.uses_nonperspective_interp_modes != 0 || (d->pipe.ps.barycentric_interp_modes & 0x38u) != 0`。
+- **离屏验证（`out/m3-fix20`）**：`CARenderer` 渲染带 1px 棋盘 + 8px 网格 + 渐变的 `CGImage` `layer.contents`
+  （相对原始 pattern 垂直翻转逐像素比对，`block8_unif` 全部由 93–99% 降为 `0.0%`）：
+  `64×64` `0/4096`、`256×256`（自有/子层/IOSurface）均 `0/65536`、`1024×1024` `0/1048576`、
+  `2880×1800`（自有/IOSurface）均 `0/5184000`。M3 套件 11/12 PASS（`m3_tex_draw` 旧用例仍按
+  `bytesPerImage < bpr*h` 断言失败，与 `NXTexture.mm` 放宽 2D `bytesPerImage` 校验的既有改动冲突）。
+- **真机上屏验证（`m3-fix20`）**：WindowServer（`pid=10633`）加载 `NXMTLDriver`，`agdc=1 stage=7 fb=1`、
+  `vbl_hit=488 vbl_miss=0`、`flips=0`、无 `NativeXe` 报错；用户确认**加速正常启动、液态玻璃正常、无 8×8 花屏色块**。
+  `capture-panel.sh` 抓取 `panel.GFczDh` 为 `identical`（384×384 `distinct=789`）。
+- **当前剩余阻塞**：
+  - **性能差**：实测帧率仅 **~1–3 fps**，WindowServer 占用 **98.2% CPU**（RSS 784 MB）。原因：每笔 draw / compute dispatch
+    独立分配释放 `batch`/`state` BO、全量重发 3D 状态并同步 `GEM_WAIT`（后端在 `GEM_WAIT` 期间持设备锁），加上拷贝上屏
+    （`flips=0`）与 `texture import iosurface` 高频 `os_log`（~32 条/10s）。
+  - **长跑 panic（未解）**：fix19 武装运行约 39.6 分钟后在 `IOSurfaceRootUserClient::release_surface` 触发
+    `pmap_recycle_page: page 0x180016000 is referenced @pmap.c:1511`（`Kernel-2026-12-24-092302.panic`）。
+    本机缺失 `~/src/xe-src` 无法重编 `XeGfx.kext`；读源码发现 `shim/src/fbsd/xg_vm.c` 的
+    `vm_fault_quick_hold_pages()` 在新旧 hold 重叠哪怕 1 页时，仅增加旧 `XG_RUN_USER.ref_count` 而不转移 hold 归属，
+    会导致旧 `IOMemoryDescriptor` 在其余页退出 `xg_vm_runs` 后仍锁死整段物理页（待恢复 `xe-src` 或对比 `i915_gem_userptr.c` 证实）。
+  - **潜在越界（待修）**：`native/metal/src/NXCommandBuffer.mm` 的 `!bin.uses_buffer_table` 分支循环 `i = 0..7`，
+    若 `_hasBytes[4..7]` 置位会越界写 `cs.inline_data[8]`。
+
+## 16. M3 性能优化与当前桌面现状（m3-fix31 → m3-fix35，2026-12-25）
+
+截至 2026-12-25 01:02，开发阶段暂停于 `m3-fix35`（已安装并运行于真机 `8086:7D51` / macOS 26.7.3，`debug.xegfx_stage=7`、`debug.nvaccelfb=1`、`debug.nvaccel_iop_zcflip=1`、`debug.nvaccel_surface_gpu_on=1`）。
+
+### 16.1 关键实验与演进（已验证）
+
+1. **锁屏梯形/竖线伪影回归与修复（`m3-fix31` → `m3-fix33`）**：
+   - `m3-fix31` 将 `3DSTATE_URB_ALLOC_*` 移入 `if (!skip_ps)`，但 `urb.size[MESA_SHADER_VERTEX]` 随 draw 变化（`d->pipe.vs.urb_entry_size`），导致批内切换 VS 时 URB 分配错乱出现梯形/竖线伪影。
+   - `m3-fix33` 将 `3DSTATE_URB_ALLOC_*` 移回 `if (!skip_ps)` 之外（保留常量的 `L3ALLOC` 在内），真机确认伪影消失。
+   - 后续若要再次跳过重复发射，必须仅在 `d->pipe.vs.urb_entry_size` 与上一笔 draw 一致时跳过。
+2. **通用 64 项 IOSurface 缓存引发 2 分钟内核 panic（`m3-fix32` → `m3-fix33`）**：
+   - `m3-fix32` 引入 64 项 / 512 MiB 通用 `NXSurfaceBO` LRU 缓存，将客户端临时 `IOSurface` 经 `GEM_USERPTR` 长期 pin 住。因 XNU 缺失 `mmu_notifier`（`shim/include/linux/mmu_notifier.h`），运行约 2 分钟即触发 `pmap_recycle_page: page 0x180014000 is referenced @pmap.c:1511`（`/Library/Logs/DiagnosticReports/Kernel-2026-12-25-000110.panic`，栈在 `WindowServer` `vm_map_copy_adjust_to_target`）。
+   - `m3-fix33` 移除该通用缓存后，未再在 2 分钟内复现该 panic。
+3. **锁拆分 + `'XGDR'` `wsmark` + `exec_us`/`wait_us` 拆解（`m3-fix34`）**：
+   - 已安装的 `XeGfxAccel.kext`（`0.9`，比仓库 `kexts/XeGfxAccel/` 更新）已内置 `'XGDR'` selector `1`（`nvSurfMark(uint32_t sid, bool pending)`，受 `debug.nvaccel_surface_gpu_on != 0` 与 `proc_selfname == "WindowServer"` 门控）及 selector `13`（`nvSurfMarkSeq`）。
+   - 窄化 `backend/xnu-i915` 的 `d->lock` 仅保护 `next_va`、`bo->map` 与 `EXECBUFFER2` 提交，将 `GEM_CREATE` / `GEM_USERPTR` / `GEM_CLOSE` / `MUNMAP` / `GEM_WAIT` 移至锁外。
+   - 接入 `nx_ws_surface_mark` 后，`debug.nvaccel_surface_gpu_on=1` 下 `batch-stat` 暴露出核心瓶颈：**每笔批处理约一半耗时（5.2–6.7 ms）卡在 `EXECBUFFER2` 内部**（`avg_us=10701–11614, exec=5169–6670, wait=4920–5518`）。
+4. **`EXECBUFFER2` 基准实测（`nx_exec_bench`）与 `m3-fix35` 三项优化**：
+   - 基准测量证明复用与新建 `GEM_USERPTR` 差异达 **77×**：复用 `2×20MB + 35×256KB USERPTR` 均值 `exec=171 µs`；每帧新建 `2×20MB USERPTR + 35 GEM` 为 `13,194 µs`（约 6.6 ms / 20 MB surface）；全量新建为 `18,862 µs`。
+   - **优化 1（定向 RenderTarget `IOSurface` 缓存）**：仅缓存 WindowServer 的 `MTLTextureUsageRenderTarget` `IOSurface`（上限 **8 项 / 192 MiB**），绝不缓存仅 `ShaderRead` 的客户端临时窗口 surface；提供 1 秒轮询热关开关 `/Library/XeGfx/nosurfpin`。
+   - **优化 2（双队列异步完成 + 3 槽 scratch ring）**：`backend` 拆分 `nx_submit_async()` / `nx_wait_handle()`；`NXDevice` 增加串行 `_waitQueue` 与 `NX_RENDER_SCRATCH_SLOTS = 3` 渲染槽，末尾纯渲染批在 `_execQueue` 提交后交由 `_waitQueue` 执行 `GEM_WAIT`、释放槽位、更新 `wsmark` 与 `Completed` 回调（遇到 blit/compute/event/快照回退前先排空 `_waitQueue`）。
+   - **优化 3（`compute_average_luma` 离线修复）**：复现确认 `brw_compile_cs` 在 `nir_intrinsic_load_num_workgroups` 上触发 `SIGILL`（Mesa 26.2.5 `brw_from_nir.cpp:4609` 仅在 mesh/task 支持该 intrinsic）。已在 `nx_lower_mem_to_inline()` 降级到 `InlineData[2..4]`（强制 `uses_buffer_table=1`），并在 `nx_state_compute.cpp` 补齐 `slm_bytes` → `SharedLocalMemorySize` 与 `uses_barrier` → `NumberOfBarriers = BARRIER_SIZE_B1`（`BarrierEnable = false`）。离线真机执行 `compute_average_luma`（`default.metallib`）读回结果逐分量正确：`group0=group1=expected=(64.25, 128.50, 192.75, 256.00)`。
+
+### 16.2 真机测量数据（`m3-fix35`，2026-12-25 00:55–01:02）
+
+- **性能与队列统计**：
+  - `m3-fix35` 刚启动时（`pid=14368`）：`batch-stat` 均值 `avg_us=4384–16974 (exec=1545–3025, wait=1441–6251)`，轻负载约 `20–25 draws / 31–35 BOs` 时 `exec` 降至 `1.5–1.9 ms`、`wait` `1.4–1.9 ms`；`rt-surf-stat: hits=449 misses=51 (89.8%) held=8 bytes=20MB`。
+  - 重启后（`pid=15272`，含用户测试地图/系统信息/Dock/滚网页）：`batch-stat` 区间 `avg_us=2733–14315 (exec=1048–6985, wait=942–4958)`（启动编译期 `max_us=669001`）；01:01:01 记录一次 `r_slice=6`。
+  - **RT 缓存抖动观察**：`pid=15272` 在 00:57:45–00:58:59 期间 `rt-surf-stat` 的 `misses` 从 `99` 飙升至 `4889`（`held=8 bytes=16–49MB`），随后稳定不再增长（`misses` 停留在 `4901`，`hits` 从 `1611` 升至 `5599`），说明 8 项上限在多窗口/重绘场景下会产生淘汰抖动。
+  - `sysctl` 累计（01:02）：`debug.nvaccel_surface_gpu_timeouts=3`，`debug.nvaccel_iop_xe_stats: surf=5 mark_us=9445(max=201121) flip_us=6(max=7661) latch_us=4306 dt_us=33330 cache=41355/15 async=21933 drop=0 fail=0`。
+- **用户真机主观体验（`m3-fix35`）**：
+  - 鼠标拂过 Dock 栏流畅性有明显进步，输入法不再卡顿；
+  - 滚网页和拖窗口有微小进步，但距离稳定日用 60 Hz 仍有差距。
+
+### 16.3 当前未解决问题（暂停点，供下次接手）
+
+1. **打开「地图」App 仍导致 WindowServer `SIGABRT`**：
+   - 最新崩溃报告 `/Library/Logs/DiagnosticReports/WindowServer-2026-12-25-005538.ips`（与修复前 `003316.ips`/`003414.ips` 完全一致）：`COREANIMATION` `function=compute_average_luma`，栈顶 `CA::OGL::MetalContext::get_compute_pipeline`。
+   - 统一日志显示崩溃前一刻（`00:55:37.301`）仅打印 `newFunctionWithDescriptor: class=MTLFunctionDescriptor name=compute_average_luma specialized=- constants=0`，随后**无** `NativeXe` 编译失败日志即退出。说明离线单测通过但 WindowServer 实际调用路径（可能是不同的 dispatch/pipeline 创建路径或参数条件）仍失败，下次需在 `newComputePipelineState` 与 `compute_average_luma` 调用链补诊断日志定位。
+2. **拖动「系统信息」窗口存在视觉暂留**：窗口部分内容停留在旧位置（残影），具体成因尚未定位（可能与局部脏区更新、`wsmark` 同步时机、RT 缓存复用或 `zcflip` 脏区/交换缓冲有关，**未验证**）。
+3. **「终端」客户端区域与「系统信息」左侧栏文字缺失**：已知未修（此前按要求暂缓），待后续参考上游 `samwu07/xegfx-thinkbook14plus-mtl` 的 `memoryBarrierWithScope:` / `textureBarrier` 快照刷新及 `bytesPerRow % 32` 线性视图对齐方案排查。
+4. **帧率仍未稳定 60 Hz**：当前仍受限于 `exec_us`（未缓存的 `ShaderRead` 客户端 IOSurface 每次仍走 `GEM_USERPTR`）及 `wait_us`（GPU 执行与状态包冗余），且 `held=8` 的 RT 缓存在窗口切换时存在 miss 抖动。
+5. **M3 稳定性门槛未闭环**：`m3-fix35` 尚未完成 ≥ 1 小时无 panic、无 WindowServer 崩溃连续运行验收。
+

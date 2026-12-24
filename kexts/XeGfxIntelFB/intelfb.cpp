@@ -14,6 +14,7 @@
 #include <kern/clock.h>
 #include <IOKit/IOBufferMemoryDescriptor.h>
 #include <IOKit/IOLocks.h>
+#include "../XeGfxAGDC/nvrm-agdc-k5.h"
 
 #define XIFBLOG(fmt, ...) IOLog("XeGfxIntelFB: " fmt "\n", ##__VA_ARGS__)
 
@@ -153,6 +154,37 @@ static uint32_t xifbSnapHz(const uint8_t *e, int len, uint32_t meas)
     for (int i = 0; i < 4; i++) dtd(e + 54 + 18 * i);
     if (len >= 256 && e[128] == 0x02) for (int o = e[130]; o >= 4 && o + 18 <= 127; o += 18) dtd(e + 128 + o);
     return (meas && bd > meas / 50) ? meas : best;    // more than 2 % off: keep the measurement
+}
+
+// AGDC needs the GOP's configured mode. The ATNA40HQ01-0 has no base EDID DTD,
+// and EDID modes need not have the vertical total programmed by the firmware.
+// Display 14 register layout matches i915's transcoder and VRR definitions.
+static bool nx_xifb_pipe_a_timing(uint32_t hz16, uint32_t (&t)[NVK5_TIMING_WORDS])
+{
+    const uint32_t ddi = xr(0x60400); // TRANS_DDI_FUNC_CTL_A
+    if (!hz16 || !(ddi & (1u << 31)) || !(xr(0x70008) & (1u << 31)))
+        return false;
+
+    const uint32_t htotal = xr(0x60000), hsync = xr(0x60008);
+    const uint32_t vtotal = xr(0x6000c), vsync = xr(0x60014);
+    const bool vrr = xr(0x60420) & (1u << 31);
+    t[NVK5_T_TAG] = NVK5_TIMING_TAG;
+    t[NVK5_T_HVIS] = (htotal & 0xffff) + 1;
+    t[NVK5_T_HSS] = (hsync & 0xffff) + 1;
+    t[NVK5_T_HSE] = (hsync >> 16) + 1;
+    t[NVK5_T_HTOT] = (htotal >> 16) + 1;
+    t[NVK5_T_VVIS] = (vtotal & 0xffff) + 1;
+    t[NVK5_T_VSS] = (vsync & 0xffff) + 1;
+    t[NVK5_T_VSE] = (vsync >> 16) + 1;
+    t[NVK5_T_VTOT] = vrr ? (xr(0x60424) & 0xfffff) + 1 : (vtotal >> 16) + 1;
+    t[NVK5_T_REFRESH_MHZ] = (uint32_t)(((uint64_t)hz16 * 1000 + 32768) >> 16);
+    t[NVK5_T_HSYNCPOS] = (ddi >> 16) & 1;
+    t[NVK5_T_VSYNCPOS] = (ddi >> 17) & 1;
+    const uint64_t clock = ((uint64_t)t[NVK5_T_HTOT] * t[NVK5_T_VTOT] * hz16 + 32768) >> 16;
+    if (!clock || clock > UINT32_MAX)
+        return false;
+    t[NVK5_T_PCLK] = (uint32_t)clock;
+    return nvk5_timing_bad(t, sizeof t) == 0;
 }
 
 
@@ -338,6 +370,15 @@ public:
                     else { fEdidLen = 0; XIFBLOG("EDID: AUX A read failed, the display stays unnamed"); }
                     uint32_t meas = xifbMeasureHz();
                     fHz16 = fEdidLen ? xifbSnapHz(fEdid, fEdidLen, meas) : meas;
+                    uint32_t timing[NVK5_TIMING_WORDS] = {};
+                    if (pci->configRead16(kIOPCIConfigVendorID) == 0x8086 &&
+                        pci->configRead16(kIOPCIConfigDeviceID) == 0x7d51 &&
+                        nx_xifb_pipe_a_timing(meas, timing)) {
+                        if (setProperty("NVRMTiming", timing, sizeof timing))
+                            XIFBLOG("NVRMTiming Pipe A %ux%u, totals %ux%u, %u mHz, estimated pixel clock %u Hz",
+                                    timing[NVK5_T_HVIS], timing[NVK5_T_VVIS], timing[NVK5_T_HTOT],
+                                    timing[NVK5_T_VTOT], timing[NVK5_T_REFRESH_MHZ], timing[NVK5_T_PCLK]);
+                    }
                     XIFBLOG("refresh measured %u.%02u Hz, reported %u.%02u Hz", meas >> 16, ((meas & 0xffff) * 100) >> 16,
                             fHz16 >> 16, ((fHz16 & 0xffff) * 100) >> 16);
                     gRegs = nullptr; fMmio = m; fR = (volatile uint32_t *)m->getVirtualAddress();

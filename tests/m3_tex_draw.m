@@ -104,7 +104,8 @@ int main(void)
         id<MTLTexture> (*makeView)(id, SEL, MTLTextureDescriptor *, NSUInteger, NSUInteger, NSUInteger) =
             (id<MTLTexture> (*)(id, SEL, MTLTextureDescriptor *, NSUInteger, NSUInteger, NSUInteger))objc_msgSend;
         id<MTLTexture> target = makeView(backing, linearView, targetDesc, textureOffset, targetPitch, targetBytes);
-        if (makeView(backing, linearView, targetDesc, textureOffset, targetPitch, targetBytes - 1)) {
+        const NSUInteger overrunOffset = (backing.length - targetBytes + targetPitch + 63) & ~(NSUInteger)63;
+        if (makeView(backing, linearView, targetDesc, overrunOffset, targetPitch, targetBytes)) {
             fprintf(stderr, "linear view accepted a truncated image\n");
             return 1;
         }

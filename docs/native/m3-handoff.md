@@ -2,8 +2,19 @@
 
 2026-12-22 在 Intel Arc 130T（`8086:7D51`）、macOS 26.7.3（25G342）完成多组离屏验收。测试进程从构建目录加载 NativeXe，经 NMXAccel 和 i915 提交 GPU 绘制。WindowServer PID 始终为 198，AGDC、framebuffer 注册、IOP 和显示管线计数均为 0。
 
-最新状态：2026-12-23 的修复版通过 14 项常规回归。`m3_quartzcore` 已越过 `PBGRAXb_Xgc`
-的编译崩溃，仍会复现 i915 GPU HANG 和错误像素。当前构建只完成离屏测试，桌面加速待验收。
+最新状态（2026-12-25 01:02，**阶段暂停于 `m3-fix35`**）：
+- **已完成并真机验证**：8×8 花屏已修复（`m3-fix20`）；`m3-fix31` 的锁屏梯形/竖线伪影已在 `m3-fix33` 修复（`3DSTATE_URB_ALLOC_*` 移回 `if (!skip_ps)` 外）；`m3-fix32` 引发 2 分钟 `pmap_recycle_page` panic 的通用 64 项 IOSurface 缓存已移除；`m3-fix34` 完成后端 `d->lock` 拆分与 `'XGDR'` selector 1 `wsmark` 异步交接；`m3-fix35` 上线定向 `RenderTarget` 8 项 `IOSurface` 缓存、`_execQueue`/`_waitQueue` 双队列 + 3 槽 scratch ring，以及 `compute_average_luma` 的 `load_num_workgroups`/SLM/barrier 离线修复。
+- **真机反馈（`m3-fix35`）**：Dock 悬停流畅度明显进步，输入法不再卡顿；滚网页与拖窗口有微小进步，但距日用稳定 60 Hz 仍有差距。`sysctl` 统计（01:02）：`debug.nvaccel_iop_zcflip=1`、`debug.nvaccel_surface_gpu_on=1`、`async=21933 drop=0 fail=0 timeouts=3`、`dt_us=33330`。
+- **当前未决问题（下次恢复优先项）**：
+  1. **打开「地图」App 仍导致 WindowServer `SIGABRT`**（`WindowServer-2026-12-25-005538.ips`，`COREANIMATION / function=compute_average_luma`，崩溃前仅见 `newFunctionWithDescriptor:`，无编译报错日志）；
+  2. **拖动「系统信息」窗口有视觉暂留**（窗口部分内容残留在旧位置）；
+  3. **「终端」与「系统信息」左侧栏文字缺失**（暂缓）；
+  4. **性能**：`rt-surf-stat` 在 `held=8` 时窗口切换会出现集中 miss 抖动（`misses=4901`），未缓存的 `ShaderRead` 客户端 IOSurface 每次仍走 `GEM_USERPTR`，`exec_us` 仍占 1–4 ms（重负载可达 7 ms）；
+  5. **正式验收**：≥ 1 小时连续稳定性无 panic 与 `m3_desktop` 验收尚未完成。
+  详见 `docs/native/findings.md` §16。
+
+此前状态（2026-12-23 晚）：`m3_quartzcore`（系统 CARenderer 离屏合成红背景 + 圆角绿子层）连续 3 次
+PASS（`corner=0xffff0000 center=0xff00ff00`）；`m3_urb_transition` 与全部 16 项 M1/M2/M3 离屏回归同批 PASS。
 
 ## 已通过的验收
 
@@ -46,6 +57,31 @@ Mipmap（2026-12-22）：2D 颜色纹理支持 2…16 级 mip（深度/模板、
 状态与 `error` 由 `NSCondition` 保护，`enqueue`、`commitAndContinue` 和完成后补加 handler 均已支持。
 后端 `nx_device` 加递归互斥锁串行化所有 ioctl 与 VA 池分配（含 `GEM_WAIT` 期间）。
 GPU 侧仍是同步提交，`MTLEvent` / `MTLSharedEvent` 与真正的异步 fence 尚未实现。
+
+## QuartzCore 离屏合成修复（2026-12-23 晚）
+
+`m3_quartzcore` 之前卡在 i915 GPU HANG / 错误像素，本轮已定位并修复：
+
+- **URB 容量**：GuC HWCONFIG key 68 报告本机每 slice URB 为 480 KiB，Mesa 静态 devinfo 默认 768 KiB。
+  `nx_device_urb_size_kb()` 查询 HWCONFIG，`nx_cmd_state_mem.urb_size_kb` 传入 `intel_get_urb_config()`，
+  修复 1/2 行 URB 切换超容量导致的 GPU HANG。`m3_urb_transition` 交替 2/6 varying 连续 4 帧 PASS。
+- **VS 顶点输入槽**：`3DSTATE_VERTEX_ELEMENTS` 必须按最终 NIR 的 `load_input.base`（活跃输入压缩槽）排布；
+  `nx_vs_meta` 新增 `input_metal_index[16]`，修复稀疏 Metal attribute（loc 2 未用、读 loc 0/1/3）时颜色读到 0 的问题。
+  修复后中心绿色 `0xff00ff00` 正确。
+- **m3_quartzcore 测试本身**：原测试 `root.opaque = YES` 且 `setNeedsDisplay` 无自定义绘制，CA 会建空
+  backing store 并跳过 backgroundColor 填充；GenericRGB 颜色在 CA 色彩空间转换下也不是精确
+  `0xffff0000`/`0xff00ff00`。用 QuartzCore 自己的 CPU 参考 `renderInContext:` 验证后，测试改用 sRGB 颜色并去掉
+  `root.opaque = YES`，驱动输出与 CA 参考一致，连续 3 次 PASS。
+- **`NXCommandBuffer`**：补上 `renderCommandEncoderWithDescriptor:label:`、compute/blit encoder 的 `_encoders`
+  惰性初始化及已提交检查。
+- **已回退的高危改动**：`newBufferWithBytesNoCopy` 曾改为 `nx_bo_import_host`（GEM_USERPTR pin 调用方页），
+  多次运行后触发内核 `pmap_recycle_page: page is referenced` panic（panic 在 WindowServer 的 `munmap`，
+  看护日志确认 WindowServer 从未映射 NXMTLDriver）。现已恢复拷贝实现，暂不要启用 userptr 零拷贝。
+
+全量离屏回归（2026-12-23 晚）：`m3_submit_state`、`m1_backend_submit`、`m1_metal_compute`、`m2_clear`、
+`m2_triangle`、`m3_tex_draw`、`m3_blit_constants`、`m3_indexed_blend`、`m3_depth_stencil`、`m3_texture_sampler`、
+`m3_fence_multiencoder`、`m3_onscreen_compat`、`m3_mipmap`、`m3_async_submit`、`m3_urb_transition`、
+`m3_quartzcore` 全部 PASS（仅 stage 1–7 离线模式，AGDC/framebuffer/IOP 为 0）。
 
 ## 上屏兼容（2026-12-22）
 
@@ -90,6 +126,20 @@ GPU 侧仍是同步提交，`MTLEvent` / `MTLSharedEvent` 与真正的异步 fen
 `nx_air_to_nir_ex` + `nx_compile`，统计成功/失败；常量元数据可用 `nx_air_function_constant_list()` 读取。
 
 ## 上屏实验记录
+
+### 内屏时序核对（2026-12-23）
+
+- 上游 WTLIntelGfx 的 `XeGfxAGDC` 在 framebuffer 缺少 `NVRMTiming` 时会回报 Legion 的 `2560×1600 @ 165 Hz`。这组数据用于 K5 `0x921` 的 link timing 和 `0x711` 的 plane-scaler 尺寸。[上游 AGDC](https://github.com/watchthelight-labs/WTLIntelGfx/blob/main/kexts/XeGfxAGDC/nvrm-agdc.cpp)
+- 本机内屏 EDID 为三星 `SDC:4203`、`ATNA40HQ01-0`。基础块没有详细时序。已安装的 `XeGfxIntelFB 0.10.2` 从 Pipe A 发布 `2880×1800`、总行列 `3080×3840`。本次读取的 `NVRMTiming` 为 `58.581 Hz`、估算像素时钟 `692,849,203 Hz`。01:12 花屏试验前，同一次启动的内核日志已记录本机时序，随后 AGDC 扫描命中了 Intel framebuffer。现有日志缺少 K5 回包内容，无法用旧回退单独解释花屏。
+- 仓库版 `XeGfxIntelFB` 已补齐基于活动 Pipe A 的 `NVRMTiming` 发布，并删除 AGDC 的固定回退。同步极性取自 transcoder，VRR 开启时采用 `VMAX`，像素时钟由总行列和实测刷新率估算。代码只读取硬件时序，不设置刷新率。对照了同款面板的 fork 和 Linux i915 的寄存器定义。[同款面板补丁](https://github.com/cnkzlyr/ideapad-pro-5i-tahoe/blob/main/gpu/patches/xegfxintelfb/0002-xifb-0.10-bootvram-hwcursor-pipetiming-vbl-120hz.patch) · [i915 VRR 寄存器](https://github.com/torvalds/linux/blob/master/drivers/gpu/drm/i915/display/intel_vrr_regs.h)
+- 两个 kext 已在工作区构建。以本机读出的时序为输入的主机探针校验了 K5 link、plane-scaler、无时序和非法时序。新 kext 尚未安装，仍待实际 K5 回包和面板像素验收。
+
+### 采样器槽位与 QuartzCore 离屏复现（2026-12-23）
+
+- Mesa 26.2.5 的 Iris 将 sampler 表按 32 字节对齐，以 genxml 的 `SAMPLER_STATE` 长度逐项写入。NativeXe 把表的对齐误用成了槽间距。已改为 `GFX125_SAMPLER_STATE_length * sizeof(uint32_t)`，即 16 字节。[Mesa 26.2.5 Iris](https://gitlab.freedesktop.org/mesa/mesa/-/blob/mesa-26.2.5/src/gallium/drivers/iris/iris_state.c)
+- `m3_texture_sampler` 的稀疏绑定现在验证 `sampler(3)` 的白色边框和 `sampler(0)` 的边缘钳制。原插件读错 2048 个颜色通道，修复版 0 错误。
+- 临时探针在每笔 batch 尾部写入 GPU 完成标记。基线首帧四笔均写回，包括 `Xgc`；下一帧第一笔 544 B PS 的索引绘制超时。将 `Xgc` 的顶点数临时置为 0 时，下一帧仍超时。整个 `Xgc` batch 都省略时，剩余绘制能完成，像素仍错误。这把排查范围缩小到 `Xgc` batch 的状态与后续提交。额外的 L3 刷新和 `Wa_14016712196` 对照未解决故障，临时探针未纳入源码。
+- 修复版通过原有 14 项真机离屏回归。`m3_quartzcore` 连续两次在相同位置超时，角落和中心均读为黑色。关闭 sampler 预取的对照在实际提交 `Xgc` 后也复现超时。本轮设备只启用 stage 1–7，AGDC、framebuffer 注册和 IOP 均为 0，未进行新一轮上屏。
 
 ### 第二次上屏后的离屏修复
 
@@ -266,9 +316,8 @@ NX_LOG=info "$NX_OUT/m3_quartzcore"
 - 仍缺：2D 数组 / 立方纹理、3D mip 与多切片 blit、阴影采样（sampler compare）、`tgather`、顶点纹理、间接绘制、
   多 render target、更多顶点属性格式（UInt/Normalized/Half 等）。
   mipmap 已支持 2D 线性颜色纹理（2…16 级）；`generateMipmapsForTexture:` 目前只做 BGRA8/RGBA8 unorm 的 CPU box filter。
-- **上屏（`m3_desktop`）未完成**：IOSurface 导入、CoreDisplay 提交 SPI 与拷贝上屏链已走通。
-  当前阻塞于 `m3_quartzcore` 的 GPU HANG。修复后仍需验证面板像素、GPU 翻页计数
-  （`debug.nvaccel_iop_ok` 和 `debug.nvaccel_iop_flips`）及一小时稳定性。
+- **上屏（`m3_desktop`）阶段暂停（未正式完成）**：真机桌面加速已可运行、`zcflip=1` 与 `wsmark=1` 生效、无 8×8 花屏、Dock 与输入法流畅度提升；但仍存在「地图」崩溃（`compute_average_luma`）、拖动「系统信息」视觉暂留、终端/系统信息侧栏文字缺失、未达稳定 60 Hz，以及待 ≥ 1 小时无 panic 稳定性验收。
+  另：面板时序修复（`intelfb.cpp` 读 Pipe A 发布 `NVRMTiming`、`nvrm-agdc.cpp` 删除固定回退）仍在工作区未安装。
 - 早期 QuartzCore 着色器扫描发现 16 个不支持的 imageblock 内核与 14 个触发 Mesa trap 的条目。
   全量扫描待在当前编译器上复跑。
 

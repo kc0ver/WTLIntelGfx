@@ -3,6 +3,8 @@
 
 #import "NXMetal.h"
 
+#include <IOSurface/IOSurface.h>
+#include <algorithm>
 #include <errno.h>
 #include <string.h>
 
@@ -13,6 +15,9 @@ struct NXBlitSpan {
     NXTexture *texture;
     NSUInteger offset;
     NSUInteger pitch;
+    uint32_t originXByte;
+    uint32_t originY;
+    bool tiled;
 
     uint8_t *address() const
     {
@@ -38,7 +43,7 @@ bool nx_blit_buffer(NXDevice *device, id<MTLBuffer> resource, NSUInteger offset,
     NXBuffer *buffer = (NXBuffer *)resource;
     if (!nx_blit_range_fits(buffer->_length, offset, pitch, rowBytes, rows))
         return false;
-    *span = {buffer, nil, offset, pitch};
+    *span = {buffer, nil, offset, pitch, 0, 0, false};
     return true;
 }
 
@@ -70,7 +75,11 @@ bool nx_blit_texture(NXDevice *device, id<MTLTexture> resource, NSUInteger slice
         __builtin_add_overflow(offset, x, &offset) ||
         !nx_blit_range_fits(texture->_allocSize, offset, pitch, rowBytes, size.height))
         return false;
-    *span = {nil, texture, offset, pitch};
+    if (texture->_tiled) {
+        *span = {nil, texture, 0, pitch, (uint32_t)x, (uint32_t)origin.y, true};
+        return true;
+    }
+    *span = {nil, texture, offset, pitch, (uint32_t)x, (uint32_t)origin.y, false};
     return true;
 }
 
@@ -107,14 +116,69 @@ typedef void (^NXBlitOperation)(void);
     [_operations addObject:[operation copy]];
 }
 
+- (void)nx_recordWrittenTexture:(NXTexture *)tex
+{
+    if (!tex || !tex->_surface)
+        return;
+    const uint32_t sid = IOSurfaceGetID(tex->_surface);
+    if (!sid)
+        return;
+    if (!_writtenSurfaceIDs)
+        _writtenSurfaceIDs = [NSMutableSet new];
+    [_writtenSurfaceIDs addObject:@(sid)];
+}
+
 - (void)nx_recordCopyFrom:(const NXBlitSpan &)source to:(const NXBlitSpan &)destination
                 rowBytes:(NSUInteger)rowBytes rows:(NSUInteger)rows
 {
+    if (destination.texture)
+        [self nx_recordWrittenTexture:destination.texture];
     const NXBlitSpan sourceSpan = source;
     const NXBlitSpan destinationSpan = destination;
     [self nx_recordOperation:^{
         uint8_t *src = sourceSpan.address();
         uint8_t *dst = destinationSpan.address();
+        if (sourceSpan.tiled || destinationSpan.tiled) {
+            if (sourceSpan.tiled && !destinationSpan.tiled) {
+                nx_tile4_copy_tiled_to_linear(dst, (uint32_t)destinationSpan.pitch,
+                                              src, (uint32_t)sourceSpan.pitch,
+                                              sourceSpan.originXByte, sourceSpan.originY,
+                                              (uint32_t)rowBytes, (uint32_t)rows);
+            } else if (!sourceSpan.tiled && destinationSpan.tiled) {
+                nx_tile4_copy_linear_to_tiled(dst, (uint32_t)destinationSpan.pitch,
+                                              src, (uint32_t)sourceSpan.pitch,
+                                              destinationSpan.originXByte, destinationSpan.originY,
+                                              (uint32_t)rowBytes, (uint32_t)rows);
+            } else {
+                const bool sameTex = sourceSpan.texture == destinationSpan.texture;
+                uint8_t *tmp = sameTex ? (uint8_t *)malloc(rowBytes * rows) : nullptr;
+                if (tmp) {
+                    nx_tile4_copy_tiled_to_linear(tmp, (uint32_t)rowBytes,
+                                                  src, (uint32_t)sourceSpan.pitch,
+                                                  sourceSpan.originXByte, sourceSpan.originY,
+                                                  (uint32_t)rowBytes, (uint32_t)rows);
+                    nx_tile4_copy_linear_to_tiled(dst, (uint32_t)destinationSpan.pitch,
+                                                  tmp, (uint32_t)rowBytes,
+                                                  destinationSpan.originXByte, destinationSpan.originY,
+                                                  (uint32_t)rowBytes, (uint32_t)rows);
+                    free(tmp);
+                } else {
+                    for (NSUInteger r = 0; r < rows; r++) {
+                        uint8_t rowBuf[4096];
+                        for (NSUInteger x = 0; x < rowBytes; x += sizeof(rowBuf)) {
+                            const uint32_t n = (uint32_t)std::min<NSUInteger>(rowBytes - x, sizeof(rowBuf));
+                            nx_tile4_copy_tiled_to_linear(rowBuf, n, src, (uint32_t)sourceSpan.pitch,
+                                                          sourceSpan.originXByte + (uint32_t)x,
+                                                          sourceSpan.originY + (uint32_t)r, n, 1);
+                            nx_tile4_copy_linear_to_tiled(dst, (uint32_t)destinationSpan.pitch, rowBuf, n,
+                                                          destinationSpan.originXByte + (uint32_t)x,
+                                                          destinationSpan.originY + (uint32_t)r, n, 1);
+                        }
+                    }
+                }
+            }
+            return;
+        }
         const bool sameTexture = sourceSpan.texture &&
             (sourceSpan.texture == destinationSpan.texture ||
              (destinationSpan.texture && sourceSpan.texture->_surface && destinationSpan.texture->_surface &&
@@ -281,6 +345,7 @@ destinationBytesPerImage:(NSUInteger)imagePitch
         _error = nx_make_error(@"NativeXe: generateMipmaps requires a mipmapped 8-bit unorm color texture");
         return;
     }
+    [self nx_recordWrittenTexture:t];
     [self nx_recordOperation:^{
         for (NSUInteger level = 1; level < t->_mipmapLevels; level++) {
             const nx_cmd_texture_level &src = t->_levels[level - 1];

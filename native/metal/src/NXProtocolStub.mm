@@ -77,6 +77,7 @@ extern "C" BOOL nx_install_protocol_stub(Class cls, Protocol *proto, SEL sel)
     if (!class_addMethod(cls, sel, imp, d.types))
         return NO;
     nx_log_msg("protocol stub installed: -[%s %s]", class_getName(cls), sel_getName(sel));
+    nx_oslog_msg("protocol stub installed: -[%s %s]", class_getName(cls), sel_getName(sel));
     return YES;
 }
 

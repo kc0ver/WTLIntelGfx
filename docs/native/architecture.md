@@ -139,6 +139,7 @@ int        nx_submit_exec(nx_device *d, const nx_submit *s, char *err, size_t er
 ## 5. 显示与呈现（present）
 
 - 复用上游上屏链：`XeGfxIntelFB` / `NMIntelFB`（framebuffer）+ `XeGfxAGDC`（给 WindowServer 的 display pipe）。
+- 在 `8086:7D51` 上，`XeGfxIntelFB` 将固件配置的 Pipe A 总行列、有效区、同步信号和实测刷新率发布为 `NVRMTiming`。`XeGfxAGDC` 用该属性回答 K5 link 和 plane-scaler 查询。缺少有效属性时返回 `kIOReturnNotFound`。
 - 上游在 Arrow Lake-H（7D51）上已经能跑桌面，但帧是**拷贝**上屏（issue #14）；M2 先沿用拷贝路径，flip 之后再说。
 - WindowServer 合成走 `native/metal` 的 `NXDevice`；`NXTexture` 在 `IOSurface` 之上建立（`newTextureWithDescriptor:iosurface:plane:`）。
 

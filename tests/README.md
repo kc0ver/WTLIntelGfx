@@ -66,8 +66,9 @@ M2 尚未完成的验收项：WindowServer 上屏可见（需重启 WindowServer
 | `m3_mipmap` | 8×8 BGRA8 4 级 mip 纹理：逐级上传/回读、`generateMipmapsForTexture:`、多级 blit 复制、txl 显式级采样、LOD 0.5 三线性混合、LOD 钳制、无 mip 过滤 sampler、`get_num_mip_levels()`；级数超限/非 mip 纹理 generateMipmaps/越界级复制应报错 | **离屏 PASS（2026-12-22，0x7D51 真机）**：连续 3 次 `cpu 0 wrong, generate 0 wrong, gpu 0 wrong, 0 failures` |
 | `m3_async_submit` | 命令缓冲异步提交、handler 状态、提交顺序、错误后恢复，以及 CoreDisplay SPI 返回后的计算结果回读和错误返回 | **离屏 PASS（2026-12-23，0x7D51 真机）**：含新增 SPI 场景，连续 3 次 `PASS (0 failures)` |
 | `m3_submit_state` | 进程内验证 `waitUntilScheduled` 在 encoder 执行前返回，以及 CoreDisplay SPI 的成功与失败状态 | 无需 NMXAccel，输出 `m3_submit_state: PASS` |
-| `m3_quartzcore` | 用系统 CARenderer 离屏合成红色背景和带圆角的绿色子层，回读背景和中心 | **未通过（0x7D51）**：`PBGRAXb_Xgc` 已编译成功，离屏提交出现 i915 GPU HANG，像素回读错误 |
-| `m3_desktop` | WindowServer 桌面走原生路径合成 | **未完成**。01:12 上屏试验完成 49 次面板拷贝，用户观察到花屏，QuartzCore 的 `PBGRAXb_Xgc` 管线编译失败导致 WindowServer 退出 |
+| `m3_urb_transition` | 交替绘制 2/6 个 varying 的顶点着色器，跨 command buffer 验证 URB 容量分配 | **离屏 PASS（2026-12-23，0x7D51 真机）**：连续 4 帧 `status=4`、中心像素 `0xff00ff00` |
+| `m3_quartzcore` | 用系统 CARenderer 离屏合成 sRGB 红色背景和带圆角的绿色子层，回读角落和中心 | **离屏 PASS（2026-12-23，0x7D51 真机）**：连续 3 次 `corner=0xffff0000 center=0xff00ff00`，与 QuartzCore `renderInContext:` 参考一致 |
+| `m3_desktop` | WindowServer 桌面走原生路径合成 | **画面通过，性能与稳定性待收尾（2026-12-24 `m3-fix20`）**：修复 `3DSTATE_CLIP.NonPerspectiveBarycentricEnable` 后，WindowServer（`pid=10633`）加速正常、液态玻璃正常、无 8×8 色块、`vbl_hit=488 vbl_miss=0`、`flips=0`。剩余：帧率约 1–3 fps（WS 98.2% CPU）与 `GEM_USERPTR` 长跑 panic（fix19 ~39.6 分钟） |
 
 离屏绘制用例通过进程内插件加载，需已有 `NMXAccel` 与 `/dev/dri/renderD128`。
 `m1_compile_air` 指定函数名时也可从系统 metallib 单独编译片段着色器，该命令可在未加载加速器时运行。

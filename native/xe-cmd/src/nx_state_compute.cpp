@@ -121,13 +121,13 @@ int emit_state_base_address(nx_cmd_buf *c, const nx_cmd_compute *s)
 
     sba.SurfaceStateBaseAddressModifyEnable = true;
     sba.SurfaceStateMOCS = mocs;
-    sba.SurfaceStateBaseAddress = 0;
+    sba.SurfaceStateBaseAddress = s->state_addr;
 
     sba.DynamicStateBaseAddressModifyEnable = true;
     sba.DynamicStateMOCS = mocs;
-    sba.DynamicStateBaseAddress = 0;
+    sba.DynamicStateBaseAddress = s->state_addr;
     sba.DynamicStateBufferSizeModifyEnable = true;
-    sba.DynamicStateBufferSize = 1;
+    sba.DynamicStateBufferSize = s->state_addr ? (NX_CMD_STATE_MEM_SIZE / 4096) : 1;
 
     sba.IndirectObjectBaseAddressModifyEnable = true;
     sba.IndirectObjectMOCS = mocs;
@@ -154,6 +154,32 @@ int emit_state_base_address(nx_cmd_buf *c, const nx_cmd_compute *s)
     uint32_t dwords[GFX125_STATE_BASE_ADDRESS_length] = {};
     GFX125_STATE_BASE_ADDRESS_pack(nullptr, dwords, &sba);
     return nx_cmd_emit_array(c, dwords, GFX125_STATE_BASE_ADDRESS_length);
+}
+
+int emit_state_invalidate(nx_cmd_buf *c)
+{
+    struct GFX125_PIPE_CONTROL pc = { GFX125_PIPE_CONTROL_header };
+    pc.CommandStreamerStallEnable = true;
+    pc.StateCacheInvalidationEnable = true;
+    pc.ConstantCacheInvalidationEnable = true;
+    pc.TextureCacheInvalidationEnable = true;
+    pc.PostSyncOperation = NoWrite;
+    uint32_t dwords[GFX125_PIPE_CONTROL_length] = {};
+    GFX125_PIPE_CONTROL_pack(nullptr, dwords, &pc);
+    return nx_cmd_emit_array(c, dwords, GFX125_PIPE_CONTROL_length);
+}
+
+int emit_binding_table_pool_alloc(nx_cmd_buf *c, const nx_cmd_compute *s)
+{
+    struct GFX125_3DSTATE_BINDING_TABLE_POOL_ALLOC btpa = {
+        GFX125_3DSTATE_BINDING_TABLE_POOL_ALLOC_header
+    };
+    btpa.MOCS = s->mocs ? s->mocs : 1;
+    btpa.BindingTablePoolBaseAddress = s->state_addr;
+    btpa.BindingTablePoolBufferSize = NX_CMD_STATE_MEM_SIZE / 4096;
+    uint32_t dwords[GFX125_3DSTATE_BINDING_TABLE_POOL_ALLOC_length] = {};
+    GFX125_3DSTATE_BINDING_TABLE_POOL_ALLOC_pack(nullptr, dwords, &btpa);
+    return nx_cmd_emit_array(c, dwords, GFX125_3DSTATE_BINDING_TABLE_POOL_ALLOC_length);
 }
 
 int emit_cfe_state(nx_cmd_buf *c, const nx_cmd_compute *s)
@@ -205,12 +231,36 @@ int emit_compute_walker(nx_cmd_buf *c, const nx_cmd_compute *s)
     /* 代码 BO 起始地址即 InstructionBaseAddress（KernelStartPointer 相对值 0）。
      * 如果以后 shader heap 里有非零偏移，改这里即可。 */
     w.body.InterfaceDescriptor.KernelStartPointer = 0;
-    w.body.InterfaceDescriptor.SamplerCount = Nosamplersused;
-    w.body.InterfaceDescriptor.BindingTableEntryCount = 0;
+    if (s->state_addr) {
+        w.body.InterfaceDescriptor.SamplerCount =
+            s->sampler_slots == 0 ? Nosamplersused :
+            s->sampler_slots <= 4 ? Between1and4samplersused :
+            s->sampler_slots <= 8 ? Between5and8samplersused :
+            s->sampler_slots <= 12 ? Between9and12samplersused :
+                                     Between13and16samplersused;
+        w.body.InterfaceDescriptor.SamplerStatePointer = NX_CMD_OFF_SAMPLERS;
+        w.body.InterfaceDescriptor.BindingTableEntryCount = s->binding_entries;
+        w.body.InterfaceDescriptor.BindingTablePointer = NX_CMD_OFF_BIND_TABLE;
+    } else {
+        w.body.InterfaceDescriptor.SamplerCount = Nosamplersused;
+        w.body.InterfaceDescriptor.BindingTableEntryCount = 0;
+    }
     w.body.InterfaceDescriptor.NumberofThreadsinGPGPUThreadGroup = s->threads;
-    w.body.InterfaceDescriptor.SharedLocalMemorySize = Encodes0K;
+    uint32_t slm_enc = Encodes0K;
+    if (s->slm_bytes > 0) {
+        if (s->slm_bytes <= 1024u) slm_enc = Encodes1K;
+        else if (s->slm_bytes <= 2048u) slm_enc = Encodes2K;
+        else if (s->slm_bytes <= 4096u) slm_enc = Encodes4K;
+        else if (s->slm_bytes <= 8192u) slm_enc = Encodes8K;
+        else if (s->slm_bytes <= 16384u) slm_enc = Encodes16K;
+        else if (s->slm_bytes <= 32768u) slm_enc = Encodes32K;
+        else slm_enc = Encodes64K;
+    }
+    w.body.InterfaceDescriptor.SharedLocalMemorySize = slm_enc;
     w.body.InterfaceDescriptor.BarrierEnable = false;
-    w.body.InterfaceDescriptor.NumberOfBarriers = BARRIER_SIZE_NONE;
+    w.body.InterfaceDescriptor.NumberOfBarriers =
+        s->uses_barrier ? BARRIER_SIZE_B1 : BARRIER_SIZE_NONE;
+    w.body.InterfaceDescriptor.PreferredSLMAllocationSize = 0;
     w.body.InterfaceDescriptor.RoundingMode = RTNE;
 
     w.body.PostSync.MOCS = s->mocs ? s->mocs : 1;
@@ -235,16 +285,33 @@ extern "C" int nx_cmd_emit_compute(nx_cmd_buf *c, const nx_cmd_compute *s)
     if (!s->max_threads || !s->num_groups[0] || !s->num_groups[1] || !s->num_groups[2])
         return -EINVAL;
 
+    nx_cmd_compute st = *s;
+    if (st.state_map && st.state_addr) {
+        unsigned entries = 0, slots = 0;
+        uint32_t mocs = 0;
+        const int fr = nx_cmd_compute_fill_state(
+            st.pci_device, st.state_map, st.state_addr, st.textures, st.texture_bti,
+            st.samplers, &entries, &slots, &mocs);
+        if (fr)
+            return fr;
+        st.binding_entries = entries;
+        st.sampler_slots = slots;
+        if (mocs)
+            st.mocs = mocs;
+    }
+
     /* ANV 在切 GPGPU 前先在默认（3D）pipeline 下落 SBA；SBA 前带 stalling
      * PIPE_CONTROL（HDC + RT flush）满足状态基址切换要求。 */
     int ret = emit_pipe_control(c, true);
-    if (!ret) ret = emit_state_base_address(c, s);
+    if (!ret) ret = emit_state_base_address(c, &st);
+    if (!ret && st.state_addr) ret = emit_state_invalidate(c);
+    if (!ret && st.state_addr) ret = emit_binding_table_pool_alloc(c, &st);
     /* ANV 冷上下文顺序：pre-SBA flush -> SBA -> pre-PIPELINE_SELECT flush ->
      * PIPELINE_SELECT；SBA 与 PIPELINE_SELECT 各自满足前面的 flush 约束。 */
     if (!ret) ret = emit_pipe_control(c, true);
     if (!ret) ret = emit_pipeline_select_gpgpu(c);
-    if (!ret) ret = emit_cfe_state(c, s);
-    if (!ret) ret = emit_compute_walker(c, s);
+    if (!ret) ret = emit_cfe_state(c, &st);
+    if (!ret) ret = emit_compute_walker(c, &st);
     if (!ret) ret = emit_pipe_control(c, false);
     return ret;
 }

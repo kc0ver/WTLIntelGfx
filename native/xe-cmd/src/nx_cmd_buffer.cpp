@@ -45,6 +45,12 @@ extern "C" void nx_cmd_destroy(nx_cmd_buf *c)
     free(c);
 }
 
+extern "C" void nx_cmd_reset(nx_cmd_buf *c)
+{
+    if (c)
+        c->len = 0;
+}
+
 extern "C" size_t nx_cmd_len(const nx_cmd_buf *c)
 {
     return c ? c->len : 0;

@@ -9,7 +9,7 @@ echo "plugin: $PLUGIN"
 
 tests=(m3_tex_draw m3_blit_constants m3_indexed_blend m3_depth_stencil m3_texture_sampler
        m3_fence_multiencoder m3_onscreen_compat m3_mipmap m3_async_submit m3_submit_state
-       m3_quartzcore)
+       m3_urb_transition m3_quartzcore)
 for test in "${tests[@]}"; do
   frameworks=(-framework Foundation -framework Metal -framework IOKit)
   if [[ "$test" == m3_quartzcore ]]; then

@@ -164,7 +164,8 @@ int main(void)
         [enc setFragmentTexture:texA atIndex:0];
         [enc setFragmentSamplerState:nearestEdge atIndex:0];
         [enc setFragmentTexture:texB atIndex:2];
-        [enc setFragmentSamplerState:nearestRepeat atIndex:3];
+        // The sparse sampler must return its white border instead of a texel from the blue texture.
+        [enc setFragmentSamplerState:nearestWhite atIndex:3];
         [enc setFragmentBytes:weights length:sizeof(weights) atIndex:5];
         [enc drawPrimitives:MTLPrimitiveTypeTriangle vertexStart:0 vertexCount:3];
         [enc endEncoding];
@@ -181,7 +182,7 @@ int main(void)
               fromRegion:MTLRegionMake2D(0, 0, W, H) mipmapLevel:0];
         for (unsigned y = 0; y < H; y++) {
             for (unsigned x = 0; x < W; x++) {
-                const uint8_t expected[4] = { 128, 0, 128, 255 };
+                const uint8_t expected[4] = { 255, 128, 128, 255 };
                 for (unsigned c = 0; c < 4; c++) {
                     int d = (int)pixels[y][x][c] - (int)expected[c];
                     if (d < -1 || d > 1) wrong++;

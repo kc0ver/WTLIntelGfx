@@ -7,6 +7,8 @@
 
 #include "nx_compile.h"
 
+#define NX_MAX_COMPUTE_TEXTURES 32 /* compute 状态内存里的 sampled surface/BTI 上限 */
+
 #ifdef __cplusplus
 extern "C" {
 #endif
@@ -16,6 +18,7 @@ typedef struct nx_cmd_buf nx_cmd_buf;
 
 nx_cmd_buf *nx_cmd_create(size_t initial_dwords);
 void nx_cmd_destroy(nx_cmd_buf *c);
+void nx_cmd_reset(nx_cmd_buf *c);
 
 size_t nx_cmd_len(const nx_cmd_buf *c);          /* 当前 dword 数 */
 const uint32_t *nx_cmd_data(const nx_cmd_buf *c);
@@ -26,31 +29,6 @@ int nx_cmd_emit_array(nx_cmd_buf *c, const uint32_t *dw, size_t n);
 /* Intel MI 命令。3DSTATE_* / MEDIA_* 等由 src/nx_state_*.cpp 用 genxml 打包后 emit。 */
 int nx_cmd_noop(nx_cmd_buf *c, unsigned count);
 int nx_cmd_batch_end(nx_cmd_buf *c);             /* MI_BATCH_BUFFER_END = 0x05000000 */
-
-/* Xe-LPG（GFX 12.7 / 0x7D51）compute 提交描述。
- * 字段来自 nx_compile 的 nx_shader_bin + 提交侧 BO 地址/调度配置。 */
-typedef struct nx_cmd_compute {
-    uint64_t code_addr;        /* shader code BO 的 GPU VA（64KB 对齐） */
-    size_t code_size;          /* code BO 大小，字节 */
-    uint32_t simd;             /* 8 / 16 / 32（写入 SIMDSize/MessageSIMD） */
-    uint32_t threads;          /* NumberofThreadsinGPGPUThreadGroup（dispatch.threads） */
-    uint32_t right_mask;       /* COMPUTE_WALKER.ExecutionMask */
-    uint32_t local_size[3];    /* LocalX/Y/ZMaximum = size - 1 */
-    uint32_t num_groups[3];    /* ThreadGroupIDX/Y/ZDimension */
-    uint32_t max_threads;      /* CFE_STATE.MaximumNumberofThreads */
-    uint32_t generate_local_id;/* EmitLocal 位图（bit0 X / bit1 Y / bit2 Z） */
-    uint32_t walk_order;       /* WalkOrder */
-    uint32_t inline_data[8];   /* COMPUTE_WALKER_BODY.InlineData[0..7] */
-    uint32_t inline_dwords;    /* 实际 inline dword 数（0..8） */
-    uint32_t mocs;             /* isl_mocs 给出的非零 MOCS */
-} nx_cmd_compute;
-
-/* 追加完整 compute 状态包：
- *   PIPE_CONTROL(pre-flush) -> STATE_BASE_ADDRESS ->
- *   PIPELINE_SELECT(GPGPU) -> CFE_STATE -> COMPUTE_WALKER ->
- *   PIPE_CONTROL(post-flush)。
- * 成功返回 0；失败返回负 errno。 */
-int nx_cmd_emit_compute(nx_cmd_buf *c, const nx_cmd_compute *s);
 
 /* ---- M2/M3：3D render pass（单 color attachment、linear、1x MSAA；支持顶点/索引/混合/常量/
  * 多纹理与采样器/深度与模板附件）---- */
@@ -78,6 +56,15 @@ int nx_cmd_emit_compute(nx_cmd_buf *c, const nx_cmd_compute *s);
 #define NX_CMD_FMT_R32_UINT 21u
 #define NX_CMD_FMT_RG32_FLOAT 22u
 #define NX_CMD_FMT_RGBA32_FLOAT 23u
+#define NX_CMD_FMT_A8_UNORM 24u        /* ISL_FORMAT_A8_UNORM（WindowServer 遮罩图） */
+#define NX_CMD_FMT_RGBA16_UNORM 25u    /* ISL_FORMAT_R16G16B16A16_UNORM（CA 模糊中间层） */
+
+/* 图元拓扑（值与 Xe 3D_Prim_Topo_Type 对齐；0 表示默认三角形列表）。 */
+#define NX_CMD_TOPO_POINT_LIST 1u
+#define NX_CMD_TOPO_LINE_LIST 2u
+#define NX_CMD_TOPO_LINE_STRIP 3u
+#define NX_CMD_TOPO_TRI_LIST 4u
+#define NX_CMD_TOPO_TRI_STRIP 5u
 
 /* 深度/模板附件格式（Tile4，1x MSAA）。 */
 typedef enum nx_cmd_depth_format {
@@ -155,10 +142,17 @@ int nx_cmd_depth_surface_size(uint32_t pci_device, uint32_t format,
 /* GPU 可见的状态内存（surface state、dynamic state、绑定表）由调用方提供：
  * 一块 16KB、页对齐、WC 映射的 BO；map 与 gpu_addr 指向同一块内存。 */
 #define NX_CMD_STATE_MEM_SIZE 65536
+#define NX_CMD_RENDER_SLICE_STRIDE 8192u  /* 3D render 共享状态池内每 draw 切片步长（> kOffScratch=0x1A00，4KB 对齐，2 MiB 可容 256 笔） */
 typedef struct nx_cmd_state_mem {
     void *map;
     uint64_t gpu_addr;
     uint32_t pci_device;    /* 0x7D51（Arc 130T，供 intel_device_info / ISL） */
+    uint32_t urb_size_kb;   /* 每个 slice 的实际 URB 容量，取自 GuC HWCONFIG */
+    uint64_t pool_gpu_addr; /* 非 0 = 共享状态池基址（4KB 对齐）；0 = 单 slice 模式（兼容旧调用方） */
+    uint32_t pool_size;     /* 共享状态池总字节数（4KB 对齐，<= 2 MiB） */
+    uint32_t pool_offset;   /* 本 slice 在共享状态池中的偏移（4KB 对齐） */
+    uint64_t instr_base;    /* 非 0 = 调用方指定的 InstructionBaseAddress（4KB 对齐，覆盖本批全部 shader） */
+    uint32_t instr_pages;   /* instr_base 对应的 4KB 页数 */
 } nx_cmd_state_mem;
 
 typedef struct nx_cmd_render_target {
@@ -174,6 +168,7 @@ typedef struct nx_cmd_render_target {
     uint64_t offset;        /* texture byte offset within a linear buffer BO */
     uint64_t buffer_size;   /* backing BO bytes when using a buffer view */
     uint32_t volume_depth;  /* nonzero for a 3D sampling surface */
+    uint32_t tiled;         /* 1 = ISL Tile4 2D 单级布局；0 = linear */
 } nx_cmd_render_target;
 
 /* 线性 2D 纹理（含 mip 链）的 ISL 布局。offset/pitch 都是字节；
@@ -195,6 +190,10 @@ int nx_cmd_texture_layout(uint32_t pci_device, uint32_t format,
 int nx_cmd_volume_layout(uint32_t pci_device, uint32_t format,
                          uint32_t width, uint32_t height, uint32_t depth,
                          size_t *total_size, uint32_t *pitch, size_t *slice_pitch);
+/* 查询单级 2D Tile4 纹理/RT 的 ISL 布局（大小与行距）。 */
+int nx_cmd_tile4_layout(uint32_t pci_device, uint32_t format,
+                        uint32_t width, uint32_t height,
+                        size_t *total_size, uint32_t *pitch);
 
 typedef struct nx_cmd_pipeline_3d {
     uint64_t vs_addr;       /* VS code BO GPU VA */
@@ -265,6 +264,55 @@ typedef struct nx_cmd_sampler {
     float lod_bias;
 } nx_cmd_sampler;
 
+/* Xe-LPG（GFX 12.7 / 0x7D51）compute 提交描述。
+ * 字段来自 nx_compile 的 nx_shader_bin + 提交侧 BO 地址/调度配置。 */
+typedef struct nx_cmd_compute {
+    uint64_t code_addr;        /* shader code BO 的 GPU VA（64KB 对齐） */
+    size_t code_size;          /* code BO 大小，字节 */
+    uint32_t simd;             /* 8 / 16 / 32（写入 SIMDSize/MessageSIMD） */
+    uint32_t threads;          /* NumberofThreadsinGPGPUThreadGroup（dispatch.threads） */
+    uint32_t right_mask;       /* COMPUTE_WALKER.ExecutionMask */
+    uint32_t local_size[3];    /* LocalX/Y/ZMaximum = size - 1 */
+    uint32_t num_groups[3];    /* ThreadGroupIDX/Y/ZDimension */
+    uint32_t max_threads;      /* CFE_STATE.MaximumNumberofThreads */
+    uint32_t generate_local_id;/* EmitLocal 位图（bit0 X / bit1 Y / bit2 Z） */
+    uint32_t walk_order;       /* WalkOrder */
+    uint32_t inline_data[8];   /* COMPUTE_WALKER_BODY.InlineData[0..7] */
+    uint32_t inline_dwords;    /* 实际 inline dword 数（0..8） */
+    uint32_t mocs;             /* isl_mocs 给出的非零 MOCS */
+    uint32_t slm_bytes;        /* 线程组共享内存字节数（0..65536） */
+    uint32_t uses_barrier;     /* 非 0 = 启用工作组 barrier（NumberOfBarriers = BARRIER_SIZE_B1） */
+
+    /* 纹理/采样器绑定（MPS/SkyLight 计算内核）。state_map/state_addr 非空时由
+     * nx_cmd_emit_compute 填写 RENDER_SURFACE_STATE + 绑定表 + SAMPLER_STATE。 */
+    uint8_t *state_map;        /* state BO CPU 映射（NX_CMD_STATE_MEM_SIZE 字节） */
+    uint64_t state_addr;       /* state BO GPU VA（页对齐） */
+    uint32_t pci_device;       /* 0x7D51 */
+    const nx_cmd_render_target *textures; /* NX_MAX_COMPUTE_TEXTURES 项，按 Metal texture slot */
+    const uint8_t *texture_bti;           /* NX_MAX_COMPUTE_TEXTURES 项，0 = 未使用 */
+    const nx_cmd_sampler *samplers;       /* NX_MAX_RENDER_SAMPLERS 项 */
+    uint32_t binding_entries;  /* 输出：绑定表项数 */
+    uint32_t sampler_slots;    /* 输出：采样器槽数 */
+} nx_cmd_compute;
+
+/* 生成 compute 用的状态内存（surface states + binding table + samplers）。 */
+int nx_cmd_compute_fill_state(uint32_t pci_device, void *state_map, uint64_t state_addr,
+                              const nx_cmd_render_target *textures, const uint8_t *texture_bti,
+                              const nx_cmd_sampler *samplers, unsigned *binding_entries,
+                              unsigned *sampler_slots, uint32_t *mocs);
+
+#define NX_CMD_OFF_TEXTURES 0x0200u
+#define NX_CMD_OFF_SAMPLERS 0x0a00u
+#define NX_CMD_OFF_BIND_TABLE 0x1800u
+
+/* 追加完整 compute 状态包：
+ *   PIPE_CONTROL(pre-flush) -> STATE_BASE_ADDRESS ->
+ *   PIPELINE_SELECT(GPGPU) -> CFE_STATE -> COMPUTE_WALKER ->
+ *   PIPE_CONTROL(post-flush)。
+ * 成功返回 0；失败返回负 errno。 */
+int nx_cmd_emit_compute(nx_cmd_buf *c, const nx_cmd_compute *s);
+
+
 typedef enum nx_cmd_blend_factor {
     NX_BLEND_ZERO, NX_BLEND_ONE,
     NX_BLEND_SRC_COLOR, NX_BLEND_INV_SRC_COLOR,
@@ -296,6 +344,11 @@ typedef struct nx_cmd_index_buffer {
     int32_t base_vertex;
 } nx_cmd_index_buffer;
 
+#define NX_CMD_DRAW_NO_FABRIC_FLUSH    (1u << 0) /* 批内非末尾 draw：跳过 DC/Tile/LLC/L3Fabric flush，由 nx_cmd_render_end 统一发 */
+#define NX_CMD_DRAW_NO_PIPELINE_SELECT (1u << 1) /* 批内非首笔 draw：跳过重复的 PIPELINE_SELECT(3D) 与 L3ALLOC */
+#define NX_CMD_DRAW_SKIP_SBA_BTPA      (1u << 2) /* 批内共享状态池且指令基址未变：跳过 STATE_BASE_ADDRESS / BINDING_TABLE_POOL_ALLOC 及前后 stall */
+#define NX_CMD_DRAW_NO_END_STALL       (1u << 3) /* 批内下一笔不采样本 draw 目标：跳过尾部 RT/HDC/Depth/Untyped stall */
+
 typedef struct nx_cmd_draw_3d {
     const nx_cmd_state_mem *state;
     nx_cmd_render_target rt;
@@ -309,6 +362,7 @@ typedef struct nx_cmd_draw_3d {
     uint32_t flip_y;                /* 1 = Metal NDC（+Y 向上）：viewport m11 取负 */
     uint32_t have_scissor;          /* 1 = 使用下面的 scissor 矩形，否则 scissor = viewport */
     uint32_t scissor_x, scissor_y, scissor_width, scissor_height;
+    uint32_t batch_flags;           /* NX_CMD_DRAW_* 位掩码；0 = 完整独立 draw */
     nx_cmd_vertex_buffer vertex_buffer;
     nx_cmd_vertex_attribute attributes[NX_CMD_MAX_VERTEX_ATTRIBUTES]; /* packed VS inputs */
     nx_cmd_render_target sampled_textures[NX_MAX_RENDER_TEXTURES]; /* indexed by Metal texture slot */
@@ -330,6 +384,9 @@ typedef struct nx_cmd_draw_3d {
  * 同时把 surface state / dynamic state / 绑定表写进 state->map。
  * 成功返回 0；失败返回负 -errno。 */
 int nx_cmd_render_draw(nx_cmd_buf *c, const nx_cmd_draw_3d *d);
+
+/* 在合并的 render batch 内两个 encoder 之间插轻量 RT/depth/HDC/untyped + texture cache 失效 barrier。 */
+int nx_cmd_render_barrier(nx_cmd_buf *c);
 
 /* 结束 render pass 的收尾刷新（当前 nx_cmd_render_draw 已在每次 draw 末尾发过，
  * 留作 M3 多 draw 后只发一次 flush 的入口）。 */

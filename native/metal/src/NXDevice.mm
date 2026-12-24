@@ -3,6 +3,8 @@
 
 #import "NXMetal.h"
 
+#include "air_to_nir/air_to_nir_cabi.h"
+
 #import <IOKit/IOKitLib.h>
 #import <os/log.h>
 #include <objc/message.h>
@@ -171,19 +173,186 @@ static bool nx_process_allowed(const char *me)
         nx_log_msg("initWithAcceleratorPort: backend open failed: %s", err);
         return nil;
     }
-    nx_log_msg("device ready: Intel Arc 130T (NativeXe), chipset 0x%04x", 0x7d51);
+    _urbSizeKb = nx_device_urb_size_kb(_dev);
+    nx_log_msg("device ready: Intel Arc 130T (NativeXe), chipset 0x%04x, URB %u KiB",
+               0x7d51, _urbSizeKb);
     _execQueue = dispatch_queue_create("org.nativexe.exec", DISPATCH_QUEUE_SERIAL);
+    _waitQueue = dispatch_queue_create("org.nativexe.wait", DISPATCH_QUEUE_SERIAL);
+    for (uint32_t s = 0; s < NX_RENDER_SCRATCH_SLOTS; s++)
+        _renderSlotFree[s] = dispatch_semaphore_create(1);
+    _rtSurfCacheLock = OS_UNFAIR_LOCK_INIT;
     // Metal validates descriptors against the inherited limit table.
     if ([MTLIOAccelDevice instancesRespondToSelector:@selector(initLimits)])
         [super initLimits];
     return self;
 }
 
+- (void)nx_drainWaitQueue
+{
+    if (_waitQueue)
+        dispatch_sync(_waitQueue, ^{});
+}
+
 - (void)dealloc
 {
+    if (_execQueue)
+        dispatch_sync(_execQueue, ^{});
+    if (_waitQueue)
+        dispatch_sync(_waitQueue, ^{});
+    _copyPipeline = nil;
+    _snapshotCache = nil;
+    NSMutableArray *oldSurf = nil;
+    os_unfair_lock_lock(&_rtSurfCacheLock);
+    oldSurf = _rtSurfCache;
+    _rtSurfCache = nil;
+    _rtSurfCacheBytes = 0;
+    os_unfair_lock_unlock(&_rtSurfCacheLock);
+    oldSurf = nil;
+    for (uint32_t s = 0; s < NX_RENDER_SCRATCH_SLOTS; s++) {
+        if (_renderCmdBuf[s]) {
+            nx_cmd_destroy(_renderCmdBuf[s]);
+            _renderCmdBuf[s] = NULL;
+        }
+        if (_renderBatchBO[s] && _dev) {
+            nx_bo_free(_dev, _renderBatchBO[s]);
+            _renderBatchBO[s] = NULL;
+        }
+        if (_renderStateBO[s] && _dev) {
+            nx_bo_free(_dev, _renderStateBO[s]);
+            _renderStateBO[s] = NULL;
+            _renderStateMap[s] = NULL;
+        }
+    }
     if (_dev)
         nx_device_close(_dev);
     _dev = NULL;
+}
+
+- (NXTexture *)nx_snapshotTextureForFormat:(MTLPixelFormat)fmt
+                                     width:(NSUInteger)width
+                                    height:(NSUInteger)height
+                                    levels:(NSUInteger)levels
+{
+    if (!_snapshotCache)
+        _snapshotCache = [NSMutableArray new];
+    for (NSUInteger i = 0; i < _snapshotCache.count; i++) {
+        NXTexture *t = _snapshotCache[i];
+        if (t->_pixelFormat == fmt && t->_width == width && t->_height == height &&
+            t.mipmapLevelCount == levels) {
+            if (i > 0) {
+                [_snapshotCache removeObjectAtIndex:i];
+                [_snapshotCache insertObject:t atIndex:0];
+            }
+            return t;
+        }
+    }
+    MTLTextureDescriptor *desc = nil;
+    if (levels > 1) {
+        desc = [[MTLTextureDescriptor alloc] init];
+        desc.textureType = MTLTextureType2D;
+        desc.pixelFormat = fmt;
+        desc.width = width;
+        desc.height = height;
+        desc.depth = 1;
+        desc.mipmapLevelCount = levels;
+        desc.sampleCount = 1;
+        desc.arrayLength = 1;
+        desc.usage = MTLTextureUsageShaderRead | MTLTextureUsageRenderTarget;
+        desc.storageMode = MTLStorageModeShared;
+    } else {
+        desc = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:fmt
+                                                                  width:width
+                                                                 height:height
+                                                              mipmapped:NO];
+        desc.usage = MTLTextureUsageShaderRead | MTLTextureUsageRenderTarget;
+        if (fmt != MTLPixelFormatRG16Uint)
+            desc.storageMode = MTLStorageModePrivate;
+    }
+    NXTexture *t = [[NXTexture alloc] initWithDevice:self descriptor:desc zeroFill:NO];
+    if (!t)
+        return nil;
+    if (_snapshotCache.count >= 32)
+        [_snapshotCache removeLastObject];
+    [_snapshotCache insertObject:t atIndex:0];
+    return t;
+}
+
+- (BOOL)nx_ensureRenderScratchSlot:(uint32_t)slot batchBytes:(size_t)batchBytes error:(NSError **)err
+{
+    if (slot >= NX_RENDER_SCRATCH_SLOTS) {
+        nx_fail(err, @"NativeXe: invalid render scratch slot");
+        return NO;
+    }
+    char berr[256] = {};
+    if (!_renderStateBO[slot]) {
+        _renderStateBO[slot] = nx_bo_alloc(_dev, (size_t)NX_RENDER_STATE_SLICES * NX_CMD_RENDER_SLICE_STRIDE,
+                                           berr, sizeof(berr));
+        if (!_renderStateBO[slot]) {
+            nx_fail(err, [NSString stringWithFormat:@"NativeXe: state pool BO alloc: %s", berr]);
+            return NO;
+        }
+        _renderStateMap[slot] = nx_bo_map(_renderStateBO[slot]);
+        if (!_renderStateMap[slot]) {
+            nx_bo_free(_dev, _renderStateBO[slot]);
+            _renderStateBO[slot] = NULL;
+            nx_fail(err, @"NativeXe: state pool BO map failed");
+            return NO;
+        }
+    }
+    const size_t wantBatch = batchBytes > (128u << 10) ? ((batchBytes + 4095u) & ~(size_t)4095u) : (128u << 10);
+    if (!_renderBatchBO[slot] || nx_bo_size(_renderBatchBO[slot]) < wantBatch) {
+        nx_bo *nb = nx_bo_alloc(_dev, wantBatch, berr, sizeof(berr));
+        if (!nb) {
+            nx_fail(err, [NSString stringWithFormat:@"NativeXe: batch pool BO alloc: %s", berr]);
+            return NO;
+        }
+        if (!nx_bo_map(nb)) {
+            nx_bo_free(_dev, nb);
+            nx_fail(err, @"NativeXe: batch pool BO map failed");
+            return NO;
+        }
+        if (_renderBatchBO[slot])
+            nx_bo_free(_dev, _renderBatchBO[slot]);
+        _renderBatchBO[slot] = nb;
+    }
+    return YES;
+}
+
+- (NXRenderPipelineState *)nx_copyPipelineWithError:(NSError **)err
+{
+    if (_copyPipeline)
+        return _copyPipeline;
+    static NSString *const kCopySrc =
+        @"#include <metal_stdlib>\n"
+         "using namespace metal;\n"
+         "struct NxCopyOut { float4 pos [[position]]; };\n"
+         "vertex NxCopyOut nx_copy_vs(uint vid [[vertex_id]]) {\n"
+         "    float2 p = float2((vid == 1) ? 3.0 : -1.0, (vid == 2) ? 3.0 : -1.0);\n"
+         "    NxCopyOut o; o.pos = float4(p, 0.0, 1.0); return o;\n"
+         "}\n"
+         "fragment float4 nx_copy_fs(NxCopyOut in [[stage_in]], texture2d<float> t [[texture(0)]]) {\n"
+         "    return t.read(uint2(in.pos.xy));\n"
+         "}\n";
+    NSError *e = nil;
+    id<MTLLibrary> lib = [self newLibraryWithSource:kCopySrc options:nil error:&e];
+    if (!lib)
+        return nx_fail(err, [NSString stringWithFormat:@"NativeXe: copy shader compile failed: %@",
+                             e ? e.localizedDescription : @"?"]);
+    id<MTLFunction> vf = [lib newFunctionWithName:@"nx_copy_vs"];
+    id<MTLFunction> ff = [lib newFunctionWithName:@"nx_copy_fs"];
+    if (![vf isKindOfClass:[NXFunction class]] || ![ff isKindOfClass:[NXFunction class]])
+        return nx_fail(err, @"NativeXe: copy library missing entry points");
+    MTLRenderPipelineDescriptor *desc = [MTLRenderPipelineDescriptor new];
+    desc.vertexFunction = vf;
+    desc.fragmentFunction = ff;
+    desc.colorAttachments[0].pixelFormat = MTLPixelFormatBGRA8Unorm;
+    id<MTLRenderPipelineState> state = [self newRenderPipelineStateWithDescriptor:desc error:err];
+    if (!state)
+        return nil;
+    NXRenderPipelineState *ps = (NXRenderPipelineState *)state;
+    ps->_label = @"NativeXe snapshot copy";
+    _copyPipeline = ps;
+    return ps;
 }
 
 - (NSString *)name { return @"Intel Arc 130T (NativeXe)"; }
@@ -257,6 +426,8 @@ static bool nx_process_allowed(const char *me)
                               deallocator:(void (^)(void *, NSUInteger))deallocator
 {
     // M1 先拷贝一份（不共享调用方页）；deallocator 暂不调用。
+    // 不要用 GEM_USERPTR 直接 pin 调用方页：XNU i915 shim 的 userptr 释放路径会留下
+    // pmap 页引用，进程退出后页面被复用时触发 pmap_recycle_page panic。
     (void)deallocator;
     return [self newBufferWithBytes:pointer length:length options:options];
 }
@@ -394,6 +565,37 @@ static bool nx_process_allowed(const char *me)
     }
 }
 
+- (id<MTLComputePipelineState>)newComputePipelineStateWithDescriptor:(MTLComputePipelineDescriptor *)descriptor
+                                                              options:(MTLPipelineOption)options
+                                                           reflection:(MTLAutoreleasedComputePipelineReflection *)reflection
+                                                                error:(NSError **)err
+{
+    /* MPS (SkyLight desktop_window_effects_update) 走 descriptor 版本；不实现会落进
+     * MTLIOAccelDevice 父类实现返回 nil 并在 MPS 断言崩溃。 */
+    (void)options;
+    if (reflection)
+        *reflection = nil;
+    if (!descriptor || !descriptor.computeFunction)
+        return nx_fail(err, @"NativeXe: compute pipeline descriptor has no function");
+    return [self newComputePipelineStateWithFunction:descriptor.computeFunction error:err];
+}
+
+- (void)newComputePipelineStateWithDescriptor:(MTLComputePipelineDescriptor *)descriptor
+                                      options:(MTLPipelineOption)options
+                            completionHandler:(MTLNewComputePipelineStateWithReflectionCompletionHandler)completionHandler
+{
+    NSError *e = nil;
+    id<MTLComputePipelineState> ps = [self newComputePipelineStateWithDescriptor:descriptor
+                                                                          options:options
+                                                                       reflection:NULL
+                                                                            error:&e];
+    if (completionHandler) {
+        dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
+            completionHandler(ps, nil, e);
+        });
+    }
+}
+
 // ---- MTLDevice 私有 SPI：系统 Metal 编译器（_MTLGetMTLCompilerLLVMVersionForDevice）
 // 会查询这些选择器；值按 Arc 130T（Xe-LPG+）如实填写，M1 只用到编译必要的部分。 ----
 - (NSUInteger)featureProfile { return 10002; }
@@ -441,9 +643,17 @@ static bool nx_process_allowed(const char *me)
 {
     NXTexture *t = [[NXTexture alloc] initWithDevice:self descriptor:descriptor];
     if (!t)
-        nx_log_msg("newTextureWithDescriptor: failed (fmt=%lu %lux%lu)",
-                   (unsigned long)descriptor.pixelFormat,
-                   (unsigned long)descriptor.width, (unsigned long)descriptor.height);
+        nx_oslog_msg("newTextureWithDescriptor failed: fmt=%lu %lux%lu depth=%lu mip=%lu "
+                     "type=%lu usage=0x%lx storage=%lu sample=%lu array=%lu",
+                     (unsigned long)descriptor.pixelFormat,
+                     (unsigned long)descriptor.width, (unsigned long)descriptor.height,
+                     (unsigned long)descriptor.depth,
+                     (unsigned long)descriptor.mipmapLevelCount,
+                     (unsigned long)descriptor.textureType,
+                     (unsigned long)descriptor.usage,
+                     (unsigned long)descriptor.storageMode,
+                     (unsigned long)descriptor.sampleCount,
+                     (unsigned long)descriptor.arrayLength);
     return t;
 }
 - (id<MTLTexture>)newTextureWithDescriptor:(MTLTextureDescriptor *)descriptor
@@ -453,14 +663,81 @@ static bool nx_process_allowed(const char *me)
     NXTexture *t = [[NXTexture alloc] initWithDevice:self descriptor:descriptor
                                            iosurface:surface plane:plane];
     if (!t)
-        nx_log_msg("newTextureWithDescriptor:iosurface:plane: failed");
+        nx_oslog_msg("newTextureWithDescriptor:iosurface:plane: failed: fmt=%lu %lux%lu "
+                     "mip=%lu type=%lu usage=0x%lx plane=%lu surface=%lux%lu bpr=%zu alloc=%zu",
+                     (unsigned long)descriptor.pixelFormat,
+                     (unsigned long)descriptor.width, (unsigned long)descriptor.height,
+                     (unsigned long)descriptor.mipmapLevelCount,
+                     (unsigned long)descriptor.textureType,
+                     (unsigned long)descriptor.usage, (unsigned long)plane,
+                     surface ? IOSurfaceGetWidth(surface) : (size_t)0,
+                     surface ? IOSurfaceGetHeight(surface) : (size_t)0,
+                     surface ? IOSurfaceGetBytesPerRow(surface) : (size_t)0,
+                     surface ? IOSurfaceGetAllocSize(surface) : (size_t)0);
     return t;
+}
+
+- (MTLSizeAndAlign)heapTextureSizeAndAlignWithDescriptor:(MTLTextureDescriptor *)desc
+{
+    /* 简易线性估算：MPS/SkyLight 的窗口特效会先查询 heap 尺寸。 */
+    NSUInteger bpp = nx_mtl_format_bpp(desc.pixelFormat);
+    if (!bpp)
+        bpp = 4;
+    NSUInteger w = desc.width ? desc.width : 1, h = desc.height ? desc.height : 1;
+    NSUInteger d = desc.depth ? desc.depth : 1;
+    NSUInteger layers = desc.arrayLength ? desc.arrayLength : 1;
+    NSUInteger levels = desc.mipmapLevelCount ? desc.mipmapLevelCount : 1;
+    NSUInteger row = w * bpp;
+    row = (row + 255) & ~(NSUInteger)255;
+    NSUInteger size = row;
+    if (__builtin_mul_overflow(size, h, &size) || __builtin_mul_overflow(size, d, &size) ||
+        __builtin_mul_overflow(size, layers, &size))
+        size = 64ull << 20;
+    if (levels > 1) {
+        /* 所有 mip 级近似 4/3 基础级大小。 */
+        if (__builtin_mul_overflow(size, (NSUInteger)4, &size))
+            size = 64ull << 20;
+        else
+            size = (size / 3 + 4095) & ~(NSUInteger)4095;
+    }
+    size = (size + 4095) & ~(NSUInteger)4095;
+    MTLSizeAndAlign r = { size ? size : 4096, 4096 };
+    return r;
+}
+
+- (MTLSizeAndAlign)heapBufferSizeAndAlignWithLength:(NSUInteger)length
+                                            options:(MTLResourceOptions)options
+{
+    (void)options;
+    NSUInteger sz = (length + 4095) & ~(NSUInteger)4095;
+    MTLSizeAndAlign r = { sz ? sz : 4096, 4096 };
+    return r;
 }
 - (id<MTLFence>)newFence
 {
     NXFence *fence = [NXFence new];
     fence->_device = self;
     return fence;
+}
+
+- (id<MTLEvent>)newEvent
+{
+    NXSharedEvent *ev = [NXSharedEvent new];
+    ev->_device = self;
+    return ev;
+}
+
+- (id<MTLSharedEvent>)newSharedEvent
+{
+    NXSharedEvent *ev = [NXSharedEvent new];
+    ev->_device = self;
+    return ev;
+}
+
+- (id<MTLSharedEvent>)newSharedEventWithHandle:(MTLSharedEventHandle *)handle error:(NSError **)err
+{
+    (void)handle;
+    return nx_fail(err, @"NativeXe: shared event handles are not supported");
 }
 
 - (id<MTLSamplerState>)newSamplerStateWithDescriptor:(MTLSamplerDescriptor *)descriptor
@@ -612,14 +889,12 @@ static bool nx_blend_attachment(MTLRenderPipelineColorAttachmentDescriptor *ca, 
          (ps->_fs_bin.ps.computed_stencil && stencilFmt == MTLPixelFormatInvalid))) {
         return nx_fail(err, @"NativeXe: fragment shader writes depth/stencil without a matching attachment format");
     }
-    const uint32_t mask = ps->_vs_bin.vs.attribute_mask;
-    if (mask) {
+    const nx_vs_meta &vsm = ps->_vs_bin.vs;
+    if (vsm.input_count) {
         MTLVertexDescriptor *vertex = descriptor.vertexDescriptor;
-        if (!vertex || ps->_vs_bin.vs.input_count > NX_CMD_MAX_VERTEX_ATTRIBUTES)
+        if (!vertex || vsm.input_count > NX_CMD_MAX_VERTEX_ATTRIBUTES)
             return nx_fail(err, @"NativeXe: missing vertex descriptor or too many vertex inputs");
-        if (mask & (1u << 31))
-            return nx_fail(err, @"NativeXe: vertex attribute index out of range");
-        const NSUInteger bufferIndex = vertex.attributes[__builtin_ctz(mask)].bufferIndex;
+        const NSUInteger bufferIndex = vertex.attributes[vsm.input_metal_index[0]].bufferIndex;
         if (bufferIndex >= NX_MAX_RENDER_BUFFERS)
             return nx_fail(err, @"NativeXe: vertex input buffer index out of range");
         MTLVertexBufferLayoutDescriptor *layout = vertex.layouts[bufferIndex];
@@ -632,10 +907,8 @@ static bool nx_blend_attachment(MTLRenderPipelineColorAttachmentDescriptor *ca, 
                 (unsigned long)layout.stepFunction, (unsigned long)layout.stepRate]);
         ps->_vertexBufferIndex = bufferIndex;
         ps->_vertexStride = (uint32_t)layout.stride;
-        unsigned slot = 0;
-        for (unsigned loc = 0; loc < 32; loc++) {
-            if (!(mask & (1u << loc)))
-                continue;
+        for (unsigned slot = 0; slot < vsm.input_count; slot++) {
+            const unsigned loc = vsm.input_metal_index[slot];
             MTLVertexAttributeDescriptor *attr = vertex.attributes[loc];
             nx_cmd_vertex_format format;
             NSUInteger size;
@@ -654,7 +927,7 @@ static bool nx_blend_attachment(MTLRenderPipelineColorAttachmentDescriptor *ca, 
             if (attr.bufferIndex != bufferIndex || attr.offset > 2047 ||
                 attr.offset % sizeof(float) != 0 || attr.offset + size > layout.stride)
                 return nx_fail(err, @"NativeXe: unsupported vertex attribute layout or format");
-            ps->_vertexAttributes[slot++] = { (uint32_t)attr.offset, format };
+            ps->_vertexAttributes[loc] = { (uint32_t)attr.offset, format };
         }
     }
     return ps;
@@ -684,6 +957,33 @@ static bool nx_blend_attachment(MTLRenderPipelineColorAttachmentDescriptor *ca, 
     memcpy(bits, c, sizeof(bits));
     uint32_t dbits = 0;
     memcpy(&dbits, &depthValue, sizeof(dbits));
+    struct ClearFastKey {
+        uint64_t colorFmt, depthFmt, stencilFmt;
+        uint32_t bits[4], dbits;
+        uint8_t flags, stencilVal;
+        bool operator==(const ClearFastKey &o) const {
+            return colorFmt == o.colorFmt && depthFmt == o.depthFmt &&
+                   stencilFmt == o.stencilFmt && dbits == o.dbits &&
+                   flags == o.flags && stencilVal == o.stencilVal &&
+                   bits[0] == o.bits[0] && bits[1] == o.bits[1] &&
+                   bits[2] == o.bits[2] && bits[3] == o.bits[3];
+        }
+    };
+    const ClearFastKey fkey = {
+        (uint64_t)colorFormat, (uint64_t)depthFormat, (uint64_t)stencilFormat,
+        { bits[0], bits[1], bits[2], bits[3] }, dbits,
+        (uint8_t)((writeColor ? 1u : 0u) | (writeDepth ? 2u : 0u) | (writeStencil ? 4u : 0u)),
+        stencilValue
+    };
+    static struct {
+        NXDevice *dev;
+        ClearFastKey key;
+        __unsafe_unretained NXRenderPipelineState *ps;
+    } fast[8] = {};
+    for (unsigned i = 0; i < 8; i++) {
+        if (fast[i].dev == self && fast[i].ps && fast[i].key == fkey)
+            return fast[i].ps;
+    }
     NSString *key = [NSString stringWithFormat:@"%lu:%d:%08x%08x%08x%08x:%lu:%d:%08x:%lu:%d:%u",
                      (unsigned long)colorFormat, writeColor ? 1 : 0,
                      bits[0], bits[1], bits[2], bits[3],
@@ -691,8 +991,11 @@ static bool nx_blend_attachment(MTLRenderPipelineColorAttachmentDescriptor *ca, 
                      (unsigned long)stencilFormat, writeStencil ? 1 : 0,
                      (unsigned)stencilValue];
     NXRenderPipelineState *cached = _clearPipelineCache[key];
-    if (cached)
+    if (cached) {
+        static unsigned nextSlot = 0;
+        fast[nextSlot++ & 7u] = { self, fkey, cached };
         return cached;
+    }
 
     NSMutableString *src = [NSMutableString stringWithFormat:
         @"#include <metal_stdlib>\n"
@@ -747,6 +1050,10 @@ static bool nx_blend_attachment(MTLRenderPipelineColorAttachmentDescriptor *ca, 
     NXRenderPipelineState *ps = (NXRenderPipelineState *)state;
     ps->_label = @"NativeXe clear";
     _clearPipelineCache[key] = ps;
+    {
+        static unsigned nextSlot = 0;
+        fast[nextSlot++ & 7u] = { self, fkey, ps };
+    }
     return ps;
 }
 
@@ -1122,6 +1429,125 @@ static int nx_function_set_constants(NXFunction *fn, MTLFunctionConstantValues *
 
 @end
 
+@interface NXEventNotification : NSObject {
+@public
+    MTLSharedEventListener *_listener;
+    uint64_t _value;
+    MTLSharedEventNotificationBlock _block;
+    BOOL _fired;
+}
+@end
+@implementation NXEventNotification
+@end
+
+@implementation NXSharedEvent
+
+- (instancetype)init
+{
+    self = [super init];
+    if (self) {
+        _cond = [NSCondition new];
+        _notifications = [NSMutableArray new];
+    }
+    return self;
+}
+
+- (id<MTLDevice>)device { return _device; }
+- (NSString *)label { return _label; }
+- (void)setLabel:(NSString *)label { _label = [label copy]; }
+
+- (uint64_t)signaledValue
+{
+    [_cond lock];
+    uint64_t v = _signaledValue;
+    [_cond unlock];
+    return v;
+}
+
+- (void)setSignaledValue:(uint64_t)value
+{
+    [self nx_setSignaledValue:value];
+}
+
+- (void)nx_setSignaledValue:(uint64_t)value
+{
+    NSMutableArray *fire = nil;
+    [_cond lock];
+    if (value > _signaledValue)
+        _signaledValue = value;
+    for (NXEventNotification *n in _notifications) {
+        if (!n->_fired && _signaledValue >= n->_value) {
+            n->_fired = YES;
+            if (!fire)
+                fire = [NSMutableArray array];
+            [fire addObject:n];
+        }
+    }
+    [_cond broadcast];
+    [_cond unlock];
+    for (NXEventNotification *n in fire) {
+        MTLSharedEventListener *listener = n->_listener;
+        dispatch_queue_t q = listener ? listener.dispatchQueue : dispatch_get_main_queue();
+        uint64_t v = value;
+        MTLSharedEventNotificationBlock blk = n->_block;
+        dispatch_async(q, ^{
+            blk(self, v);
+        });
+    }
+}
+
+- (void)notifyListener:(MTLSharedEventListener *)listener atValue:(uint64_t)value
+                 block:(MTLSharedEventNotificationBlock)block
+{
+    if (!block)
+        return;
+    NXEventNotification *n = [NXEventNotification new];
+    n->_listener = listener;
+    n->_value = value;
+    n->_block = [block copy];
+    BOOL fire_now = NO;
+    [_cond lock];
+    if (_signaledValue >= value) {
+        n->_fired = YES;
+        fire_now = YES;
+    } else {
+        [_notifications addObject:n];
+    }
+    [_cond unlock];
+    if (fire_now) {
+        dispatch_queue_t q = listener ? listener.dispatchQueue : dispatch_get_main_queue();
+        dispatch_async(q, ^{
+            block(self, value);
+        });
+    }
+}
+
+- (BOOL)waitUntilSignaledValue:(uint64_t)value timeoutMS:(uint64_t)milliseconds
+{
+    [_cond lock];
+    if (milliseconds == 0) {
+        while (_signaledValue < value)
+            [_cond wait];
+        [_cond unlock];
+        return YES;
+    }
+    NSDate *deadline = [NSDate dateWithTimeIntervalSinceNow:(NSTimeInterval)milliseconds / 1000.0];
+    while (_signaledValue < value) {
+        if (![_cond waitUntilDate:deadline])
+            break;
+    }
+    BOOL ok = _signaledValue >= value;
+    [_cond unlock];
+    return ok;
+}
+
+- (MTLSharedEventHandle *)newSharedEventHandle
+{
+    return nil;
+}
+
+@end
+
 @implementation NXComputePipelineState
 
 + (BOOL)resolveInstanceMethod:(SEL)sel
@@ -1154,6 +1580,8 @@ static int nx_function_set_constants(NXFunction *fn, MTLFunctionConstantValues *
     }
 
     nx_air_options o{};
+    NmAirInlineSamplerInfo inlineInfo[NX_AIR_MAX_INLINE_SAMPLERS] = {};
+    o.inline_samplers = inlineInfo;
     for (int d = 0; d < 3; d++)
         o.local_size[d] = ls[d] ? ls[d] : 1u;
     if (_function->_funcConstantCount && _function->_funcConstants) {
@@ -1186,6 +1614,18 @@ static int nx_function_set_constants(NXFunction *fn, MTLFunctionConstantValues *
         return ret;
     }
 
+    nx_cmd_sampler newInline[NX_MAX_RENDER_SAMPLERS] = {};
+    for (unsigned i = 0; i < NX_AIR_MAX_INLINE_SAMPLERS; i++) {
+        const unsigned slot = newbin.inline_sampler_slots[i];
+        if (slot == 0xff)
+            continue;
+        if (slot >= NX_MAX_RENDER_SAMPLERS || !nx_inline_sampler(inlineInfo[i], &newInline[slot])) {
+            nx_shader_bin_destroy(&newbin);
+            nx_fail(err, [NSString stringWithFormat:@"NativeXe: unsupported compute inline sampler %u", i]);
+            return -ENOTSUP;
+        }
+    }
+
     nx_bo *newbo = nx_bo_alloc(_device->_dev, newbin.size, e, sizeof(e));
     if (!newbo) {
         nx_shader_bin_destroy(&newbin);
@@ -1209,6 +1649,7 @@ static int nx_function_set_constants(NXFunction *fn, MTLFunctionConstantValues *
     }
     _bin = newbin;
     _code_bo = newbo;
+    memcpy(_inlineSamplers, newInline, sizeof(newInline));
     for (int d = 0; d < 3; d++)
         _local_size[d] = ls[d];
     _compiled = YES;

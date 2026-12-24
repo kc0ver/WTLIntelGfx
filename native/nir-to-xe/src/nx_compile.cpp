@@ -157,6 +157,8 @@ int nx_lower_render_resources(nir_shader *nir, nx_shader_bin *out, char *err, si
      * FS: sampled textures take BTI 1..T, buffer slots (UBO and SSBO) follow.
      * VS has its own binding table with buffer slots starting at BTI 0. */
     const bool is_frag = nir->info.stage == MESA_SHADER_FRAGMENT;
+    const bool is_compute = nir->info.stage == MESA_SHADER_COMPUTE ||
+                            nir->info.stage == MESA_SHADER_KERNEL;
     bool tex_used[NX_MAX_RENDER_TEXTURES] = {};
     uint32_t sampler_used = 0;
     uint32_t inline_used = 0;
@@ -216,6 +218,25 @@ int nx_lower_render_resources(nir_shader *nir, nx_shader_bin *out, char *err, si
                             if (err && errlen)
                                 snprintf(err, errlen, "nx_compile: unsupported render SSBO opcode");
                             return -ENOTSUP;
+                        } else if (intrin->intrinsic == nir_intrinsic_image_store ||
+                                   intrin->intrinsic == nir_intrinsic_image_load) {
+                            /* AIR write_texture/read_texture：src[0] 是 Metal 纹理槽常量。 */
+                            if (!is_compute || !nir_src_is_const(intrin->src[0]) ||
+                                nir_src_as_uint(intrin->src[0]) >= NX_MAX_RENDER_TEXTURES ||
+                                nir_intrinsic_image_dim(intrin) != GLSL_SAMPLER_DIM_2D ||
+                                nir_intrinsic_image_array(intrin)) {
+                                if (err && errlen)
+                                    snprintf(err, errlen, "nx_compile: unsupported image op");
+                                return -ENOTSUP;
+                            }
+                            const unsigned slot = nir_src_as_uint(intrin->src[0]);
+                            if (tex_used[slot] && out->texture_dimension[slot] != 2u) {
+                                if (err && errlen)
+                                    snprintf(err, errlen, "nx_compile: conflicting texture dimensions at slot %u", slot);
+                                return -ENOTSUP;
+                            }
+                            out->texture_dimension[slot] = 2u;
+                            tex_used[slot] = true;
                         }
                     }
                     if (instr->type != nir_instr_type_tex)
@@ -232,7 +253,7 @@ int nx_lower_render_resources(nir_shader *nir, nx_shader_bin *out, char *err, si
                                        tex->op == nir_texop_txd || tex->op == nir_texop_txb ||
                                        tex->op == nir_texop_txf || tex->op == nir_texop_txs ||
                                        tex->op == nir_texop_query_levels;
-                    if (!is_frag || !dimension || !op_ok ||
+                    if ((!is_frag && !is_compute) || !dimension || !op_ok ||
                         tex->is_shadow || tex->is_sparse ||
                         tex->texture_index >= NX_MAX_RENDER_TEXTURES ||
                         tex->sampler_index >= NX_AIR_INLINE_SAMPLER_BASE + NX_AIR_MAX_INLINE_SAMPLERS ||
@@ -244,7 +265,8 @@ int nx_lower_render_resources(nir_shader *nir, nx_shader_bin *out, char *err, si
                             snprintf(err, errlen,
                                      "nx_compile: unsupported %s texture op=%u dim=%u array=%u "
                                      "shadow=%u sparse=%u texture=%u sampler=%u",
-                                     is_frag ? "fragment" : "vertex", tex->op, tex->sampler_dim,
+                                     is_frag ? "fragment" : is_compute ? "compute" : "vertex",
+                                     tex->op, tex->sampler_dim,
                                      tex->is_array, tex->is_shadow, tex->is_sparse,
                                      tex->texture_index, tex->sampler_index);
                         if (dump_wants("nir")) {
@@ -282,7 +304,8 @@ int nx_lower_render_resources(nir_shader *nir, nx_shader_bin *out, char *err, si
     }
     (void)saw_store;
 
-    unsigned next_bti = is_frag ? 1u : 0u; /* FS BTI 0 = color render target */
+    /* BTI 0 保留不用：FS 里是 color render target，compute 里作为 texture_bti 的未使用哨兵。 */
+    unsigned next_bti = (is_frag || is_compute) ? 1u : 0u;
     unsigned tex_count = 0;
     for (unsigned slot = 0; slot < NX_MAX_RENDER_TEXTURES; slot++) {
         out->texture_bti[slot] = 0;
@@ -323,7 +346,7 @@ int nx_lower_render_resources(nir_shader *nir, nx_shader_bin *out, char *err, si
         sampler_used |= 1u << slot;
     }
     out->surface_count = tex_count;
-    out->sampler_used_mask = is_frag ? sampler_used : 0;
+    out->sampler_used_mask = (is_frag || is_compute) ? sampler_used : 0;
     out->sampler_count = (uint32_t)__builtin_popcount(out->sampler_used_mask);
 
     /* Second pass: rewrite binding slots to hardware BTI / sampler slots. */
@@ -343,6 +366,12 @@ int nx_lower_render_resources(nir_shader *nir, nx_shader_bin *out, char *err, si
                         nir_builder b = nir_builder_at(nir_before_instr(instr));
                         nir_src_rewrite(&intrin->src[1],
                                         nir_imm_int(&b, out->constant_bti[slot]));
+                    } else if (intrin->intrinsic == nir_intrinsic_image_store ||
+                               intrin->intrinsic == nir_intrinsic_image_load) {
+                        const unsigned slot = nir_src_as_uint(intrin->src[0]);
+                        nir_builder b = nir_builder_at(nir_before_instr(instr));
+                        nir_src_rewrite(&intrin->src[0],
+                                        nir_imm_int(&b, out->texture_bti[slot]));
                     }
                 } else if (instr->type == nir_instr_type_tex) {
                     nir_tex_instr *tex = nir_instr_as_tex(instr);
@@ -372,12 +401,17 @@ int nx_lower_mem_to_inline(struct nir_shader *nir, nx_shader_bin *out, char *err
      * InlineData[0..1] = 表的 GPU VA，表项 i = buffer(i) 的 GPU VA。 */
     uint32_t max_slot = 0;
     bool any = false;
+    bool uses_nwg = false;
     nir_foreach_function_impl(impl, nir) {
         nir_foreach_block_safe(block, impl) {
             nir_foreach_instr_safe(instr, block) {
                 if (instr->type != nir_instr_type_intrinsic)
                     continue;
                 nir_intrinsic_instr *ii = nir_instr_as_intrinsic(instr);
+                if (ii->intrinsic == nir_intrinsic_load_num_workgroups) {
+                    uses_nwg = true;
+                    continue;
+                }
                 const bool is_store_ssbo = ii->intrinsic == nir_intrinsic_store_ssbo;
                 const bool is_load = ii->intrinsic == nir_intrinsic_load_ssbo ||
                                      ii->intrinsic == nir_intrinsic_load_ubo;
@@ -395,12 +429,15 @@ int nx_lower_mem_to_inline(struct nir_shader *nir, nx_shader_bin *out, char *err
             }
         }
     }
-    if (!any) {
+    if (!any && !uses_nwg) {
         out->uses_buffer_table = 0;
+        out->uses_num_workgroups = 0;
         return 0;
     }
-    const bool table = max_slot >= 4;
+    /* 使用 num_workgroups 时占 InlineData[2..4]，因此统一让 buffer 走 InlineData[0..1] 指针表。 */
+    const bool table = max_slot >= 4 || uses_nwg;
     out->uses_buffer_table = table ? 1 : 0;
+    out->uses_num_workgroups = uses_nwg ? 1 : 0;
 
     nir_foreach_function_impl(impl, nir) {
         nir_foreach_block_safe(block, impl) {
@@ -408,6 +445,17 @@ int nx_lower_mem_to_inline(struct nir_shader *nir, nx_shader_bin *out, char *err
                 if (instr->type != nir_instr_type_intrinsic)
                     continue;
                 nir_intrinsic_instr *ii = nir_instr_as_intrinsic(instr);
+                if (ii->intrinsic == nir_intrinsic_load_num_workgroups) {
+                    nir_builder b = nir_builder_at(nir_before_instr(instr));
+                    nir_def *gx = nir_load_inline_data_intel(&b, 1, 32, nir_imm_int(&b, 8));
+                    nir_def *gy = nir_load_inline_data_intel(&b, 1, 32, nir_imm_int(&b, 12));
+                    nir_def *gz = nir_load_inline_data_intel(&b, 1, 32, nir_imm_int(&b, 16));
+                    nir_def *v = nir_vec3(&b, gx, gy, gz);
+                    if (ii->def.bit_size != 32)
+                        v = nir_u2uN(&b, v, ii->def.bit_size);
+                    nir_def_replace(&ii->def, v);
+                    continue;
+                }
                 const bool is_load_ssbo = ii->intrinsic == nir_intrinsic_load_ssbo;
                 const bool is_store_ssbo = ii->intrinsic == nir_intrinsic_store_ssbo;
                 const bool is_load_ubo = ii->intrinsic == nir_intrinsic_load_ubo;
@@ -645,11 +693,9 @@ static int nx_compile_inprocess(nx_air_stage stage, const nx_devinfo *dev, struc
     nir_shader_gather_info(nir, nir_shader_get_entrypoint(nir));
     struct brw_nir_compiler_opts nir_opts = {};
     brw_preprocess_nir(c.compiler, nir, &nir_opts);
-    if (stage != NX_AIR_STAGE_KERNEL) {
-        ret = nx_lower_render_resources(nir, out, err, errlen);
-        if (ret)
-            return ret;
-    }
+    ret = nx_lower_render_resources(nir, out, err, errlen);
+    if (ret)
+        return ret;
 
     struct brw_stage_prog_data *stage_prog_data = nullptr;
     const unsigned *assembly = nullptr;
@@ -690,6 +736,7 @@ static int nx_compile_inprocess(nx_air_stage stage, const nx_devinfo *dev, struc
         out->threads = dispatch.threads;
         out->right_mask = dispatch.right_mask;
         out->slm_size = prog_data.base.total_shared;
+        out->uses_barrier = prog_data.uses_barrier ? 1u : 0u;
         out->sampler_count = prog_data.uses_sampler ? 1 : 0;
         out->push_count = (prog_data.base.push_sizes[0] + prog_data.base.push_sizes[1] +
                            prog_data.base.push_sizes[2] + prog_data.base.push_sizes[3]) / 4;
@@ -738,10 +785,52 @@ static int nx_compile_inprocess(nx_air_stage stage, const nx_devinfo *dev, struc
         vs.clip_distance_mask = prog_data.base.clip_distance_mask;
         vs.cull_distance_mask = prog_data.base.cull_distance_mask;
         vs.max_threads_minus1 = c.devinfo.max_vs_threads - 1;
-        vs.input_count = __builtin_popcountll(prog_data.inputs_read);
-        vs.attribute_mask = prog_data.inputs_read >> VERT_ATTRIB_GENERIC0;
-        if (vs.input_count != (uint32_t)__builtin_popcount(vs.attribute_mask) ||
-            prog_data.double_inputs_read || prog_data.uses_drawid) {
+        /* prog_data.inputs_read 可能残留已被 DCE 移除的输入位；VERTEX_ELEMENTS 硬件槽号
+         * 必须与最终 NIR 中 load_input.base（压缩后的 URB 输入槽）一致。 */
+        constexpr unsigned kMaxVsInputs = sizeof(vs.input_metal_index);
+        int slot_metal[kMaxVsInputs];
+        for (unsigned i = 0; i < kMaxVsInputs; i++)
+            slot_metal[i] = -1;
+        unsigned app_slots = 0;
+        uint32_t attr_mask = 0;
+        nir_foreach_function_impl(impl, nir) {
+            nir_foreach_block(block, impl) {
+                nir_foreach_instr(instr, block) {
+                    if (instr->type != nir_instr_type_intrinsic)
+                        continue;
+                    nir_intrinsic_instr *intrin = nir_instr_as_intrinsic(instr);
+                    if (intrin->intrinsic != nir_intrinsic_load_input)
+                        continue;
+                    const unsigned base = nir_intrinsic_base(intrin);
+                    const unsigned location = nir_intrinsic_io_semantics(intrin).location;
+                    if (location < VERT_ATTRIB_GENERIC0 ||
+                        location >= VERT_ATTRIB_GENERIC0 + kMaxVsInputs)
+                        continue; /* SGVS / vertex_id 等非应用属性槽 */
+                    const unsigned metal = location - VERT_ATTRIB_GENERIC0;
+                    if (base >= kMaxVsInputs ||
+                        (slot_metal[base] != -1 && slot_metal[base] != (int)metal)) {
+                        if (err && errlen)
+                            snprintf(err, errlen, "nx_compile: conflicting VS input slots");
+                        return -ENOTSUP;
+                    }
+                    slot_metal[base] = (int)metal;
+                    attr_mask |= 1u << metal;
+                    if (base + 1 > app_slots)
+                        app_slots = base + 1;
+                }
+            }
+        }
+        vs.input_count = app_slots;
+        vs.attribute_mask = attr_mask;
+        for (unsigned i = 0; i < app_slots; i++) {
+            if (slot_metal[i] < 0) {
+                if (err && errlen)
+                    snprintf(err, errlen, "nx_compile: non-contiguous VS input slots");
+                return -ENOTSUP;
+            }
+            vs.input_metal_index[i] = (uint8_t)slot_metal[i];
+        }
+        if (prog_data.double_inputs_read || prog_data.uses_drawid) {
             if (err && errlen)
                 snprintf(err, errlen, "nx_compile: unsupported vertex inputs");
             return -ENOTSUP;
@@ -823,6 +912,7 @@ static int nx_compile_inprocess(nx_air_stage stage, const nx_devinfo *dev, struc
         ps.uses_src_w = prog_data.uses_src_w;
         ps.uses_kill = prog_data.uses_kill;
         ps.pulls_bary = prog_data.pulls_bary;
+        ps.uses_nonperspective_interp_modes = prog_data.uses_nonperspective_interp_modes;
         ps.barycentric_interp_modes = prog_data.barycentric_interp_modes;
         ps.max_threads_per_psd_minus1 = c.devinfo.max_threads_per_psd - 1;
     }

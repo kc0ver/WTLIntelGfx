@@ -113,16 +113,13 @@
 
 ### M3 异步提交（2026-12-22 真机 PASS）
 
-- `NXDevice` 持有设备级串行 GCD 队列 `_execQueue`。`commit` 异步派发；`nx_run` 进入
-  `Scheduled` 时立即唤醒 `waitUntilScheduled`，随后调用 scheduled handlers 并逐个执行 encoder。
-  所有 encoder 执行结束后进入 `Completed` 或 `Error`。
-- CoreDisplay 的私有 SPI `commitAndWaitUntilSubmitted` 调用 `commit` 并等待执行结果，成功返回 `YES`，
-  执行出错返回 `NO`。各 GPU encoder 内部仍使用同步提交和 `GEM_WAIT`，CoreDisplay 成功返回后可交接已写完的 IOSurface。
+- `NXDevice` 持有设备级串行提交队列 `_execQueue` 与完成队列 `_waitQueue`，以及 3 槽复用渲染状态/命令缓冲池。`commit` 异步派发到 `_execQueue`；纯渲染末尾批次经 `nx_submit_async` 提交后移交 `_waitQueue` 串行执行 `GEM_WAIT`、释放槽位并触发 `Completed` 与完成回调（遇到 blit/compute/event 前先排空 `_waitQueue`）。
+- CoreDisplay 的私有 SPI `commitAndWaitUntilSubmitted` 调用 `commit`：非 WindowServer 进程或内核 `debug.nvaccel_surface_gpu_on=0` 时等待 `Completed`；WindowServer 且内核开启 `debug.nvaccel_surface_gpu_on=1` 时，`commit` 先通过 `'XGDR'` selector 1（`nx_ws_surface_mark`）将写入的 `IOSurface` 标为 pending，`_waitQueue` 完成 `GEM_WAIT` 后再标为 ready，`commitAndWaitUntilSubmitted` 仅等待 `Scheduled`，由 `XeGfxAccel` 异步翻页线程等待完成标记实现 CPU/GPU 流水线重叠。
+- WindowServer 的 `MTLTextureUsageRenderTarget` `IOSurface` 走定向 LRU 缓存（最多 8 项 / 192 MiB，绝不缓存仅 `ShaderRead` 的客户端窗口 surface，支持 `/Library/XeGfx/nosurfpin` 1 秒热关），避免每帧在 `EXECBUFFER2` 中重复 wire 20 MB 显示目标页。
 - `enqueue` 把状态置为 `Enqueued`；`commitAndContinue` 等同 `commit`。状态与 `error` 由 `NSCondition` 保护；
   已完成后添加的 completed handler 立即调用，已调度后添加的 scheduled handler 立即调用。
-- 后端 `nx_device` 加递归互斥锁，串行化所有 ioctl 与 VA 池分配（含 `GEM_WAIT` 期间），保证多线程并发提交/分配安全。
-- 限制：GPU 侧仍是同步提交，设备级队列保证 command buffer 按 `commit` 顺序执行；`MTLEvent` / `MTLSharedEvent`
-  与真正的异步 fence 尚未实现。
+- 后端 `nx_device` 的递归互斥锁仅保护 `next_va`、惰性 `bo->map` 与 `EXECBUFFER2` 提交；`GEM_CREATE` / `GEM_USERPTR` / `GEM_CLOSE` / `MUNMAP` / `GEM_WAIT` 在锁外执行，避免 GPU 等待阻塞主线程资源分配与导入。
+- 限制：`MTLEvent` / `MTLSharedEvent` 仍为基本语义，尚未接入真正的 GPU 硬件异步 fence。
 - `tests/m3_async_submit.m` 覆盖异步提交、handler、提交顺序、错误后恢复以及 SPI 返回时的数据回读。
   `tests/m3_submit_state.m` 可在无加速器的进程内验证 `Scheduled` 唤醒和 SPI 成功、失败两条路径。
 
@@ -133,7 +130,6 @@
   clear / draw / `endEncoding`、`NXTexture` 绑定 IOSurface、`setViewport:`、`loadAction=Load/Clear`；
   `tests/m2_clear.m` + `tests/m2_triangle.m`（512 绿像素）；`NXProtocolStub.mm` 给未实现的 `MTL*`
   协议 selector 装 no-op/nil/0 兜底。**未完成**：WindowServer 上屏、`'XGDR'` 转发通路验证。
-- M3：混合、深度/模板、多纹理/采样器、`MTLFence`、mipmap/LOD、函数常量和异步提交已通过离屏回归。
-  剩余 2D 数组/立方纹理、3D mip、阴影采样、间接绘制、MRT 和更多顶点布局。
-  `m3_quartzcore` 能编译 `Xgc`，GPU 执行仍可挂起，桌面加速待验收。详见 [M3 交接](../../docs/native/m3-handoff.md)。
+- M3（阶段暂停，2026-12-25 `m3-fix35`）：混合、深度/模板、多纹理/采样器、`MTLFence`、mipmap/LOD、函数常量、异步双队列提交、WS 完成标记（`wsmark`）及 `RenderTarget` 定向 `IOSurface` 缓存均已实现；真机桌面上屏无 8×8 花屏，Dock 与输入法流畅度有明显进步，但距离稳定 60 Hz 日用仍有差距。
+  未决问题：打开「地图」仍触发 WindowServer `SIGABRT`（`compute_average_luma`）、拖动「系统信息」窗口存在视觉暂留、终端/系统信息侧栏文字缺失、IOSurface `GEM_USERPTR` 长跑 `pmap_recycle_page` panic 待 ≥1 小时验证，以及 2D 数组/立方纹理、3D mip、阴影采样、间接绘制、MRT。详见 [M3 交接](../../docs/native/m3-handoff.md)。
 - 全程：NSError 统一用 `NXErrorDomain`（见 `docs/native/conventions.md`）。

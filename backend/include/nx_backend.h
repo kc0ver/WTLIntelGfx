@@ -21,6 +21,8 @@ typedef enum nx_ring {
 /* node == NULL 时用默认的 /dev/dri/renderD128。失败返回 NULL。 */
 nx_device *nx_device_open(const char *node, char *err, size_t errlen);
 void nx_device_close(nx_device *d);
+/* 每个 slice 的 URB 容量（KiB），取自 GuC HWCONFIG。查询失败时返回 0。 */
+uint32_t nx_device_urb_size_kb(nx_device *d);
 
 nx_bo *nx_bo_alloc(nx_device *d, size_t size, char *err, size_t errlen);
 /* 把调用进程一段页对齐、页大小整数倍的用户内存直接包成 BO（i915 GEM_USERPTR）：
@@ -40,11 +42,30 @@ typedef struct nx_submit {
     nx_bo *const *bos;      /* 命令流引用到的 BO，索引 0..n_bos-1；batch 的 BO 必须在其中且排最后 */
     size_t n_bos;
     nx_ring ring;           /* RENDER/COMPUTE → Render 引擎；COPY → BLT */
+    uint32_t has_write_mask;/* 1 = 按 bo_write_mask 或 bo_writable 标记 EXEC_OBJECT_WRITE；0 = 兼容旧行为（除 batch 外全写） */
+    uint64_t bo_write_mask; /* 位 i 对应 bos[i]（n_bos <= 64 且 bo_writable == NULL） */
+    const uint8_t *bo_writable; /* 可选：n_bos 任意（<= 256）时按字节标记 bos[i] 是否可写；非 NULL 时优先 */
+    uint64_t *exec_us;      /* 可选：输出 EXECBUFFER2 耗时（微秒） */
+    uint64_t *wait_us;      /* 可选：输出 GEM_WAIT 耗时（微秒） */
 } nx_submit;
 
-/* 提交并等待完成（v1 同步：execbuffer2(softpin, NO_RELOC) + GEM_WAIT）。
+/* 提交并等待完成（v1 同步：execbuffer2(softpin, NO_RELOC) + GEM_WAIT；GEM_WAIT 不持设备锁）。
  * 0 成功；负 -errno。 */
 int nx_submit_exec(nx_device *d, const nx_submit *s, char *err, size_t errlen);
+
+/* 仅执行 EXECBUFFER2 提交而不等待 GPU 完成，通过 *out_batch_handle 返回可供 nx_wait_handle 等待的句柄。
+ * 调用方须保证 s->bos 中的 BO 与 batch BO 在 nx_wait_handle 返回前不被释放或覆写。 */
+int nx_submit_async(nx_device *d, const nx_submit *s, uint32_t *out_batch_handle,
+                    char *err, size_t errlen);
+
+/* 等待先前 nx_submit_async 返回的 batch BO 句柄完成（GEM_WAIT，不持设备锁）。 */
+int nx_wait_handle(nx_device *d, uint32_t bo_handle, uint64_t *wait_us,
+                   char *err, size_t errlen);
+
+/* 向 XeGfxAccel（'XGDR' selector 1）报告 WindowServer 正在写/已写完某个 IOSurface：
+ * surface_id == 0 为探测（不改内核状态），返回 0 表示内核接受完成标记（debug.nvaccel_surface_gpu_on=1）；
+ * 返回负 -errno 表示不可用或已关闭。非 XNU 后端返回 -ENOTSUP。 */
+int nx_ws_surface_mark(uint32_t surface_id, int pending);
 
 #ifdef __cplusplus
 }

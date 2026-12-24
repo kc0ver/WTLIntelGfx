@@ -20,6 +20,7 @@
 #include <stdarg.h>
 #include <stdlib.h>
 #include <string.h>
+#include <time.h>
 #include <unistd.h>
 
 namespace {
@@ -59,8 +60,8 @@ struct nx_device {
     uint32_t ctx_id;
     uint64_t next_va;
     uint32_t chipset;
-    /* Metal 侧 command buffer 在后台队列执行，资源分配/映射/提交都可能并发到达后端：
-     * 一把设备级递归锁串行化全部 ioctl 与 VA 池（GEM_WAIT 期间也会持有）。 */
+    /* 保护 d->next_va、bo->map 惰性映射与 EXECBUFFER2 提交串行化；
+     * GEM_CREATE / GEM_USERPTR / GEM_CLOSE / GEM_WAIT 均在锁外执行，避免阻塞主线程。 */
     pthread_mutex_t lock;
 };
 
@@ -68,6 +69,54 @@ namespace {
 void nx_dev_lock(nx_device *d) { pthread_mutex_lock(&d->lock); }
 void nx_dev_unlock(nx_device *d) { pthread_mutex_unlock(&d->lock); }
 } // namespace
+
+extern "C" uint32_t nx_device_urb_size_kb(nx_device *d)
+{
+    if (!d)
+        return 0;
+
+    // INTEL_HWCONFIG_URB_SIZE_PER_SLICE_IN_KB in Mesa's GuC HWCONFIG table.
+    constexpr uint32_t kUrbSizePerSliceInKb = 68;
+    drm_i915_query_item item{};
+    item.query_id = DRM_I915_QUERY_HWCONFIG_BLOB;
+    drm_i915_query query{};
+    query.num_items = 1;
+    query.items_ptr = (uint64_t)(uintptr_t)&item;
+
+    nx_dev_lock(d);
+    int ret = nx_xnu_ioctl(d->fd, DRM_IOCTL_I915_QUERY, &query);
+    const int32_t bytes = item.length;
+    if (ret != 0 || bytes < 3 * (int32_t)sizeof(uint32_t) || bytes % sizeof(uint32_t)) {
+        nx_dev_unlock(d);
+        return 0;
+    }
+    uint32_t *data = static_cast<uint32_t *>(malloc((size_t)bytes));
+    if (!data) {
+        nx_dev_unlock(d);
+        return 0;
+    }
+    item.data_ptr = (uint64_t)(uintptr_t)data;
+    ret = nx_xnu_ioctl(d->fd, DRM_IOCTL_I915_QUERY, &query);
+    nx_dev_unlock(d);
+
+    uint32_t urb_size_kb = 0;
+    if (ret == 0 && item.length == bytes) {
+        const size_t count = bytes / sizeof(*data);
+        for (size_t offset = 0; count - offset >= 2;) {
+            const uint32_t key = data[offset++];
+            const uint32_t length = data[offset++];
+            if (length > count - offset)
+                break;
+            if (key == kUrbSizePerSliceInKb && length == 1) {
+                urb_size_kb = data[offset];
+                break;
+            }
+            offset += length;
+        }
+    }
+    free(data);
+    return urb_size_kb;
+}
 
 extern "C" nx_device *nx_device_open(const char *node, char *err, size_t errlen)
 {
@@ -145,13 +194,11 @@ extern "C" nx_bo *nx_bo_alloc(nx_device *d, size_t size, char *err, size_t errle
         return NULL;
     }
     const size_t alloc_size = (size_t)nx_align_up(size, 4096ull);
-    nx_dev_lock(d);
 
     drm_i915_gem_create create{};
     create.size = alloc_size;
     if (nx_xnu_ioctl(d->fd, DRM_IOCTL_I915_GEM_CREATE, &create) != 0) {
         nx_err(err, errlen, "nx_bo_alloc: GEM_CREATE(%zu): %s", alloc_size, strerror(errno));
-        nx_dev_unlock(d);
         return NULL;
     }
 
@@ -161,12 +208,12 @@ extern "C" nx_bo *nx_bo_alloc(nx_device *d, size_t size, char *err, size_t errle
         cls.handle = create.handle;
         (void)nx_xnu_ioctl(d->fd, DRM_IOCTL_GEM_CLOSE, &cls);
         nx_err(err, errlen, "nx_bo_alloc: out of memory");
-        nx_dev_unlock(d);
         return NULL;
     }
     bo->dev = d;
     bo->handle = create.handle;
     bo->size = alloc_size;
+    nx_dev_lock(d);
     bo->gpu_va = d->next_va;
     d->next_va += nx_align_up(alloc_size, kNxVaAlign);
     nx_dev_unlock(d);
@@ -180,14 +227,12 @@ extern "C" nx_bo *nx_bo_import_host(nx_device *d, void *addr, size_t size, char 
         nx_err(err, errlen, "nx_bo_import_host: addr/size must be page aligned");
         return NULL;
     }
-    nx_dev_lock(d);
     drm_i915_gem_userptr up{};
     up.user_ptr = (uint64_t)(uintptr_t)addr;
     up.user_size = size;
     up.flags = 0;   /* 同步 userptr；XNU shim 只支持 flags=0（UNSYNCHRONIZED 返回 ENOTSUPP） */
     if (nx_xnu_ioctl(d->fd, DRM_IOCTL_I915_GEM_USERPTR, &up) != 0) {
         nx_err(err, errlen, "nx_bo_import_host: GEM_USERPTR(%zu): %s", size, strerror(errno));
-        nx_dev_unlock(d);
         return NULL;
     }
     nx_bo *bo = static_cast<nx_bo *>(calloc(1, sizeof(*bo)));
@@ -196,15 +241,15 @@ extern "C" nx_bo *nx_bo_import_host(nx_device *d, void *addr, size_t size, char 
         cls.handle = up.handle;
         (void)nx_xnu_ioctl(d->fd, DRM_IOCTL_GEM_CLOSE, &cls);
         nx_err(err, errlen, "nx_bo_import_host: out of memory");
-        nx_dev_unlock(d);
         return NULL;
     }
     bo->dev = d;
     bo->handle = up.handle;
     bo->size = size;
-    bo->gpu_va = d->next_va;
     bo->map = addr;
     bo->userptr = true;
+    nx_dev_lock(d);
+    bo->gpu_va = d->next_va;
     d->next_va += nx_align_up(size, kNxVaAlign);
     nx_dev_unlock(d);
     return bo;
@@ -214,22 +259,28 @@ extern "C" void nx_bo_free(nx_device *d, nx_bo *bo)
 {
     if (!bo)
         return;
-    if (d)
+    void *map = NULL;
+    bool userptr = bo->userptr;
+    size_t size = bo->size;
+    uint32_t handle = bo->handle;
+    int fd = d ? d->fd : -1;
+    if (d) {
         nx_dev_lock(d);
-    if (bo->map && !bo->userptr && d && d->fd >= 0) {
-        nx_drm_munmap mun{};
-        mun.addr = (uint64_t)(uintptr_t)bo->map;
-        mun.size = bo->size;
-        (void)nx_xnu_ioctl(d->fd, NX_DRM_IOCTL_MUNMAP, &mun);
+        map = bo->map;
         bo->map = NULL;
-    }
-    if (d && d->fd >= 0) {
-        drm_gem_close cls{};
-        cls.handle = bo->handle;
-        (void)nx_xnu_ioctl(d->fd, DRM_IOCTL_GEM_CLOSE, &cls);
-    }
-    if (d)
         nx_dev_unlock(d);
+    }
+    if (map && !userptr && fd >= 0) {
+        nx_drm_munmap mun{};
+        mun.addr = (uint64_t)(uintptr_t)map;
+        mun.size = size;
+        (void)nx_xnu_ioctl(fd, NX_DRM_IOCTL_MUNMAP, &mun);
+    }
+    if (fd >= 0) {
+        drm_gem_close cls{};
+        cls.handle = handle;
+        (void)nx_xnu_ioctl(fd, DRM_IOCTL_GEM_CLOSE, &cls);
+    }
     free(bo);
 }
 
@@ -278,14 +329,15 @@ extern "C" size_t nx_bo_size(const nx_bo *bo)
     return bo ? bo->size : 0;
 }
 
-extern "C" int nx_submit_exec(nx_device *d, const nx_submit *s, char *err, size_t errlen)
+extern "C" int nx_submit_async(nx_device *d, const nx_submit *s, uint32_t *out_batch_handle,
+                               char *err, size_t errlen)
 {
-    if (!d || !s || !s->cmd || s->cmd_dwords == 0 || !s->bos || s->n_bos == 0) {
-        nx_err(err, errlen, "nx_submit_exec: bad argument");
+    if (!d || !s || !s->cmd || s->cmd_dwords == 0 || !s->bos || s->n_bos == 0 || !out_batch_handle) {
+        nx_err(err, errlen, "nx_submit_async: bad argument");
         return -EINVAL;
     }
-    if (s->n_bos > 64) {
-        nx_err(err, errlen, "nx_submit_exec: too many BOs (%zu)", s->n_bos);
+    if (s->n_bos > 256) {
+        nx_err(err, errlen, "nx_submit_async: too many BOs (%zu)", s->n_bos);
         return -EINVAL;
     }
     nx_dev_lock(d);
@@ -293,32 +345,35 @@ extern "C" int nx_submit_exec(nx_device *d, const nx_submit *s, char *err, size_
     const size_t batch_bytes = s->cmd_dwords * sizeof(uint32_t);
     nx_bo *batch = s->bos[s->n_bos - 1];
     if (!batch || batch->size < batch_bytes) {
-        nx_err(err, errlen, "nx_submit_exec: batch BO too small (%zu < %zu)",
+        nx_err(err, errlen, "nx_submit_async: batch BO too small (%zu < %zu)",
                batch ? batch->size : 0, batch_bytes);
         nx_dev_unlock(d);
         return -EINVAL;
     }
     void *batch_map = nx_bo_map(batch);
     if (!batch_map) {
-        nx_err(err, errlen, "nx_submit_exec: batch map failed");
+        nx_err(err, errlen, "nx_submit_async: batch map failed");
         nx_dev_unlock(d);
         return -EIO;
     }
     memcpy(batch_map, s->cmd, batch_bytes);
     __sync_synchronize();
 
-    drm_i915_gem_exec_object2 objs[64]{};
+    drm_i915_gem_exec_object2 objs[256]{};
     for (size_t i = 0; i < s->n_bos; i++) {
         if (!s->bos[i]) {
-            nx_err(err, errlen, "nx_submit_exec: NULL BO at index %zu", i);
+            nx_err(err, errlen, "nx_submit_async: NULL BO at index %zu", i);
             nx_dev_unlock(d);
             return -EINVAL;
         }
         objs[i].handle = s->bos[i]->handle;
         objs[i].offset = s->bos[i]->gpu_va;
         objs[i].flags = EXEC_OBJECT_PINNED | EXEC_OBJECT_SUPPORTS_48B_ADDRESS;
-        /* 除末尾 batch 外都按可写上报：GPU 写入要刷新到 LLC/系统内存（IOSurface 零拷贝读回）。 */
-        if (i + 1 < s->n_bos)
+        /* 仅对实际写入的 BO 标记 EXEC_OBJECT_WRITE（未指定 mask/数组时兼容旧行为：除末尾 batch 外全写）。 */
+        const bool writable = s->bo_writable
+            ? (s->bo_writable[i] != 0)
+            : (!s->has_write_mask || (i < 64 && ((s->bo_write_mask >> i) & 1ull)));
+        if (i + 1 < s->n_bos && writable)
             objs[i].flags |= EXEC_OBJECT_WRITE;
     }
 
@@ -338,23 +393,54 @@ extern "C" int nx_submit_exec(nx_device *d, const nx_submit *s, char *err, size_
     eb.flags = engine | I915_EXEC_NO_RELOC;
     eb.rsvd1 = d->ctx_id;
 
-    if (nx_xnu_ioctl(d->fd, DRM_IOCTL_I915_GEM_EXECBUFFER2, &eb) != 0) {
+    const uint32_t batch_handle = batch->handle;
+    const int fd = d->fd;
+    const uint64_t t_exec0 = s->exec_us ? clock_gettime_nsec_np(CLOCK_UPTIME_RAW) : 0;
+    if (nx_xnu_ioctl(fd, DRM_IOCTL_I915_GEM_EXECBUFFER2, &eb) != 0) {
         int e = errno;
-        nx_err(err, errlen, "nx_submit_exec: EXECBUFFER2: %s", strerror(e));
+        nx_err(err, errlen, "nx_submit_async: EXECBUFFER2: %s", strerror(e));
         nx_dev_unlock(d);
         return -e;
     }
+    if (s->exec_us)
+        *s->exec_us = (clock_gettime_nsec_np(CLOCK_UPTIME_RAW) - t_exec0) / 1000ull;
+    nx_dev_unlock(d);
+    *out_batch_handle = batch_handle;
+    return 0;
+}
 
+extern "C" int nx_wait_handle(nx_device *d, uint32_t bo_handle, uint64_t *wait_us,
+                              char *err, size_t errlen)
+{
+    if (!d || !bo_handle) {
+        nx_err(err, errlen, "nx_wait_handle: bad argument");
+        return -EINVAL;
+    }
     drm_i915_gem_wait w{};
-    w.bo_handle = batch->handle;
+    w.bo_handle = bo_handle;
     w.timeout_ns = kNxWaitTimeoutNs;
+    const uint64_t t_wait0 = wait_us ? clock_gettime_nsec_np(CLOCK_UPTIME_RAW) : 0;
     if (nx_xnu_ioctl(d->fd, DRM_IOCTL_I915_GEM_WAIT, &w) != 0) {
         int e = errno;
-        nx_err(err, errlen, "nx_submit_exec: GEM_WAIT: %s", strerror(e));
-        nx_dev_unlock(d);
+        nx_err(err, errlen, "nx_wait_handle: GEM_WAIT: %s", strerror(e));
         return -e;
     }
+    if (wait_us)
+        *wait_us = (clock_gettime_nsec_np(CLOCK_UPTIME_RAW) - t_wait0) / 1000ull;
     __sync_synchronize();
-    nx_dev_unlock(d);
     return 0;
+}
+
+extern "C" int nx_submit_exec(nx_device *d, const nx_submit *s, char *err, size_t errlen)
+{
+    uint32_t handle = 0;
+    int r = nx_submit_async(d, s, &handle, err, errlen);
+    if (r != 0)
+        return r;
+    return nx_wait_handle(d, handle, s ? s->wait_us : NULL, err, errlen);
+}
+
+extern "C" int nx_ws_surface_mark(uint32_t surface_id, int pending)
+{
+    return nx_xnu_ws_surface_mark(surface_id, pending);
 }

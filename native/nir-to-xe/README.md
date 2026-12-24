@@ -39,7 +39,9 @@ FS（`red_fs` / `green_fs` 112B，SIMD8+SIMD16）经该路径编译并 GPU 出�
 
 **M3 离屏子集**：把 AIR 的输入编号转换为 Mesa 的 NIR intrinsic `base`。
 VS 用 Mesa 属性槽编号进行紧凑化，FS 用 Mesa varying 槽编号索引 `urb_setup`。
-VS 记录顶点属性掩码和 VUE 输出槽，FS 记录输入槽映射，供命令层配置 VF 和 SBE。
+VS 按最终 NIR 的 `load_input.base` 记录 URB 输入槽到 Metal attribute 的映射
+`input_metal_index[16]`（`prog_data.inputs_read` 会残留被 DCE 掉的位，不能直接当槽号），
+另记录属性掩码和 VUE 输出槽；FS 记录输入槽映射与 `uses_nonperspective_interp_modes`（供 `3DSTATE_CLIP.NonPerspectiveBarycentricEnable` 使用），供命令层配置 VF、CLIP 和 SBE。
 系统 CoreDisplay 的 `TextureCopy` 可经 CPU 探针编成 Xe 机器码。
 
 编译前先用 Mesa 的 `nir_lower_continue_constructs()` 规范化 AIR 循环。
@@ -55,7 +57,7 @@ VS 记录顶点属性掩码和 VUE 输出槽，FS 记录输入槽映射，供命
 render 阶段的 `load_ubo` / `load_ssbo` / `store_ssbo` 按 Metal buffer 槽统一映射到绑定表 raw buffer surface state（偏移 4 字节对齐）；
 纹理槽空间 256（`texture_bti[]` 和 `texture_dimension[]`），支持 1D array、2D 和单 mip 3D 纹理，
 采样操作支持 `tex`/`txl`/`txd`/`txb`/`txf`/`txs`/`query_levels`
-（`txf`/`txs` 不占 sampler）；compute 的 buffer 槽 ≥ 4 时改用 InlineData[0..1] 指向的 32 项 GPU VA 指针表（`uses_buffer_table`）。
+（`txf`/`txs` 不占 sampler）；compute 的 buffer 槽 ≥ 4 或使用 `num_workgroups` 时改用 InlineData[0..1] 指向的 32 项 GPU VA 指针表（`uses_buffer_table`），`uses_num_workgroups` 将 `num_groups[0..2]` 写入 `InlineData[2..4]`，`uses_barrier` 标记工作组 barrier（供 `nx_cmd_compute` 配置 `NumberOfBarriers`）。
 
 **编译隔离**：`nx_compile()` 把 Mesa brw 编译放进 fork 出来的子进程，子进程崩溃（SIGILL）或超时只返回错误，
 不会打死宿主（WindowServer）。`NX_COMPILE_INPROCESS=1` 可退回进程内编译。

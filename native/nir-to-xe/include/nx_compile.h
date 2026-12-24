@@ -48,8 +48,9 @@ typedef struct nx_vs_meta {
     uint32_t clip_distance_mask;
     uint32_t cull_distance_mask;
     uint32_t max_threads_minus1;  /* devinfo.max_vs_threads - 1 */
-    uint32_t input_count;         /* 顶点输入（[[stage_in]] 属性）数；M2 为 0 */
-    uint32_t attribute_mask;      /* bit N = Metal attribute(N) */
+    uint32_t input_count;         /* 实际活跃的 VS URB 顶点输入槽数（连续 0..count-1） */
+    uint32_t attribute_mask;      /* 最终 load_input 用到的 Metal attribute(N) 位掩码 */
+    uint8_t input_metal_index[16]; /* URB 输入槽 i 对应的 Metal attribute 索引（上限 NX_CMD_MAX_VERTEX_ATTRIBUTES） */
     uint8_t varying_slots[NX_MAX_USER_VARYINGS]; /* VS URB slot + 1, indexed by user varying */
 } nx_vs_meta;
 
@@ -77,6 +78,7 @@ typedef struct nx_ps_meta {
     uint32_t uses_src_w;
     uint32_t uses_kill;
     uint32_t pulls_bary;
+    uint32_t uses_nonperspective_interp_modes;
     uint32_t barycentric_interp_modes;
     uint32_t max_threads_per_psd_minus1; /* devinfo.max_threads_per_psd - 1 */
     uint8_t varying_locations[NX_MAX_VARYING_SOURCES]; /* user varying + 1, indexed by FS input */
@@ -105,7 +107,9 @@ typedef struct nx_shader_bin {
     uint8_t constant_bti[NX_MAX_RENDER_BUFFERS]; /* Metal buffer slot -> stage BTI (0xff unused) */
     uint8_t texture_bti[NX_MAX_RENDER_TEXTURES]; /* Metal texture slot -> BTI (0 unused) */
     uint8_t texture_dimension[NX_MAX_RENDER_TEXTURES]; /* 1 = 1D array, 2 = 2D, 3 = 3D */
-    uint8_t uses_buffer_table; /* compute：buffer 槽 >= 4 时经 InlineData[0..1] 指向指针表 */
+    uint8_t uses_buffer_table; /* compute：buffer 槽 >= 4 或使用 num_workgroups 时经 InlineData[0..1] 指向指针表 */
+    uint8_t uses_num_workgroups; /* compute：InlineData[2..4] 携带 num_groups[0..2] */
+    uint8_t uses_barrier;        /* compute：使用工作组 barrier（NumberOfBarriers） */
     uint32_t sampler_used_mask; /* bit N = hardware sampler slot N referenced */
     uint8_t inline_sampler_slots[NX_AIR_MAX_INLINE_SAMPLERS]; /* hardware slot, 0xff unused */
 } nx_shader_bin;

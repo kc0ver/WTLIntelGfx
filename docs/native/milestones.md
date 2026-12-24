@@ -158,6 +158,34 @@ watchdog 40 s 杀 WindowServer 并循环重启导致系统卡死；看护脚本�
 QuartzCore 180 个着色器中 150 个可编译，剩 16 个 imageblock 内核与 14 个 Mesa trap。
 `m3_desktop`、GPU 翻页计数与一小时稳定性仍未验收。细节见 [M3 交接](m3-handoff.md)。
 
+**QuartzCore 离屏修复（2026-12-23 晚）**：`m3_quartzcore` 连续 3 次 PASS（`corner=0xffff0000 center=0xff00ff00`）。
+已修：`nx_device_urb_size_kb()` 从 GuC HWCONFIG 取实际 URB 480 KiB（Mesa 静态表默认 768 KiB；Xe-LPG `dev.l3 == NULL`
+时 `intel_get_urb_config()` 回退到 `devinfo->urb.size`），解决 1/2 行 URB 切换导致的 `Xgc` GPU HANG；
+`nx_vs_meta.input_metal_index[]` 按最终 NIR `load_input.base` 重排 `3DSTATE_VERTEX_ELEMENTS`；
+`NXCommandBuffer` 补 label encoder 与 compute/blit 的 `_encoders` 初始化；`m3_quartzcore` 测试改用 sRGB 颜色并去掉
+与空 backing store 矛盾的 `opaque=YES`（驱动输出与 QuartzCore `renderInContext:` CPU 参考一致）。
+`m3_urb_transition` 与 16 项 M1–M3 离屏回归同批 PASS（仅 stage 1–7 离线模式）。
+另：`newBufferWithBytesNoCopy` 的 GEM_USERPTR 零拷贝尝试触发 `pmap_recycle_page` 内核 panic，已回退为拷贝实现。
+
+**真机上屏突破（2026-12-24 晚，`m3-fix20`）**：定位并修复 8×8 均匀色块花屏根因——`3DSTATE_CLIP`
+漏设 `NonPerspectiveBarycentricEnable`（`fixed_frag_lpf_cpf` 使用 `INTERP_MODE_NOPERSPECTIVE` / `BIM_LINEAR_PIXEL`）。
+`nx_ps_meta` 透传 `uses_nonperspective_interp_modes`，`nx_state_render.cpp` 补置该位后，离屏 `CARenderer`
+`CGImage` 探针 64–2880×1800（含 IOSurface）全部 `0` 误差、`block8_unif=0.0%`；真机 WindowServer（`pid=10633`）
+加速启动、液态玻璃正常、无花屏色块、`vbl_hit=488 vbl_miss=0`、无 `NativeXe` 报错。
+剩余阻塞：**帧率仅 ~1–3 fps**（WS 98.2% CPU，每笔 draw 同步 `GEM_WAIT` + 全量重发状态 + 拷屏 `flips=0`）、
+**IOSurface `GEM_USERPTR` 长跑 panic**（fix19 约 39.6 分钟后 panic，缺 `~/src/xe-src` 暂无法重编内核）。
+详见 [findings.md](findings.md) §15 与 [M3 交接](m3-handoff.md)。
+
+**阶段暂停与性能/稳定性现状（2026-12-25，`m3-fix35`）**：
+- 在 `m3-fix20` 消除 8×8 花屏后，经 `m3-fix31`–`m3-fix35` 完成：修复 `3DSTATE_URB_ALLOC_*` 回归伪影（`m3-fix33`）；回退引发 2 分钟 `pmap_recycle_page` panic 的通用 64 项 IOSurface 缓存（`m3-fix32`→`m3-fix33`）；拆分后端 `d->lock` 并接入 `'XGDR'` selector 1 `wsmark`（`m3-fix34`）；加入 `RenderTarget` 定向 8 项 `IOSurface` 缓存、`_execQueue`/`_waitQueue` 双队列 + 3 槽 scratch ring，以及 `compute_average_luma` 的 `load_num_workgroups`/SLM/barrier 离线修复（`m3-fix35`）。
+- **真机实测**：`debug.nvaccel_iop_zcflip=1`、`debug.nvaccel_surface_gpu_on=1` 下，Dock 悬停流畅度进步明显、输入法不再卡顿、滚网页与拖窗口有小幅提升，`async=21933 drop=0 fail=0 timeouts=3`；`batch-stat` 典型 `exec` 由 5.2–6.7 ms 降至 1.0–3.0 ms（重负载可达 4–7 ms），但仍未达到日用稳定 60 Hz。
+- **M3 尚未正式完成（当前暂停点）**：
+  1. 打开「地图」仍触发 WindowServer `SIGABRT`（`WindowServer-2026-12-25-005538.ips`，`compute_average_luma` 离线已过但线上仍崩）；
+  2. 拖动「系统信息」窗口存在视觉暂留（残影）；
+  3. 「终端」客户端区域与「系统信息」左侧栏文字仍缺失（暂缓修复）；
+  4. `m3_desktop` 正式验收与 ≥ 1 小时无 panic 连续稳定性跑测尚未完成。
+  详见 [findings.md](findings.md) §16 与 [M3 交接](m3-handoff.md)。
+
 **风险**：Metal 的隐藏状态（`MTLDeviceSPI`、WindowServer 专用 SPI）；IOSurface 的 tiling/layout；
 崩溃循环会触发内核 panic（`org.nativexe.onscreenwatch` 现在只写 allow-list `-WindowServer`，不再 `kmutil unload`；
 不要在 NMXAccel 正被 WindowServer 使用时执行 `kmutil unload`）。

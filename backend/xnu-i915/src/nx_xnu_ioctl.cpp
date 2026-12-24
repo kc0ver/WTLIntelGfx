@@ -88,3 +88,13 @@ extern "C" int nx_xnu_ioctl(int fd, unsigned long request, void *arg)
     } while (ret == -1 && (errno == EINTR || errno == EAGAIN));
     return ret;
 }
+
+extern "C" int nx_xnu_ws_surface_mark(uint32_t surface_id, int pending)
+{
+    pthread_once(&nx_conn_once, nx_conn_open);
+    if (!nx_conn)
+        return -ENOTSUP;
+    uint64_t in[2] = { (uint64_t)surface_id, pending ? 1ull : 0ull };
+    kern_return_t kr = IOConnectCallScalarMethod(nx_conn, 1, in, 2, NULL, NULL);
+    return kr == KERN_SUCCESS ? 0 : -ENOTSUP;
+}

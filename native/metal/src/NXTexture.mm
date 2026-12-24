@@ -6,13 +6,17 @@
 #include "nx_backend.h"
 
 #include <IOSurface/IOSurface.h>
+#include <atomic>
 #include <errno.h>
+#include <os/lock.h>
 #include <stdarg.h>
 #include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 #include <sys/mman.h>
+#include <time.h>
+#include <unistd.h>
 
 namespace {
 
@@ -53,13 +57,15 @@ const NxFormatInfo *nx_texture_format_info(MTLPixelFormat fmt)
         { MTLPixelFormatR16Uint,        NX_CMD_FMT_R16_UINT,    2, false },
         { MTLPixelFormatRG16Unorm,      NX_CMD_FMT_RG16_UNORM,  4, true },
         { MTLPixelFormatRG16Float,      NX_CMD_FMT_RG16_FLOAT,  4, true },
-        { MTLPixelFormatRG16Uint,       NX_CMD_FMT_RG16_UINT,   4, false },
+        { MTLPixelFormatRG16Uint,       NX_CMD_FMT_RG16_UINT,   4, true },
         { MTLPixelFormatRGBA16Float,    NX_CMD_FMT_RGBA16_FLOAT, 8, true },
         { MTLPixelFormatRGBA16Uint,     NX_CMD_FMT_RGBA16_UINT, 8, false },
         { MTLPixelFormatRGBA8Uint,      NX_CMD_FMT_RGBA8_UINT,  4, false },
         { MTLPixelFormatR32Uint,        NX_CMD_FMT_R32_UINT,    4, false },
         { MTLPixelFormatRG32Float,      NX_CMD_FMT_RG32_FLOAT,  8, true },
         { MTLPixelFormatRGBA32Float,    NX_CMD_FMT_RGBA32_FLOAT, 16, true },
+        { MTLPixelFormatA8Unorm,        NX_CMD_FMT_A8_UNORM,    1, false },
+        { MTLPixelFormatRGBA16Unorm,    NX_CMD_FMT_RGBA16_UNORM, 8, true },
     };
     for (const NxFormatInfo &info : table) {
         if (info.fmt == fmt)
@@ -192,6 +198,39 @@ BOOL nx_mtl_format_renderable(MTLPixelFormat fmt)
     return info && info->renderable;
 }
 
+static bool nx_rt_surfpin_enabled(void)
+{
+    static int is_ws = -1;
+    if (is_ws < 0) {
+        const char *me = getprogname();
+        is_ws = (me && strcmp(me, "WindowServer") == 0) ? 1 : 0;
+    }
+    if (!is_ws)
+        return false;
+    static std::atomic<uint64_t> last_chk{0};
+    static std::atomic<int> enabled{1};
+    const uint64_t now = clock_gettime_nsec_np(CLOCK_UPTIME_RAW);
+    uint64_t prev = last_chk.load(std::memory_order_relaxed);
+    if (now - prev > 1000000000ull &&
+        last_chk.compare_exchange_strong(prev, now, std::memory_order_relaxed)) {
+        enabled.store(access("/Library/XeGfx/nosurfpin", F_OK) != 0 ? 1 : 0, std::memory_order_relaxed);
+    }
+    return enabled.load(std::memory_order_relaxed) != 0;
+}
+
+@implementation NXSurfaceBO
+- (void)dealloc
+{
+    if (_bo && _device && _device->_dev)
+        nx_bo_free(_device->_dev, _bo);
+    _bo = NULL;
+    if (_surface) {
+        CFRelease(_surface);
+        _surface = NULL;
+    }
+}
+@end
+
 @implementation NXTexture
 
 + (BOOL)resolveInstanceMethod:(SEL)sel
@@ -206,6 +245,13 @@ BOOL nx_mtl_format_renderable(MTLPixelFormat fmt)
 
 - (instancetype)initWithDevice:(NXDevice *)dev
                     descriptor:(MTLTextureDescriptor *)desc
+{
+    return [self initWithDevice:dev descriptor:desc zeroFill:YES];
+}
+
+- (instancetype)initWithDevice:(NXDevice *)dev
+                    descriptor:(MTLTextureDescriptor *)desc
+                      zeroFill:(BOOL)zeroFill
 {
     if (!dev || !dev->_dev || !nx_texture_desc_ok(desc))
         return nil;
@@ -281,6 +327,7 @@ BOOL nx_mtl_format_renderable(MTLPixelFormat fmt)
     const NSUInteger levels = desc.mipmapLevelCount ? desc.mipmapLevelCount : 1;
     NSUInteger bpr = 0;
     NSUInteger need = 0;
+    BOOL tiled = NO;
     if (desc.textureType == MTLTextureType3D) {
         uint32_t pitch = 0;
         if (nx_cmd_volume_layout(dev->_devinfo.pci_device, nx_mtl_cmd_format(desc.pixelFormat),
@@ -300,12 +347,36 @@ BOOL nx_mtl_format_renderable(MTLPixelFormat fmt)
         bpr = _levels[0].pitch;
         need = total;
     } else {
-        /* 1D linear surface 的 ISL row pitch 为 128B 对齐，切片连续存放。 */
-        bpr = is_1d_array ? ((width * bpp + 127) & ~(NSUInteger)127)
-                          : ((width * bpp + 63) & ~(NSUInteger)63);
-        if (__builtin_mul_overflow(bpr, is_1d_array ? (NSUInteger)desc.arrayLength : height, &need) ||
-            need == 0)
-            return nil;
+        static const bool s_tile4 = []() {
+            const char *v = getenv("NX_TILE4");
+            return !(v && v[0] == '0');
+        }();
+        const bool want_tile4 = s_tile4 &&
+            desc.textureType == MTLTextureType2D &&
+            desc.arrayLength <= 1 &&
+            desc.storageMode == MTLStorageModePrivate &&
+            !(desc.usage & MTLTextureUsageShaderWrite) &&
+            nx_mtl_format_renderable(desc.pixelFormat) &&
+            desc.pixelFormat != MTLPixelFormatRG16Uint;
+        if (want_tile4) {
+            uint32_t pitch = 0;
+            size_t total = 0;
+            if (nx_cmd_tile4_layout(dev->_devinfo.pci_device, nx_mtl_cmd_format(desc.pixelFormat),
+                                    (uint32_t)width, (uint32_t)height, &total, &pitch) == 0 &&
+                total > 0) {
+                bpr = pitch;
+                need = total;
+                tiled = YES;
+            }
+        }
+        if (!tiled) {
+            /* 1D linear surface 的 ISL row pitch 为 128B 对齐，切片连续存放。 */
+            bpr = is_1d_array ? ((width * bpp + 127) & ~(NSUInteger)127)
+                              : ((width * bpp + 63) & ~(NSUInteger)63);
+            if (__builtin_mul_overflow(bpr, is_1d_array ? (NSUInteger)desc.arrayLength : height, &need) ||
+                need == 0)
+                return nil;
+        }
     }
 
     nx_bo *bo = nx_bo_alloc(dev->_dev, need, err, sizeof(err));
@@ -321,11 +392,32 @@ BOOL nx_mtl_format_renderable(MTLPixelFormat fmt)
                    (unsigned long)height);
         return nil;
     }
-    memset(map, 0, nx_bo_size(bo));
+    if (zeroFill)
+        memset(map, 0, nx_bo_size(bo));
     nx_texture_common_init(self, dev, desc, width, height, bpr, map, bo);
+    _tiled = tiled;
     _mipmapLevels = levels;
     if (levels == 1)
         _levels[0] = {0, (uint32_t)width, (uint32_t)height, (uint32_t)bpr};
+    if (width * height >= 262144) {
+        static uint64_t s_seen[24];
+        static unsigned s_nseen = 0;
+        const uint64_t key = ((uint64_t)desc.storageMode << 48) |
+                             ((uint64_t)(desc.usage & 0xff) << 40) |
+                             ((uint64_t)(desc.pixelFormat & 0xffff) << 24) |
+                             ((uint64_t)(levels & 0xff) << 16) |
+                             ((uint64_t)(tiled ? 1u : 0u));
+        bool found = false;
+        for (unsigned i = 0; i < s_nseen; i++)
+            if (s_seen[i] == key) { found = true; break; }
+        if (!found && s_nseen < 24) {
+            s_seen[s_nseen++] = key;
+            nx_oslog_msg("tex-stat: %lux%lu fmt=%lu storage=%lu usage=0x%lx mip=%lu tiled=%d",
+                         (unsigned long)width, (unsigned long)height,
+                         (unsigned long)desc.pixelFormat, (unsigned long)desc.storageMode,
+                         (unsigned long)desc.usage, (unsigned long)levels, (int)tiled);
+        }
+    }
     return self;
 }
 
@@ -340,13 +432,16 @@ BOOL nx_mtl_format_renderable(MTLPixelFormat fmt)
         !nx_texture_color_format(desc.pixelFormat))
         return nil;
     const NSUInteger bpp = nx_mtl_format_bpp(desc.pixelFormat);
-    NSUInteger rowBytes, imageBytes;
+    NSUInteger rowBytes, lastRow, imageBytes;
+    /* 2D 纹理忽略 bytesPerImage；CA 会传“最后一行结束”的紧凑值（小于 bpr*height）。
+     * 只需确认 offset + (height-1)*bpr + width*bpp 落在 buffer 内。 */
+    (void)bytesPerImage;
     if (!bpp || desc.width > UINT32_MAX || desc.height > UINT32_MAX ||
         bytesPerRow > UINT32_MAX || offset % 64 || bytesPerRow % 64 ||
         __builtin_mul_overflow(desc.width, bpp, &rowBytes) || bytesPerRow < rowBytes ||
-        __builtin_mul_overflow(bytesPerRow, desc.height, &imageBytes) ||
-        bytesPerImage < imageBytes || offset > buffer->_length ||
-        bytesPerImage > buffer->_length - offset)
+        __builtin_mul_overflow(desc.height - 1, bytesPerRow, &lastRow) ||
+        __builtin_add_overflow(lastRow, rowBytes, &imageBytes) ||
+        offset > buffer->_length || imageBytes > buffer->_length - offset)
         return nil;
     void *map = buffer.contents;
     if (!map)
@@ -392,9 +487,9 @@ BOOL nx_mtl_format_renderable(MTLPixelFormat fmt)
                        (unsigned long)(desc ? desc.storageMode : 0));
         return nil;
     }
-    if (nx_texture_depth_format(desc.pixelFormat) || plane > 0 ||
+    if (nx_texture_depth_format(desc.pixelFormat) ||
         desc.textureType != MTLTextureType2D) {
-        nx_texture_log("iosurface texture: unsupported depth/plane/type (fmt=%lu plane=%lu type=%lu)",
+        nx_texture_log("iosurface texture: unsupported depth/type (fmt=%lu plane=%lu type=%lu)",
                        (unsigned long)desc.pixelFormat, (unsigned long)plane,
                        (unsigned long)desc.textureType);
         return nil;
@@ -410,63 +505,156 @@ BOOL nx_mtl_format_renderable(MTLPixelFormat fmt)
                        sw, sh, bpr, base, (unsigned long)desc.width, (unsigned long)desc.height);
         return nil;
     }
-    if (((uintptr_t)base & 4095ull) != 0) {
-        nx_texture_log("texture iosurface base %p is not page aligned", base);
-        return nil;
-    }
-    /* GEM_USERPTR 要求 addr 页对齐、size 为页整数倍。只 pin 实际用到的平面字节数
-     * （bpr * 高度）并按页向上取整：IOSurfaceGetAllocSize 可能包含未被该平面映射的
-     * 尾部填充，按 alloc 取整会 mincore 越界失败（WindowServer 的显示 surface 即如此）。
-     * 再用 mincore 确认这些页确实映射在进程里，避免 pin 到 IOSurface 分配之外的地址。 */
-    const size_t need = (size_t)bpr * sh;
+    /* IOSurface 的 base 可能不是页对齐（例如 CA 的 3840x2160 大图 0x...bc0）；
+     * GEM_USERPTR 要求页对齐，所以向下对齐导入并把页内偏移记在 _bufferOffset 里，
+     * 采样/RT 绑定时再加到 BO 基址上。 */
+    const uintptr_t base_u = (uintptr_t)base;
+    const size_t align_off = (size_t)(base_u & 4095ull);
+    void *aligned = (void *)(base_u & ~(uintptr_t)4095ull);
+    /* 只 pin 实际用到的平面字节数（页内偏移 + bpr * 高度）并按页向上取整：
+     * IOSurfaceGetAllocSize 可能包含未被该平面映射的尾部填充，按 alloc 取整会
+     * mincore 越界失败（WindowServer 的显示 surface 即如此）。再用 mincore 确认
+     * 这些页确实映射在进程里，避免 pin 到 IOSurface 分配之外的地址。 */
+    const size_t need = align_off + (size_t)bpr * sh;
     size_t size = (need + 4095) & ~(size_t)4095;
     if (size == 0) {
         nx_texture_log("texture iosurface has no usable size (bpr=%zu h=%zu)", bpr, sh);
         return nil;
     }
-    {
-        const size_t npages = size / 4096;
-        char *vec = (char *)calloc(npages, 1);
-        if (!vec) {
-            nx_texture_log("texture iosurface mincore alloc failed");
-            return nil;
+    /* 仅缓存 WindowServer 自有的 RenderTarget swapchain IOSurface（最多 8 项 / 192 MiB）：
+     * 实测 fresh 20 MB USERPTR 每次 EXECBUFFER2 需 ~6.6 ms，复用后仅 0.17 ms；
+     * 绝不缓存仅 ShaderRead 的客户端窗口 IOSurface，避免放大 XNU pmap_recycle_page。
+     * 创建 /Library/XeGfx/nosurfpin 可在 1 秒内热关闭并清空缓存。 */
+    const uint32_t sid = IOSurfaceGetID(surface);
+    const bool wantCache = sid != 0 &&
+                           ((desc.usage & MTLTextureUsageRenderTarget) != 0) &&
+                           nx_rt_surfpin_enabled();
+    NXSurfaceBO *cached = nil;
+    if (wantCache) {
+        os_unfair_lock_lock(&dev->_rtSurfCacheLock);
+        NSMutableArray *cache = dev->_rtSurfCache;
+        for (NSUInteger i = 0; i < cache.count; i++) {
+            NXSurfaceBO *e = cache[i];
+            if (e->_surfaceID == sid && e->_plane == plane &&
+                e->_aligned == aligned && e->_size == size) {
+                if (i > 0) {
+                    [cache removeObjectAtIndex:i];
+                    [cache insertObject:e atIndex:0];
+                }
+                cached = e;
+                dev->_rtSurfHits++;
+                break;
+            }
         }
-        const int mc = mincore(base, size, vec);
-        const int mc_errno = errno;
-        free(vec);
-        if (mc != 0) {
-            nx_texture_log("texture iosurface pages for %zu bytes are not mapped (%s); "
-                           "alloc=%zu bpr=%zu h=%zu", size, strerror(mc_errno), alloc, bpr, sh);
-            return nil;
+        if (!cached)
+            dev->_rtSurfMisses++;
+        const uint64_t total = dev->_rtSurfHits + dev->_rtSurfMisses;
+        const uint64_t hits = dev->_rtSurfHits;
+        const uint64_t misses = dev->_rtSurfMisses;
+        const NSUInteger cnt = cache.count;
+        const size_t mb = dev->_rtSurfCacheBytes >> 20;
+        os_unfair_lock_unlock(&dev->_rtSurfCacheLock);
+        if (total && (total % 500 == 0)) {
+            nx_oslog_msg("rt-surf-stat: hits=%llu misses=%llu (%.1f%%) held=%lu bytes=%zuMB",
+                         (unsigned long long)hits, (unsigned long long)misses,
+                         100.0 * (double)hits / (double)total,
+                         (unsigned long)cnt, mb);
         }
+    } else if (dev->_rtSurfCacheBytes > 0 && !nx_rt_surfpin_enabled()) {
+        NSMutableArray *drained = nil;
+        os_unfair_lock_lock(&dev->_rtSurfCacheLock);
+        drained = dev->_rtSurfCache;
+        dev->_rtSurfCache = nil;
+        dev->_rtSurfCacheBytes = 0;
+        os_unfair_lock_unlock(&dev->_rtSurfCacheLock);
+        (void)drained;
     }
 
-    char err[256] = {};
-    nx_bo *bo = nx_bo_import_host(dev->_dev, base, size, err, sizeof(err));
-    if (!bo) {
-        nx_texture_log("texture iosurface import failed: %s", err);
-        return nil;
+    nx_bo *bo = NULL;
+    if (cached) {
+        bo = cached->_bo;
+    } else {
+        {
+            const size_t npages = size / 4096;
+            char *vec = (char *)calloc(npages, 1);
+            if (!vec) {
+                nx_texture_log("texture iosurface mincore alloc failed");
+                return nil;
+            }
+            const int mc = mincore(aligned, size, vec);
+            const int mc_errno = errno;
+            free(vec);
+            if (mc != 0) {
+                nx_texture_log("texture iosurface pages for %zu bytes are not mapped (%s); "
+                               "alloc=%zu bpr=%zu h=%zu", size, strerror(mc_errno), alloc, bpr, sh);
+                return nil;
+            }
+        }
+
+        char err[256] = {};
+        bo = nx_bo_import_host(dev->_dev, aligned, size, err, sizeof(err));
+        if (!bo) {
+            nx_texture_log("texture iosurface import failed: %s", err);
+            return nil;
+        }
+        if (wantCache) {
+            cached = [NXSurfaceBO new];
+            if (cached) {
+                cached->_device = dev;
+                cached->_bo = bo;
+                cached->_surface = (IOSurfaceRef)CFRetain(surface);
+                cached->_surfaceID = sid;
+                cached->_plane = plane;
+                cached->_aligned = aligned;
+                cached->_size = size;
+                cached->_allocSize = alloc;
+                NSMutableArray *evicted = nil;
+                os_unfair_lock_lock(&dev->_rtSurfCacheLock);
+                if (!dev->_rtSurfCache)
+                    dev->_rtSurfCache = [NSMutableArray new];
+                [dev->_rtSurfCache insertObject:cached atIndex:0];
+                dev->_rtSurfCacheBytes += alloc;
+                while (dev->_rtSurfCache.count > 1 &&
+                       (dev->_rtSurfCache.count > 8 || dev->_rtSurfCacheBytes > (192u << 20))) {
+                    NXSurfaceBO *old = [dev->_rtSurfCache lastObject];
+                    dev->_rtSurfCacheBytes -= old->_allocSize;
+                    if (!evicted)
+                        evicted = [NSMutableArray new];
+                    [evicted addObject:old];
+                    [dev->_rtSurfCache removeLastObject];
+                }
+                os_unfair_lock_unlock(&dev->_rtSurfCacheLock);
+                (void)evicted;
+            }
+        }
     }
 
     self = [super init];
     if (!self) {
-        nx_bo_free(dev->_dev, bo);
+        if (!cached)
+            nx_bo_free(dev->_dev, bo);
         return nil;
     }
+    _surfaceBO = cached;
     _surface = (IOSurfaceRef)CFRetain(surface);
+    _surfacePlane = plane;
     nx_texture_common_init(self, dev, desc, desc.width, desc.height, bpr, base, bo);
+    _bufferOffset = align_off;
     _mipmapLevels = 1;
     _levels[0] = {0, (uint32_t)desc.width, (uint32_t)desc.height, (uint32_t)bpr};
-    nx_texture_log("texture import iosurface %lux%lu bpr=%zu alloc=%zu va=0x%llx",
+    if (!cached) {
+        nx_log_msg("texture import iosurface %lux%lu bpr=%zu alloc=%zu va=0x%llx",
                    (unsigned long)desc.width, (unsigned long)desc.height, bpr, alloc,
                    (unsigned long long)nx_bo_gpu_addr(bo));
+    }
     return self;
 }
 
 - (void)dealloc
 {
-    if (_bo && !_buffer && _device && _device->_dev)
+    if (_bo && !_buffer && !_surfaceBO && _device && _device->_dev)
         nx_bo_free(_device->_dev, _bo);
+    _surfaceBO = nil;
     if (_stencil_bo && _device && _device->_dev)
         nx_bo_free(_device->_dev, _stencil_bo);
     _bo = NULL;
@@ -501,7 +689,7 @@ BOOL nx_mtl_format_renderable(MTLPixelFormat fmt)
 - (BOOL)isSparse { return NO; }
 - (MTLTextureSwizzleChannels)swizzle { return MTLTextureSwizzleChannelsDefault; }
 - (IOSurfaceRef)iosurface { return _surface; }
-- (NSUInteger)iosurfacePlane { return 0; }
+- (NSUInteger)iosurfacePlane { return _surfacePlane; }
 - (id<MTLBuffer>)buffer { return _buffer; }
 - (NSUInteger)bufferOffset { return _bufferOffset; }
 - (NSUInteger)bufferBytesPerRow { return _buffer ? _bytesPerRow : 0; }
@@ -540,6 +728,57 @@ BOOL nx_mtl_format_renderable(MTLPixelFormat fmt)
            region.origin.y * lv->pitch + region.origin.x * _bpp;
 }
 
+static inline size_t nx_tile4_byte_offset(uint32_t xb, uint32_t y, uint32_t pitch)
+{
+    const size_t tiles_per_row = pitch >> 7;
+    const size_t tile_idx = (size_t)(y >> 5) * tiles_per_row + (xb >> 7);
+    const size_t tx = xb & 127u;
+    const size_t ty = y & 31u;
+    const size_t in_tile = ((ty >> 3) << 10) | ((tx >> 6) << 9) | (((ty >> 2) & 1u) << 8) |
+                           (((tx >> 4) & 3u) << 6) | ((ty & 3u) << 4) | (tx & 15u);
+    return (tile_idx << 12) | in_tile;
+}
+
+void nx_tile4_copy_linear_to_tiled(uint8_t *dstTiled, uint32_t dstPitch,
+                                   const uint8_t *srcLin, uint32_t srcPitch,
+                                   uint32_t dstXByte, uint32_t dstY,
+                                   uint32_t wBytes, uint32_t h)
+{
+    for (uint32_t row = 0; row < h; row++) {
+        const uint8_t *sp = srcLin + (size_t)row * srcPitch;
+        const uint32_t ty = dstY + row;
+        uint32_t x = 0;
+        while (x < wBytes) {
+            const uint32_t tx = dstXByte + x;
+            const uint32_t rem = 16u - (tx & 15u);
+            const uint32_t chunk = (wBytes - x) < rem ? (wBytes - x) : rem;
+            uint8_t *dp = dstTiled + nx_tile4_byte_offset(tx, ty, dstPitch);
+            memcpy(dp, sp + x, chunk);
+            x += chunk;
+        }
+    }
+}
+
+void nx_tile4_copy_tiled_to_linear(uint8_t *dstLin, uint32_t dstPitch,
+                                   const uint8_t *srcTiled, uint32_t srcPitch,
+                                   uint32_t srcXByte, uint32_t srcY,
+                                   uint32_t wBytes, uint32_t h)
+{
+    for (uint32_t row = 0; row < h; row++) {
+        uint8_t *dp = dstLin + (size_t)row * dstPitch;
+        const uint32_t ty = srcY + row;
+        uint32_t x = 0;
+        while (x < wBytes) {
+            const uint32_t tx = srcXByte + x;
+            const uint32_t rem = 16u - (tx & 15u);
+            const uint32_t chunk = (wBytes - x) < rem ? (wBytes - x) : rem;
+            const uint8_t *sp = srcTiled + nx_tile4_byte_offset(tx, ty, srcPitch);
+            memcpy(dp + x, sp, chunk);
+            x += chunk;
+        }
+    }
+}
+
 - (void)getBytes:(void *)pixelBytes bytesPerRow:(NSUInteger)bytesPerRow
   bytesPerImage:(NSUInteger)bytesPerImage fromRegion:(MTLRegion)region
      mipmapLevel:(NSUInteger)level slice:(NSUInteger)slice
@@ -551,6 +790,14 @@ BOOL nx_mtl_format_renderable(MTLPixelFormat fmt)
     uint8_t *dst = (uint8_t *)pixelBytes;
     const size_t pitch = _levels[level].pitch;
     const size_t row = (size_t)region.size.width * _bpp;
+    if (_tiled) {
+        nx_tile4_copy_tiled_to_linear(dst, (uint32_t)bytesPerRow,
+                                      (const uint8_t *)_cpu, (uint32_t)pitch,
+                                      (uint32_t)(region.origin.x * _bpp),
+                                      (uint32_t)region.origin.y,
+                                      (uint32_t)row, (uint32_t)region.size.height);
+        return;
+    }
     for (NSUInteger z = 0; z < region.size.depth; z++)
         for (NSUInteger y = 0; y < region.size.height; y++)
             memcpy(dst + z * bytesPerImage + y * bytesPerRow,
@@ -568,6 +815,14 @@ BOOL nx_mtl_format_renderable(MTLPixelFormat fmt)
     const uint8_t *src = (const uint8_t *)pixelBytes;
     const size_t pitch = _levels[level].pitch;
     const size_t row = (size_t)region.size.width * _bpp;
+    if (_tiled) {
+        nx_tile4_copy_linear_to_tiled((uint8_t *)_cpu, (uint32_t)pitch,
+                                      src, (uint32_t)bytesPerRow,
+                                      (uint32_t)(region.origin.x * _bpp),
+                                      (uint32_t)region.origin.y,
+                                      (uint32_t)row, (uint32_t)region.size.height);
+        return;
+    }
     for (NSUInteger z = 0; z < region.size.depth; z++)
         for (NSUInteger y = 0; y < region.size.height; y++)
             memcpy(dst + z * _volumeSlicePitch + y * pitch,

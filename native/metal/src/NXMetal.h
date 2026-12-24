@@ -10,6 +10,7 @@
 #import <IOSurface/IOSurface.h>
 #include <dispatch/dispatch.h>
 #include <mach/mach.h>
+#include <os/lock.h>
 
 #include "nx_air.h"
 #include "nx_backend.h"
@@ -63,18 +64,42 @@ BOOL nx_mtl_format_supported(MTLPixelFormat fmt);
 BOOL nx_mtl_format_renderable(MTLPixelFormat fmt);
 
 // Metal 设备。一个进程一个实例；持有 backend（xnu-i915）的 nx_device。
+#define NX_RENDER_STATE_SLICES 256
+#define NX_RENDER_SCRATCH_SLOTS 3
 @interface NXDevice : MTLIOAccelDevice <MTLDevice, MTLDeviceSPI> {
 @public
     nx_device *_dev;
     mach_port_t _accelPort;
     nx_devinfo _devinfo;
+    uint32_t _urbSizeKb;
     NSMutableDictionary *_clearPipelineCache;
-    dispatch_queue_t _execQueue;   /* 设备级串行执行队列：command buffer 异步提交按顺序执行 */
+    dispatch_queue_t _execQueue;   /* 设备级串行提交队列：构建命令并执行 EXECBUFFER2 */
+    dispatch_queue_t _waitQueue;   /* 设备级串行完成队列：执行 GEM_WAIT、释放槽位并触发完成回调 */
+    nx_bo *_renderStateBO[NX_RENDER_SCRATCH_SLOTS]; /* 3 槽复用 256x8KB (2 MiB) 状态池 */
+    void *_renderStateMap[NX_RENDER_SCRATCH_SLOTS];
+    nx_bo *_renderBatchBO[NX_RENDER_SCRATCH_SLOTS]; /* 3 槽复用批处理命令缓冲 */
+    nx_cmd_buf *_renderCmdBuf[NX_RENDER_SCRATCH_SLOTS];
+    dispatch_semaphore_t _renderSlotFree[NX_RENDER_SCRATCH_SLOTS];
+    uint32_t _renderNextSlot;
+    NSMutableArray<NXTexture *> *_snapshotCache; /* 复用的 render-target 自采样快照（最多 32 张） */
+    NXRenderPipelineState *_copyPipeline;        /* GPU targetSnapshot 拷贝管线（txf，按需编译） */
+    os_unfair_lock _rtSurfCacheLock;             /* 仅缓存 WindowServer RenderTarget IOSurface（最多 8 项 / 192 MiB） */
+    NSMutableArray *_rtSurfCache;
+    size_t _rtSurfCacheBytes;
+    uint64_t _rtSurfHits;
+    uint64_t _rtSurfMisses;
 }
 - (id)nx_newLibraryWithData:(NSData *)bytes error:(NSError **)err;
 - (id<MTLTexture>)newTextureWithDescriptor:(MTLTextureDescriptor *)descriptor
                                  iosurface:(IOSurfaceRef)surface
                                      plane:(NSUInteger)plane;
+- (NXTexture *)nx_snapshotTextureForFormat:(MTLPixelFormat)fmt
+                                     width:(NSUInteger)width
+                                    height:(NSUInteger)height
+                                    levels:(NSUInteger)levels;
+- (BOOL)nx_ensureRenderScratchSlot:(uint32_t)slot batchBytes:(size_t)batchBytes error:(NSError **)err;
+- (void)nx_drainWaitQueue;
+- (NXRenderPipelineState *)nx_copyPipelineWithError:(NSError **)err;
 - (NXRenderPipelineState *)nx_clearPipelineWithColorFormat:(MTLPixelFormat)colorFormat
                                                 writeColor:(BOOL)writeColor
                                                      color:(MTLClearColor)color
@@ -122,6 +147,20 @@ BOOL nx_mtl_format_renderable(MTLPixelFormat fmt);
 }
 @end
 
+// 仅用于 WindowServer RenderTarget swapchain IOSurface 的共享 BO 缓存（最多 8 项 / 192 MiB）。
+@interface NXSurfaceBO : NSObject {
+@public
+    __unsafe_unretained NXDevice *_device;
+    nx_bo *_bo;
+    IOSurfaceRef _surface;
+    uint32_t _surfaceID;
+    NSUInteger _plane;
+    void *_aligned;
+    size_t _size;
+    size_t _allocSize;
+}
+@end
+
 // 纹理可持有自有 BO、导入 IOSurface，或引用 NXBuffer 中的一段线性内存。
 #define NX_MAX_TEXTURE_MIP_LEVELS 16
 @interface NXTexture : NSObject <MTLTexture> {
@@ -131,6 +170,8 @@ BOOL nx_mtl_format_renderable(MTLPixelFormat fmt);
     nx_bo *_stencil_bo;
     void *_cpu;
     IOSurfaceRef _surface;
+    NSUInteger _surfacePlane;
+    NXSurfaceBO *_surfaceBO;
     NXBuffer *_buffer;
     NSUInteger _bufferOffset;
     NSUInteger _width, _height, _depth;
@@ -146,10 +187,14 @@ BOOL nx_mtl_format_renderable(MTLPixelFormat fmt);
     NSInteger _textureTypeRaw;
     NSUInteger _mipmapLevels;
     nx_cmd_texture_level _levels[NX_MAX_TEXTURE_MIP_LEVELS];
+    BOOL _tiled;
     NSString *_label;
 }
 - (instancetype)initWithDevice:(NXDevice *)dev
                     descriptor:(MTLTextureDescriptor *)desc;
+- (instancetype)initWithDevice:(NXDevice *)dev
+                    descriptor:(MTLTextureDescriptor *)desc
+                      zeroFill:(BOOL)zeroFill;
 - (instancetype)initWithBuffer:(NXBuffer *)buffer
                     descriptor:(MTLTextureDescriptor *)desc
                         offset:(NSUInteger)offset
@@ -175,6 +220,19 @@ BOOL nx_mtl_format_renderable(MTLPixelFormat fmt);
     float _lodMin, _lodMax, _lodBias;
 }
 @end
+
+#ifdef __cplusplus
+bool nx_inline_sampler(const NmAirInlineSamplerInfo &in, nx_cmd_sampler *out);
+nx_cmd_sampler nx_cmd_sampler_from_mtl(NXSamplerState *s);
+void nx_tile4_copy_linear_to_tiled(uint8_t *dstTiled, uint32_t dstPitch,
+                                   const uint8_t *srcLin, uint32_t srcPitch,
+                                   uint32_t dstXByte, uint32_t dstY,
+                                   uint32_t wBytes, uint32_t h);
+void nx_tile4_copy_tiled_to_linear(uint8_t *dstLin, uint32_t dstPitch,
+                                   const uint8_t *srcTiled, uint32_t srcPitch,
+                                   uint32_t srcXByte, uint32_t srcY,
+                                   uint32_t wBytes, uint32_t h);
+#endif
 
 // MTLFence：单 command buffer 内 encoder 之间的同步标记。本实现各 encoder 同步串行，
 // update/wait 语义由执行顺序直接满足（记录并校验对象设备）。
@@ -263,6 +321,7 @@ typedef struct nx_mtl_draw {
     NXDevice *_device;
     NXRenderPipelineState *_pipeline;
     NXTexture *_colorTexture;
+    NSUInteger _colorLevel, _colorSlice, _colorDepthPlane;
     NXTexture *_depthTexture;
     NXTexture *_stencilTexture;
     nx_mtl_buffer_binding _vertexBuffers[NX_MAX_RENDER_BUFFERS];
@@ -289,19 +348,64 @@ typedef struct nx_mtl_draw {
     MTLScissorRect _scissor;
     BOOL _haveScissor;
     float _blendColor[4];
-    nx_mtl_draw _draws[64];
+    nx_mtl_draw *_draws;
+    unsigned _drawsCap;
     unsigned _numDraws;
+    NXTexture *_snapshotUsed;
     BOOL _ended;
     NSString *_label;
 }
 - (int)nx_executeWithError:(NSError **)err;
 @end
 
+#ifdef __cplusplus
+#define NX_RENDER_BATCH_MAX_BOS 256
+struct nx_render_async_wait {
+    NXDevice *dev;
+    uint32_t slot;
+    uint32_t batch_handle;
+    uint32_t draws;
+    uint32_t bos;
+    uint32_t reason;
+    uint64_t exec_us;
+    uint64_t t0_ns;
+    bool valid;
+};
+struct nx_render_batch {
+    NXDevice *dev;
+    nx_cmd_buf *cb;
+    nx_bo *state_bo;
+    uint8_t *state_base_map;
+    uint64_t state_base_addr;
+    uint32_t slot;
+    bool slot_held;
+    nx_bo *bos[NX_RENDER_BATCH_MAX_BOS];
+    uint8_t bo_writable[NX_RENDER_BATCH_MAX_BOS];
+    uint8_t bo_read[NX_RENDER_BATCH_MAX_BOS];
+    size_t n_bos;
+    unsigned slice;
+    unsigned pending;
+    uint64_t instr_base;
+    uint32_t instr_pages;
+    bool sba_valid;
+};
+int nx_render_batch_begin(NXDevice *dev, nx_render_batch *b, NSError **err);
+void nx_render_batch_reset(nx_render_batch *b);
+void nx_render_batch_end(nx_render_batch *b);
+int nx_render_batch_flush(nx_render_batch *b, NSError **err);
+int nx_render_batch_flush_async(nx_render_batch *b, nx_render_async_wait *outWait, NSError **err);
+int nx_render_async_wait_complete(const nx_render_async_wait *w, NSError **err);
+@interface NXRenderCommandEncoder (NXBatchExec)
+- (int)nx_executeWithBatch:(nx_render_batch *)batch error:(NSError **)err;
+@end
+#endif
+
 @interface NXBlitCommandEncoder : NSObject <MTLBlitCommandEncoder> {
 @public
     NXDevice *_device;
     NSString *_label;
     NSMutableArray *_operations;
+    NSMutableSet<NSNumber *> *_writtenSurfaceIDs;
     NSError *_error;
     BOOL _ended;
 }
@@ -317,6 +421,7 @@ typedef struct nx_mtl_draw {
     nx_bo *_code_bo;
     BOOL _compiled;
     uint32_t _local_size[3];
+    nx_cmd_sampler _inlineSamplers[NX_MAX_RENDER_SAMPLERS];
     NSString *_label;
 }
 - (int)nx_ensureCompiledForLocalSize:(const uint32_t *)ls error:(NSError **)err;
@@ -349,26 +454,70 @@ typedef struct nx_mtl_draw {
     NSTimeInterval _gpuStartTime;
     NSTimeInterval _gpuEndTime;
     BOOL _retainedReferences;
+    BOOL _wsKernelWaits;
+    NSArray<NSNumber *> *_wsMarkedSurfaces;
+}
+@end
+
+// MTLSharedEvent：CA 用它跨 command buffer 同步（encodeSignalEvent / encodeWaitForEvent）。
+@interface NXSharedEvent : NSObject <MTLSharedEvent> {
+@public
+    NXDevice *_device;
+    NSCondition *_cond;
+    uint64_t _signaledValue;
+    NSString *_label;
+    NSMutableArray *_notifications;
+}
+- (void)nx_setSignaledValue:(uint64_t)value;
+@end
+
+// command buffer 内的 event 信号/等待操作（保持与 encoder 的相对顺序）。
+@interface NXEventOp : NSObject {
+@public
+    id<MTLEvent> _event;
+    uint64_t _value;
+    BOOL _signal;
 }
 @end
 
 // compute encoder：收集 pipeline、buffer 绑定与 dispatch 参数，commit 时提交。
+// 一次 compute dispatch 的状态快照（同一 encoder 可编码多个 dispatch，如 MPS 两趟模糊）。
+@interface NXComputeDispatch : NSObject {
+@public
+    NXComputePipelineState *_pipeline;
+    NXBuffer *_buffers[32];
+    NSUInteger _offsets[32];
+    id<MTLTexture> _textures[NX_MAX_COMPUTE_TEXTURES];
+    id<MTLSamplerState> _samplers[NX_MAX_RENDER_SAMPLERS];
+    uint8_t _bytesData[8][4096];
+    uint32_t _bytesLen[8];
+    BOOL _hasBytes[32];
+    uint32_t _local_size[3];
+    uint32_t _num_groups[3];
+    uint32_t _tgMemBytes[32];
+}
+@end
+
 @interface NXComputeCommandEncoder : NSObject <MTLComputeCommandEncoder> {
 @public
     NXDevice *_device;
     NXComputePipelineState *_pipeline;
     NXBuffer *_buffers[32];
     NSUInteger _offsets[32];
-    uint8_t _bytesData[8][64];
+    id<MTLTexture> _textures[NX_MAX_COMPUTE_TEXTURES];
+    id<MTLSamplerState> _samplers[NX_MAX_RENDER_SAMPLERS];
+    uint8_t _bytesData[8][4096];
     uint32_t _bytesLen[8];
     BOOL _hasBytes[32];
     uint32_t _local_size[3];
     uint32_t _num_groups[3];
+    uint32_t _tgMemBytes[32];
     BOOL _haveDispatch;
     BOOL _dispatchThreads;
     BOOL _ended;
     MTLDispatchType _dispatchType;
     NSString *_label;
+    NSMutableArray *_dispatches;
 }
 - (int)nx_executeWithError:(NSError **)err;
 @end
