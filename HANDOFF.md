@@ -38,9 +38,13 @@
   - 确认 `debug.xegfx_gt_min=2000` 可将相同负载 `wait` 从 `5.7–5.9 ms` 降至 `4.1–4.5 ms`（-28%）。
 - **`m3-fix60`（12/12 M3 PASS，当前装机，P0 完成）**：
   - 默认关闭 `shm-bypass -> GEM_USERPTR`（仅 `/Library/XeGfx/allowshmbypass` 可重开），`_shmSurfCache` 扩至 `256 MiB`；
-  - 实机 `WindowServer[10378]`：`upF=0.0(0.0MB)`、`exec` 降至 **`1.15–1.54 ms`**（轻负载 `avg=2.02 ms`）、`shm-stat` 稳态 `cp≈2.38 ms`、`error:/draw-drop:/shm-bypass:` 均为 `0`；
+  - 6 分钟稳态 `WindowServer[10378]`：`upF=0.0(0.0MB)`、`exec=0.98–1.28 ms`、`avg=5.23–6.16 ms`、`rt-surf-stat=99.5%`、`shm-stat` 4,500 次 `17.2 MB` 均值 `2.60 ms`（`byp=0`、`skip=0`）、`error:/draw-drop:/shm-bypass:` 均为 `0`；
   - `nx_compile.cpp` 缓存升级 `NXSC-v2|mesa-26.2.5`（移除 `__DATE__|__TIME__`），补齐 `st.st_size` / `EINTR` / `fork` fallback 存缓存 / `nir_serialize(..., false)`。
-- **下一步（按 `docs/native/breakthrough-plan.md` P1 开始）**：`backend/xnu-i915` `d->next_va` VA 合并回收、评估 `gt_min` 升频、落地 `tests/m3_desktop`、连续 ≥ 1 小时稳定性验收。
+- **`m3-fix61`（12/12 M3 PASS，已构建 `out/m3-fix61/metal/NXMTLDriver`，待装机）**：
+  - P1.1 `backend/xnu-i915` `d->next_va` 改为 `std::map` 双向合并 `free_va`（`1 MiB` 对齐，`GEM_CLOSE` 成功后回收）；
+  - P1.2 完成 `gt_min` `800`/`1600`/`2000` 三档实测（`2000`：`wait=4.20–4.40 ms`、`avg=5.74–5.99 ms`、`max=9.40–10.71 ms`）；
+  - P1.3 落地 `tests/m3_desktop.sh`（即时验收 PASS）。
+- **下一步**：装机 `m3-fix61` 并启动 `bash tests/m3_desktop.sh --duration 3600`（P1.4），同时筹备 **P2（`vram_tag` / `I915_EXEC_BLT` 搬离 `copyPs`）** 以进一步突破 `wait=4.2 ms` 与 `shm cp=2.6 ms` 的体感流畅度上限。
 
 ## 5. 工作区与常用命令
 

@@ -620,6 +620,22 @@ id dev = [[NSClassFromString(@"NVMTLDevice") alloc] initWithAcceleratorPort:svc]
   - **`shm-stat` 稳态拷贝 `2.38 ms`（16.7 MB ≈ 7.0 GB/s）**：`tot=200` 时 `avg(cp)=3881 µs`，`tot=500` 时降至 `2982 µs`（`hits=448 recopy=448 miss=52 reuse=464 byp=0 held=32 bytes=242MB`），折算后 300 次稳态均值 **`2382 µs`**；`shm-slow(kept)` 仅登录初期出现 6 次（`n=5`, `cp=3976 µs`）。
   - 当前批耗时结构已彻底反转：`wait` 占 ~78%（`5.86 / 7.38 ms`），下一步 P1（`d->next_va` 回收、评估 `gt_min` 升频、`m3_desktop`、≥1 小时稳定性）与 P2（`vram_tag` / `I915_EXEC_BLT` 搬离 `copyPs`）均可直接带来线性收益。
 
+### 21.6 P1.1–P1.3 进展：`m3-fix60` 稳态、`gt_min` 三档实测与 `m3-fix61` VA 回收（2026-12-25 19:33）
+
+- **`m3-fix60` 6 分钟稳态（`tests/m3_desktop.sh` 即时验收 PASS，`WindowServer[10378]`）**：
+  - `rt-surf-stat: hits=4977 misses=23 (99.5%) held=23 bytes=142MB`；
+  - `shm-stat: hits=4414(skip=0 recopy=4414) miss=86 reuse=4458 byp=0 held=14 bytes=242MB avg(lock=11 cp=2601 ul=8)us avg=17.2MB`（连续 4,500 次 `17.2 MB` 拷贝均值 **`2.60 ms`**、`byp=0`）；
+  - `batch-stat`: 同负载 `d=24.5 bo=38.5 cp=4.0(9.9M)` 稳定 **`exec=983–1275 µs`**（首次压破 1 ms）、**`avg=5232–6157 µs`**（较 `m3-fix58` `9.85–10.63 ms` **砍半**）、`upF=0.0(0.0MB)`、`0 error / 0 draw-drop / 0 shm-bypass / 0 panic`。
+  - **新线索**：`skip=0 recopy=4414` 说明客户端 `seed` 几乎每次绑定都在变，主线程仍有 `2.60 ms` 同步拷贝开销（P2 切 `vram_tag` / `I915_EXEC_BLT` 的核心目标）。
+- **`gt_min` 三档同负载 A/B（`m3-fix60`，`d=24.5 bo=38.5 cp=4.0(9.9M) upF=0.0`）**：
+  - `800 MHz`：`wait=6370 µs`、`avg=8128 µs`、`max=13613 µs`；
+  - `1600 MHz`：`wait=4707–5005 µs`（-24%）、`avg=6494–6605 µs`（-20%）、`max=10587–13532 µs`；
+  - `2000 MHz`：**`wait=4196–4400 µs`（-33%）**、**`avg=5736–5989 µs`（-29%）**、**`max=9404–10706 µs`**（远低于 60 Hz 帧预算 `16.6 ms`）。
+- **`m3-fix61`（已编译通过 12/12 M3 离屏回归，待装机）**：
+  - `backend/xnu-i915/src/nx_backend_xnu.cpp`：`d->next_va` 单调 bump allocator 替换为 `std::map<uint64_t, uint64_t> free_va` 双向合并回收 free-list（`1 MiB` 对齐，末尾相邻空闲段直接回退 `next_va`，`GEM_CLOSE` 成功后归还 VA）；`nx_device` 改用 `new`/`delete` 构造。
+- **`tests/m3_desktop.sh`**：已落地，支持即时检查与 `--duration 3600` 1 小时连续稳定性验收。
+
+
 
 
 

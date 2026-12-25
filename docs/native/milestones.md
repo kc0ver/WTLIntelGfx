@@ -190,9 +190,10 @@ QuartzCore 180 个着色器中 150 个可编译，剩 16 个 imageblock 内核�
     - `m3-fix56`/`57` 彻底定位「终端」客户区与「系统信息」左侧栏缺字根因（`nvmtl-allow.txt` 未放行导致回退残缺软件 `OGL`），放行后恢复；
     - `m3-fix58` 将 `nx_compile.cpp` 改为 4 槽并发 + 磁盘着色器缓存（`Terminal`/`System Information` 启动 `11–28s` → `< 0.5s`），并修 `_shmSlowSids` `(w, h, bpr, fmt)` 校验；
     - `m3-fix59`（12/12 M3 离屏 PASS，当前装机 `WindowServer[8290]`）保活 `_shmSurfCache` 的 `IOSurfaceRef`（跨进程 `2880×1578` 探针 `7.5 ms → 1.1 ms`；实机 `cp` `7.6–31.0 ms → 4.4–5.8 ms`）、将 `-[NXSurfaceBO dealloc]` 的 `_isShmem` BO 回收延后至 `_waitQueue`、拦截 `newLibraryWithStitchedDescriptor:error:` 防 `CoreImage` 崩溃；`-SecurityAgent` + `!*` 成功进入加速桌面（24 种进程）。
-    - `m3-fix60`（12/12 M3 PASS，当前装机 `WindowServer[10378]`）：默认关闭 `shm-bypass -> GEM_USERPTR`（`upF=0.0(0.0MB)`、`exec` `3.95–5.39 ms → 1.15–1.54 ms`、`shm-stat` 稳态 `cp≈2.38 ms`、`error:/draw-drop:/shm-bypass:` 均为 `0`），并加固 `nx_compile.cpp` `NXSC-v2` 缓存（移除 `__DATE__|__TIME__`）。
-  - **M3 尚未正式完成（剩余 P1 硬指标，完整计划见 [breakthrough-plan.md](breakthrough-plan.md)）**：
-    1. `backend/xnu-i915` ppGTT VA 回收、复测 `gt_min` 升频、`m3_desktop` 正式验收用例与连续 ≥ 1 小时无 panic / 无 `WindowServer` 崩溃验收。
+    - `m3-fix60`（12/12 M3 PASS，当前装机 `WindowServer[10378]`）：默认关闭 `shm-bypass -> GEM_USERPTR`（`upF=0.0(0.0MB)`、`exec=0.98–1.28 ms`、`avg=5.23–6.16 ms`、`shm-stat` 4,500 次均值 `2.60 ms`、`byp=0`、`rt-surf-stat=99.5%`、`error:/draw-drop:/shm-bypass:` 均为 `0`），并加固 `nx_compile.cpp` `NXSC-v2` 缓存（移除 `__DATE__|__TIME__`）。
+    - `m3-fix61`（12/12 M3 PASS，待装机）：完成 P1.1 `backend/xnu-i915` ppGTT VA 双向合并 free-list、P1.2 `gt_min` 三档实测（`2000` `wait=4.20–4.40 ms` / `max=9.40–10.71 ms`）与 P1.3 `tests/m3_desktop.sh`（即时 PASS）。
+  - **M3 尚未正式完成（仅剩 P1.4，完整计划见 [breakthrough-plan.md](breakthrough-plan.md)）**：
+    1. 装机 `m3-fix61` 并跑满 `bash tests/m3_desktop.sh --duration 3600`（≥ 1 小时无 panic / 无 `WindowServer` 崩溃验收）。
   - **内核边界（缺源码，不阻塞 M3 关门）**：鼠标指针切换破碎（`XeGfxIntelFB 0.10.4`）。
   详见 [breakthrough-plan.md](breakthrough-plan.md)、[findings.md](findings.md) §16–§21 与 [HANDOFF.md](../../HANDOFF.md)。
 

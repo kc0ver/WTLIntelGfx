@@ -30,14 +30,11 @@
 
 目标：**完成 M3 全部硬验收条件，正式宣布 M3 收官。**
 
-- [ ] **P1.1 ppGTT VA 回收**（[backend/xnu-i915/src/nx_backend_xnu.cpp](../../backend/xnu-i915/src/nx_backend_xnu.cpp)）
-  - 将 `d->next_va` 单调只增 bump allocator 改为带合并的 free-list（按 `1 MiB` 对齐回收），防止长跑会话永久泄漏 ppGTT 虚拟地址。
-- [ ] **P1.2 评估 SLPC `gt_min` 升频策略**
-  - 实测 `debug.xegfx_gt_min=2000` 让 GPU `wait` 降 28%（`5.8 ms → 4.2 ms`）。在 P0 消掉 `exec=4 ms` 后复测 `gt_min=800` vs `1600` vs `2000` 的帧率、功耗与温度表现，决定是否纳入默认启动参数或按活跃状态动态调节。
-- [ ] **P1.3 落地 `tests/m3_desktop` 验收脚本**
-  - 自动化采集与断言：`WindowServer` 存活时间、`mapped=5`、`stage=7`、`agdc=1`、`fb=1`、`zcflip=1`、`drop=0`、`fail=0`、`timeouts`、`0` 条新 `.ips` / `.panic`、周期性 `batch-stat` / `shm-stat` / `rt-surf-stat` 摘要。
-- [ ] **P1.4 连续 ≥ 1 小时真机稳定性验收**
-  - 在日常桌面负载（`WindowServer` + `Terminal` + `System Information` + Electron/浏览器等，按当时稳定的白名单策略）连续运行 ≥ 1 小时，无 `pmap_recycle_page` / `zone_require` panic、无 `WindowServer` 崩溃、无画面退化 → **标记 M3 完成**。
+- [x] **P1.1 ppGTT VA 回收**（[backend/xnu-i915/src/nx_backend_xnu.cpp](../../backend/xnu-i915/src/nx_backend_xnu.cpp)，`m3-fix61`）
+  - 已替换为 `std::map<uint64_t, uint64_t> free_va` 双向合并 free-list（`1 MiB` 对齐，`GEM_CLOSE` 成功后归还，末尾直接回退 `next_va`）；12/12 M3 离屏 PASS，待装机验证。
+- [x] **P1.2 评估 SLPC `gt_min` 升频策略**（已完成 `m3-fix60` 同负载三档实测：`800` → `avg=8.13 ms`、`1600` → `avg=6.49–6.61 ms`、`2000` → `avg=5.74–5.99 ms / wait=4.20–4.40 ms / max=9.40–10.71 ms`）
+- [x] **P1.3 落地 `tests/m3_desktop.sh` 验收脚本**（即时验收已在 `WindowServer[10378]` PASS：`0 error / 0 draw-drop / 0 shm-bypass / drop=0 / fail=0`）
+- [ ] **P1.4 连续 ≥ 1 小时真机稳定性验收**（`bash tests/m3_desktop.sh --duration 3600`；建议先装机 `m3-fix61` 再启动 1 小时验收）
 
 ### P2：M4 质变 — 对齐同类项目核心架构
 

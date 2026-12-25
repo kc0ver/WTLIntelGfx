@@ -14,6 +14,8 @@
 
 #include <errno.h>
 #include <fcntl.h>
+#include <map>
+#include <new>
 #include <pthread.h>
 #include <stdint.h>
 #include <stdio.h>
@@ -27,6 +29,7 @@ namespace {
 
 constexpr uint64_t kNxVaStart = 0x200000ull;      // 2 MiB（1 MiB 对齐）
 constexpr uint64_t kNxVaAlign = 0x100000ull;      // 1 MiB（Tile4 深度/模板 surface 要求 1 MiB 对齐）
+constexpr uint64_t kNxVaLimit = 1ull << 48;       // 48-bit ppGTT
 constexpr int64_t kNxWaitTimeoutNs = 5'000'000'000ll;
 
 uint64_t nx_align_up(uint64_t v, uint64_t a)
@@ -50,6 +53,7 @@ struct nx_bo {
     nx_device *dev;
     uint32_t handle;
     uint64_t gpu_va;
+    uint64_t va_size;   // 1 MiB 对齐后的 ppGTT VA 跨度，释放时归还 free_va
     size_t size;        // 页对齐后的实际大小
     void *map;          // nx_bo_map 成功后保持到 nx_bo_free
     bool userptr;       // GEM_USERPTR：map 是调用方的页，不能 munmap
@@ -59,8 +63,9 @@ struct nx_device {
     int fd;
     uint32_t ctx_id;
     uint64_t next_va;
+    std::map<uint64_t, uint64_t> free_va; // [start -> len]，双向合并的空闲 ppGTT VA 段
     uint32_t chipset;
-    /* 保护 d->next_va、bo->map 惰性映射与 EXECBUFFER2 提交串行化；
+    /* 保护 d->next_va / d->free_va、bo->map 惰性映射与 EXECBUFFER2 提交串行化；
      * GEM_CREATE / GEM_USERPTR / GEM_CLOSE / GEM_WAIT 均在锁外执行，避免阻塞主线程。 */
     pthread_mutex_t lock;
 };
@@ -68,6 +73,49 @@ struct nx_device {
 namespace {
 void nx_dev_lock(nx_device *d) { pthread_mutex_lock(&d->lock); }
 void nx_dev_unlock(nx_device *d) { pthread_mutex_unlock(&d->lock); }
+
+uint64_t nx_va_alloc_locked(nx_device *d, uint64_t len)
+{
+    for (auto it = d->free_va.begin(); it != d->free_va.end(); ++it) {
+        if (it->second >= len) {
+            const uint64_t base = it->first;
+            const uint64_t rem = it->second - len;
+            d->free_va.erase(it);
+            if (rem > 0)
+                d->free_va.emplace(base + len, rem);
+            return base;
+        }
+    }
+    if (d->next_va > kNxVaLimit || len > kNxVaLimit - d->next_va)
+        return 0;
+    const uint64_t base = d->next_va;
+    d->next_va += len;
+    return base;
+}
+
+void nx_va_free_locked(nx_device *d, uint64_t start, uint64_t len)
+{
+    if (!d || !start || !len)
+        return;
+    auto it = d->free_va.lower_bound(start);
+    if (it != d->free_va.begin()) {
+        auto prev = it;
+        --prev;
+        if (prev->first + prev->second == start) {
+            start = prev->first;
+            len += prev->second;
+            d->free_va.erase(prev);
+        }
+    }
+    if (it != d->free_va.end() && start + len == it->first) {
+        len += it->second;
+        d->free_va.erase(it);
+    }
+    if (start + len == d->next_va)
+        d->next_va = start;
+    else
+        d->free_va.emplace(start, len);
+}
 } // namespace
 
 extern "C" uint32_t nx_device_urb_size_kb(nx_device *d)
@@ -152,7 +200,7 @@ extern "C" nx_device *nx_device_open(const char *node, char *err, size_t errlen)
         return NULL;
     }
 
-    nx_device *d = static_cast<nx_device *>(calloc(1, sizeof(*d)));
+    nx_device *d = new (std::nothrow) nx_device{};
     if (!d) {
         drm_i915_gem_context_destroy cd{};
         cd.ctx_id = cc.ctx_id;
@@ -184,7 +232,7 @@ extern "C" void nx_device_close(nx_device *d)
         close(d->fd);
     }
     pthread_mutex_destroy(&d->lock);
-    free(d);
+    delete d;
 }
 
 extern "C" nx_bo *nx_bo_alloc(nx_device *d, size_t size, char *err, size_t errlen)
@@ -210,13 +258,23 @@ extern "C" nx_bo *nx_bo_alloc(nx_device *d, size_t size, char *err, size_t errle
         nx_err(err, errlen, "nx_bo_alloc: out of memory");
         return NULL;
     }
+    const uint64_t va_size = nx_align_up(alloc_size, kNxVaAlign);
+    nx_dev_lock(d);
+    const uint64_t va = nx_va_alloc_locked(d, va_size);
+    nx_dev_unlock(d);
+    if (!va) {
+        drm_gem_close cls{};
+        cls.handle = create.handle;
+        (void)nx_xnu_ioctl(d->fd, DRM_IOCTL_GEM_CLOSE, &cls);
+        free(bo);
+        nx_err(err, errlen, "nx_bo_alloc: ppGTT VA space exhausted");
+        return NULL;
+    }
     bo->dev = d;
     bo->handle = create.handle;
     bo->size = alloc_size;
-    nx_dev_lock(d);
-    bo->gpu_va = d->next_va;
-    d->next_va += nx_align_up(alloc_size, kNxVaAlign);
-    nx_dev_unlock(d);
+    bo->gpu_va = va;
+    bo->va_size = va_size;
     return bo;
 }
 
@@ -243,15 +301,25 @@ extern "C" nx_bo *nx_bo_import_host(nx_device *d, void *addr, size_t size, char 
         nx_err(err, errlen, "nx_bo_import_host: out of memory");
         return NULL;
     }
+    const uint64_t va_size = nx_align_up(size, kNxVaAlign);
+    nx_dev_lock(d);
+    const uint64_t va = nx_va_alloc_locked(d, va_size);
+    nx_dev_unlock(d);
+    if (!va) {
+        drm_gem_close cls{};
+        cls.handle = up.handle;
+        (void)nx_xnu_ioctl(d->fd, DRM_IOCTL_GEM_CLOSE, &cls);
+        free(bo);
+        nx_err(err, errlen, "nx_bo_import_host: ppGTT VA space exhausted");
+        return NULL;
+    }
     bo->dev = d;
     bo->handle = up.handle;
     bo->size = size;
     bo->map = addr;
     bo->userptr = true;
-    nx_dev_lock(d);
-    bo->gpu_va = d->next_va;
-    d->next_va += nx_align_up(size, kNxVaAlign);
-    nx_dev_unlock(d);
+    bo->gpu_va = va;
+    bo->va_size = va_size;
     return bo;
 }
 
@@ -263,6 +331,8 @@ extern "C" void nx_bo_free(nx_device *d, nx_bo *bo)
     bool userptr = bo->userptr;
     size_t size = bo->size;
     uint32_t handle = bo->handle;
+    uint64_t gpu_va = bo->gpu_va;
+    uint64_t va_size = bo->va_size;
     int fd = d ? d->fd : -1;
     if (d) {
         nx_dev_lock(d);
@@ -276,10 +346,16 @@ extern "C" void nx_bo_free(nx_device *d, nx_bo *bo)
         mun.size = size;
         (void)nx_xnu_ioctl(fd, NX_DRM_IOCTL_MUNMAP, &mun);
     }
+    int close_ret = -1;
     if (fd >= 0) {
         drm_gem_close cls{};
         cls.handle = handle;
-        (void)nx_xnu_ioctl(fd, DRM_IOCTL_GEM_CLOSE, &cls);
+        close_ret = nx_xnu_ioctl(fd, DRM_IOCTL_GEM_CLOSE, &cls);
+    }
+    if (d && close_ret == 0 && gpu_va && va_size) {
+        nx_dev_lock(d);
+        nx_va_free_locked(d, gpu_va, va_size);
+        nx_dev_unlock(d);
     }
     free(bo);
 }

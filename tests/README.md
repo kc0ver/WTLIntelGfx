@@ -68,7 +68,7 @@ M2 尚未完成的验收项：WindowServer 上屏可见（需重启 WindowServer
 | `m3_submit_state` | 进程内验证 `waitUntilScheduled` 在 encoder 执行前返回，以及 CoreDisplay SPI 的成功与失败状态 | 无需 NMXAccel，输出 `m3_submit_state: PASS` |
 | `m3_urb_transition` | 交替绘制 2/6 个 varying 的顶点着色器，跨 command buffer 验证 URB 容量分配 | **离屏 PASS（2026-12-23，0x7D51 真机）**：连续 4 帧 `status=4`、中心像素 `0xff00ff00` |
 | `m3_quartzcore` | 用系统 CARenderer 离屏合成 sRGB 红色背景和带圆角的绿色子层，回读角落和中心 | **离屏 PASS（2026-12-23，0x7D51 真机）**：连续 3 次 `corner=0xffff0000 center=0xff00ff00`，与 QuartzCore `renderInContext:` 参考一致 |
-| `m3_desktop` | WindowServer 桌面走原生路径合成 | **画面通过，性能与稳定性待收尾（2026-12-24 `m3-fix20`）**：修复 `3DSTATE_CLIP.NonPerspectiveBarycentricEnable` 后，WindowServer（`pid=10633`）加速正常、液态玻璃正常、无 8×8 色块、`vbl_hit=488 vbl_miss=0`、`flips=0`。剩余：帧率约 1–3 fps（WS 98.2% CPU）与 `GEM_USERPTR` 长跑 panic（fix19 ~39.6 分钟） |
+| `m3_desktop` | WindowServer 桌面走原生路径合成（`tests/m3_desktop.sh`，支持 `--duration 3600`） | **即时 PASS（2026-12-25 `m3-fix60`，`WindowServer[10378]`）**：`stage=7 agdc=1 fb=1 zc_flips=30021 drop=0 fail=0`、`0 error / 0 draw-drop / 0 shm-bypass`、`exec=0.98–1.28 ms`、`avg=5.23–6.16 ms`、`upF=0.0(0.0MB)`、`shm-stat` 稳态 `2.60 ms`（`byp=0`）、`rt-surf-stat=99.5%`。待跑满 ≥ 1 小时稳定性验收 |
 
 离屏绘制用例通过进程内插件加载，需已有 `NMXAccel` 与 `/dev/dri/renderD128`。
 `m1_compile_air` 指定函数名时也可从系统 metallib 单独编译片段着色器，该命令可在未加载加速器时运行。
