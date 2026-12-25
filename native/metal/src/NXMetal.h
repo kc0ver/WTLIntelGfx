@@ -64,7 +64,7 @@ BOOL nx_mtl_format_supported(MTLPixelFormat fmt);
 BOOL nx_mtl_format_renderable(MTLPixelFormat fmt);
 
 // Metal 设备。一个进程一个实例；持有 backend（xnu-i915）的 nx_device。
-#define NX_RENDER_STATE_SLICES 256
+#define NX_RENDER_STATE_SLICES 512
 #define NX_RENDER_SCRATCH_SLOTS 3
 @interface NXDevice : MTLIOAccelDevice <MTLDevice, MTLDeviceSPI> {
 @public
@@ -75,7 +75,7 @@ BOOL nx_mtl_format_renderable(MTLPixelFormat fmt);
     NSMutableDictionary *_clearPipelineCache;
     dispatch_queue_t _execQueue;   /* 设备级串行提交队列：构建命令并执行 EXECBUFFER2 */
     dispatch_queue_t _waitQueue;   /* 设备级串行完成队列：执行 GEM_WAIT、释放槽位并触发完成回调 */
-    nx_bo *_renderStateBO[NX_RENDER_SCRATCH_SLOTS]; /* 3 槽复用 256x8KB (2 MiB) 状态池 */
+    nx_bo *_renderStateBO[NX_RENDER_SCRATCH_SLOTS]; /* 3 槽复用 512x8KB (4 MiB，2x2 MiB BT 窗口) 状态池 */
     void *_renderStateMap[NX_RENDER_SCRATCH_SLOTS];
     nx_bo *_renderBatchBO[NX_RENDER_SCRATCH_SLOTS]; /* 3 槽复用批处理命令缓冲 */
     nx_cmd_buf *_renderCmdBuf[NX_RENDER_SCRATCH_SLOTS];
@@ -462,6 +462,7 @@ struct nx_render_batch {
     uint64_t instr_base;
     uint32_t instr_pages;
     uint32_t last_vs_urb_size;
+    uint32_t state_win;
     bool urb_valid;
     bool sba_valid;
 };

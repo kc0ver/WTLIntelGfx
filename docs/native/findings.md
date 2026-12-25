@@ -656,6 +656,33 @@ id dev = [[NSClassFromString(@"NVMTLDevice") alloc] initWithAcceleratorPort:svc]
   - `shm-stat: hits=34495(skip=0 recopy=34495) miss=505 reuse=34957 byp=0 held=14 bytes=242MB avg(lock=10 cp=2342 ul=19)us avg=17.3MB`（**35,000 次 `17.3 MB` 客户端拷贝均值 `2.34 ms`、`byp=0`、`upF=0.0(0.0MB)`**）；
   - `batch-stat`: `avg=5.89–6.93 ms`、`exec=1.35–1.58 ms`、`max=11.08–17.50 ms`、`r=200/0/0/0`。
 
+## 22. M4 起步：`m3-fix62` 图标验证与 `m4-fix63` 2×2 MiB BT 窗口 + 多脏区 `copyPs`（2026-12-25）
+
+### 22.1 `m3-fix62`（`RGB10A2Unorm (90)`）实机验证
+
+- 装机并移除白名单中的 `-Spotlight`（仍保留 `-SecurityAgent`、`-iconservicesagent`）后，用户确认 Spotlight「应用程序」图标已正常显示，`fmt=90` 报错归零。
+- 残留 1 条非致命日志：`Spotlight[20527]` `error: NativeXe: compute encoder without dispatch`（[`native/metal/src/NXCommandBuffer.mm:471`](../../native/metal/src/NXCommandBuffer.mm) 把合法空 compute encoder 当 `-EINVAL` 返回，导致 `CoreSceneUnderstanding` / `Vision` 报错），待下一步单独修复。
+
+### 22.2 `m4-fix63` 实机验证（12/12 M3 PASS + 320-draw 窗口边界与多脏区探针 PASS）
+
+- 改动（备份 `/Library/XeGfx/backup-m1-plugin-20261225-201457` 为 `m3-fix62`）：
+  1. `native/metal/src/NXMetal.h` + `NXRender.mm`：`NX_RENDER_STATE_SLICES` 从 `256` 提至 `512`（`4 MiB`）。核查 `gen125_pack.h` 后发现 `PointertoPSBindingTable` / `PointertoVSBindingTable` 仅编码偏移 bit `[5..20]`（最大 `2 MiB` 窗口），故把 `4 MiB` 池划分为 **2 × 2 MiB BT 窗口**（`apply_state_slice` + `batch->state_win`），跨到第 256 个切片仅重发 `SBA` + `BTPA`，不改 `nx_state_render.cpp` 的 `pool_size <= 2 MiB` 硬件校验。
+  2. `native/metal/src/NXRender.mm`：`copyPs` 脏区从单一包围盒升级为最多 8 个矩形的列表（`sumArea * 10 < bboxArea * 7` 时拆分多笔 scissor 拷贝，热开关 `/Library/XeGfx/nodirtylist`）。
+  3. `native/metal/src/NXRender.mm`：用 `tex_meta_bo[32]` 替代 `O(job_nbos × 256)` 嵌套纹理元数据扫描。
+- 实机对比（`WindowServer[22188]`，同为 `gt_min=800`、`m3_desktop.sh` 即时验收 **PASS**、`0 error / 0 draw-drop / 0 shm-bypass`、`zc_flips=85184/85184`、无新增 `.ips` / `.panic`）：
+  - **常规负载**（`d=24.5–25.0 bo=38.5 cp=4.0–4.5(9.9M)`）：
+    - `enc`：`314–416 µs` → **`195–202 µs`**（**-40%～-51%**）
+    - `exec`：`1212–1505 µs` → **`929–973 µs`**（**-23%～-36%**）
+    - `wait`：`4830–5462 µs` → **`4351–4373 µs`**（**-10%～-20%**）
+    - `avg`：`6083–6961 µs` → **`5311–5378 µs`**（**-13%～-24%**）
+    - `max`：`12670–16230 µs` → **`11926–12133 µs`**（登录瞬间曾出现 1 次 `282738 µs` 尖峰，随后恢复稳态）
+  - **重载场景**（`d=84–97`）：
+    - `r`：`153/0/47/0` → **`200/0/0/0`**（**消除中途同步 flush**）
+    - `enc`：`4262–7950 µs` → **`648–805 µs`**（**-81%～-90%**）
+    - `wait`：`9051 µs`（`d=96.9`, `cp=7.1(18.0M)`）→ **`4751–5516 µs`**（`d=93.6–95.2`, `cp=13.2–14.0(9.4–10.8M)`，**-39%～-48%**）
+  - `rt-surf-stat: hits=978 misses=22 (97.8%)`、`shm-stat: hits=444(skip=0 recopy=444) miss=56 reuse=452 byp=0 avg(cp=2434)us avg=16.2MB`。
+
+
 
 
 

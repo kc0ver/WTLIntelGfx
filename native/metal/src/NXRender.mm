@@ -803,6 +803,7 @@ void nx_render_batch_reset(nx_render_batch *b)
     b->instr_base = 0;
     b->instr_pages = 0;
     b->last_vs_urb_size = 0;
+    b->state_win = 0;
     b->urb_valid = false;
     b->sba_valid = false;
 }
@@ -1324,7 +1325,27 @@ int nx_render_batch_flush(nx_render_batch *b, NSError **err)
     const uint64_t state_base_addr = batch->state_base_addr;
     const uint32_t pci_device = dev->_devinfo.pci_device;
     const uint32_t urb_size_kb = dev->_urbSizeKb;
-    constexpr uint32_t kPoolSize = (uint32_t)NX_RENDER_STATE_SLICES * NX_CMD_RENDER_SLICE_STRIDE;
+    /* gen125 PointertoPSBindingTable / PointertoVSBindingTable 仅编码偏移 bit [5..20]（2 MiB 窗口），
+     * 故把 4 MiB（512 切片）状态池划分为 2 MiB 窗口；跨窗口时仅重发 SBA/BTPA，避免中途同步 flush。 */
+    constexpr uint32_t kWinBytes = (2u << 20);
+    constexpr uint32_t kSlicesPerWin = kWinBytes / NX_CMD_RENDER_SLICE_STRIDE;
+    static_assert(kWinBytes % NX_CMD_RENDER_SLICE_STRIDE == 0, "state window not aligned to slice");
+    static_assert((uint64_t)NX_RENDER_STATE_SLICES * NX_CMD_RENDER_SLICE_STRIDE % kWinBytes == 0,
+                  "state pool must be multiple of 2 MiB window");
+    auto apply_state_slice = [&](nx_cmd_state_mem &st, size_t slice_idx) {
+        const uint32_t win = (uint32_t)(slice_idx / kSlicesPerWin);
+        const uint32_t in_win = (uint32_t)(slice_idx % kSlicesPerWin);
+        const uint32_t win_off = win * kWinBytes;
+        const uint32_t in_off = in_win * NX_CMD_RENDER_SLICE_STRIDE;
+        if (batch->sba_valid && batch->state_win != win)
+            batch->sba_valid = false;
+        batch->state_win = win;
+        st.map = state_base_map + win_off + in_off;
+        st.gpu_addr = state_base_addr + win_off + in_off;
+        st.pool_gpu_addr = state_base_addr + win_off;
+        st.pool_size = kWinBytes;
+        st.pool_offset = in_off;
+    };
 
     const uint64_t t_enc0 = clock_gettime_nsec_np(CLOCK_UPTIME_RAW);
     auto add_batch_bo = [&](nx_bo *bo, bool writable, bool readable = true, uint32_t sid = 0, uint8_t up_kind = 0) {
@@ -1459,10 +1480,89 @@ int nx_render_batch_flush(nx_render_batch *b, NSError **err)
         }
         return s_on;
     };
+    auto dirty_list_enabled = []() -> bool {
+        static uint64_t s_last = 0;
+        static bool s_on = true;
+        const uint64_t now = clock_gettime_nsec_np(CLOCK_UPTIME_RAW);
+        if (now - s_last > 1000000000ull) {
+            s_last = now;
+            s_on = (access("/Library/XeGfx/nodirtylist", F_OK) != 0);
+        }
+        return s_on;
+    };
     const bool useDirtyCopy = dirty_copy_enabled();
+    const bool useDirtyList = useDirtyCopy && dirty_list_enabled();
     bool snapValid = false;
-    bool dirtyEmpty = true;
-    uint32_t dirtyX0 = 0, dirtyY0 = 0, dirtyX1 = 0, dirtyY1 = 0;
+    struct NxDirtyRect { uint32_t x0, y0, x1, y1; };
+    constexpr unsigned kMaxDirtyRects = 8;
+    NxDirtyRect dirtyRects[kMaxDirtyRects]{};
+    unsigned nDirty = 0;
+    auto add_dirty_rect = [&](uint32_t rx0, uint32_t ry0, uint32_t rx1, uint32_t ry1) {
+        if (rx1 <= rx0 || ry1 <= ry0)
+            return;
+        if (!useDirtyList) {
+            if (nDirty == 0) {
+                dirtyRects[0] = { rx0, ry0, rx1, ry1 };
+                nDirty = 1;
+            } else {
+                dirtyRects[0].x0 = std::min(dirtyRects[0].x0, rx0);
+                dirtyRects[0].y0 = std::min(dirtyRects[0].y0, ry0);
+                dirtyRects[0].x1 = std::max(dirtyRects[0].x1, rx1);
+                dirtyRects[0].y1 = std::max(dirtyRects[0].y1, ry1);
+            }
+            return;
+        }
+        /* 若与已有脏区相交或相邻（<= 4px），直接合并。 */
+        for (unsigned i = 0; i < nDirty; i++) {
+            NxDirtyRect &r = dirtyRects[i];
+            if (rx0 <= r.x1 + 4u && r.x0 <= rx1 + 4u &&
+                ry0 <= r.y1 + 4u && r.y0 <= ry1 + 4u) {
+                r.x0 = std::min(r.x0, rx0);
+                r.y0 = std::min(r.y0, ry0);
+                r.x1 = std::max(r.x1, rx1);
+                r.y1 = std::max(r.y1, ry1);
+                return;
+            }
+        }
+        if (nDirty < kMaxDirtyRects) {
+            dirtyRects[nDirty++] = { rx0, ry0, rx1, ry1 };
+            return;
+        }
+        /* 已满：合并面积增量最小的一对（含新矩形）。 */
+        auto rect_area = [](uint32_t x0, uint32_t y0, uint32_t x1, uint32_t y1) -> uint64_t {
+            return (uint64_t)(x1 - x0) * (uint64_t)(y1 - y0);
+        };
+        uint64_t bestGrow = UINT64_MAX;
+        int bestA = -1, bestB = -1;
+        for (unsigned i = 0; i < nDirty; i++) {
+            const uint32_t nx0 = std::min(dirtyRects[i].x0, rx0), ny0 = std::min(dirtyRects[i].y0, ry0);
+            const uint32_t nx1 = std::max(dirtyRects[i].x1, rx1), ny1 = std::max(dirtyRects[i].y1, ry1);
+            const uint64_t grow = rect_area(nx0, ny0, nx1, ny1) -
+                                  rect_area(dirtyRects[i].x0, dirtyRects[i].y0, dirtyRects[i].x1, dirtyRects[i].y1) -
+                                  rect_area(rx0, ry0, rx1, ry1);
+            if (grow < bestGrow) { bestGrow = grow; bestA = (int)i; bestB = -1; }
+            for (unsigned k = i + 1; k < nDirty; k++) {
+                const uint32_t mx0 = std::min(dirtyRects[i].x0, dirtyRects[k].x0);
+                const uint32_t my0 = std::min(dirtyRects[i].y0, dirtyRects[k].y0);
+                const uint32_t mx1 = std::max(dirtyRects[i].x1, dirtyRects[k].x1);
+                const uint32_t my1 = std::max(dirtyRects[i].y1, dirtyRects[k].y1);
+                const uint64_t g2 = rect_area(mx0, my0, mx1, my1) -
+                                    rect_area(dirtyRects[i].x0, dirtyRects[i].y0, dirtyRects[i].x1, dirtyRects[i].y1) -
+                                    rect_area(dirtyRects[k].x0, dirtyRects[k].y0, dirtyRects[k].x1, dirtyRects[k].y1);
+                if (g2 < bestGrow) { bestGrow = g2; bestA = (int)i; bestB = (int)k; }
+            }
+        }
+        if (bestB < 0) {
+            NxDirtyRect &r = dirtyRects[bestA];
+            r.x0 = std::min(r.x0, rx0); r.y0 = std::min(r.y0, ry0);
+            r.x1 = std::max(r.x1, rx1); r.y1 = std::max(r.y1, ry1);
+        } else {
+            NxDirtyRect &a = dirtyRects[bestA], &b = dirtyRects[bestB];
+            a.x0 = std::min(a.x0, b.x0); a.y0 = std::min(a.y0, b.y0);
+            a.x1 = std::max(a.x1, b.x1); a.y1 = std::max(a.y1, b.y1);
+            dirtyRects[bestB] = { rx0, ry0, rx1, ry1 };
+        }
+    };
 
     for (unsigned j = 0; j < njobs && ret == 0; j++) {
         const Job &job = jobs[j];
@@ -1478,21 +1578,55 @@ int nx_render_batch_flush(nx_render_batch *b, NSError **err)
                 colorFmt != MTLPixelFormatRG16Uint;
             NXRenderPipelineState *copyPs = canGpuCopy ? [dev nx_copyPipelineWithError:NULL] : nil;
             if (copyPs) {
-                if (useDirtyCopy && snapValid && dirtyEmpty) {
+                if (useDirtyCopy && snapValid && nDirty == 0) {
                     batch->copy_skips++;
                 } else {
-                    const bool doScissor = useDirtyCopy && snapValid && !dirtyEmpty;
-                    uint32_t sx = 0, sy = 0, sw = rt.width, sh = rt.height;
+                    const bool doScissor = useDirtyCopy && snapValid && nDirty > 0;
+                    NxDirtyRect copyRects[kMaxDirtyRects]{};
+                    unsigned nCopy = 1;
                     if (doScissor) {
-                        sx = dirtyX0 > 2u ? (dirtyX0 - 2u) : 0u;
-                        sy = dirtyY0 > 2u ? (dirtyY0 - 2u) : 0u;
-                        const uint32_t ex = std::min<uint32_t>(rt.width, dirtyX1 + 2u);
-                        const uint32_t ey = std::min<uint32_t>(rt.height, dirtyY1 + 2u);
-                        sw = ex > sx ? (ex - sx) : 0u;
-                        sh = ey > sy ? (ey - sy) : 0u;
+                        uint64_t sumArea = 0;
+                        uint32_t bx0 = rt.width, by0 = rt.height, bx1 = 0, by1 = 0;
+                        unsigned outN = 0;
+                        for (unsigned i = 0; i < nDirty; i++) {
+                            const uint32_t sx = dirtyRects[i].x0 > 2u ? (dirtyRects[i].x0 - 2u) : 0u;
+                            const uint32_t sy = dirtyRects[i].y0 > 2u ? (dirtyRects[i].y0 - 2u) : 0u;
+                            const uint32_t ex = std::min<uint32_t>(rt.width, dirtyRects[i].x1 + 2u);
+                            const uint32_t ey = std::min<uint32_t>(rt.height, dirtyRects[i].y1 + 2u);
+                            if (ex <= sx || ey <= sy)
+                                continue;
+                            copyRects[outN++] = { sx, sy, ex, ey };
+                            sumArea += (uint64_t)(ex - sx) * (uint64_t)(ey - sy);
+                            bx0 = std::min(bx0, sx); by0 = std::min(by0, sy);
+                            bx1 = std::max(bx1, ex); by1 = std::max(by1, ey);
+                        }
+                        if (outN == 0) {
+                            nCopy = 0;
+                        } else if (outN > 1 && useDirtyList) {
+                            const uint64_t bboxArea = (uint64_t)(bx1 - bx0) * (uint64_t)(by1 - by0);
+                            if (sumArea * 10ull < bboxArea * 7ull) {
+                                nCopy = outN;
+                            } else {
+                                copyRects[0] = { bx0, by0, bx1, by1 };
+                                nCopy = 1;
+                            }
+                        } else {
+                            copyRects[0] = { bx0, by0, bx1, by1 };
+                            nCopy = 1;
+                        }
+                    } else {
+                        copyRects[0] = { 0, 0, rt.width, rt.height };
+                        nCopy = 1;
                     }
-                    if (!doScissor || (sw > 0 && sh > 0)) {
-                        /* GPU 内批拷贝 _colorTexture -> targetSnapshot，避免 mid-pass flush + CPU memcpy。 */
+                    uint32_t copyFmt = rt.format;
+                    if (copyFmt == NX_CMD_FMT_BGRA8_SRGB) copyFmt = NX_CMD_RT_BGRA8;
+                    else if (copyFmt == NX_CMD_FMT_RGBA8_SRGB) copyFmt = NX_CMD_RT_RGBA8;
+                    const uint64_t cvs = nx_bo_gpu_addr(copyPs->_vs_bo);
+                    const uint64_t cps_a = nx_bo_gpu_addr(copyPs->_fs_bo);
+                    const uint32_t copy_vs_urb = copyPs->_vs_bin.vs.urb_entry_size ? copyPs->_vs_bin.vs.urb_entry_size : 1u;
+                    for (unsigned ci = 0; ci < nCopy && ret == 0; ci++) {
+                        const uint32_t sx = copyRects[ci].x0, sy = copyRects[ci].y0;
+                        const uint32_t sw = copyRects[ci].x1 - sx, sh = copyRects[ci].y1 - sy;
                         size_t extra = 0;
                         nx_bo *copy_bos[4] = { _colorTexture->_bo, targetSnapshot->_bo, copyPs->_vs_bo, copyPs->_fs_bo };
                         for (int k = 0; k < 4; k++) {
@@ -1510,21 +1644,13 @@ int nx_render_batch_flush(nx_render_batch *b, NSError **err)
                         add_batch_bo(targetSnapshot->_bo, true);
                         add_batch_bo(copyPs->_vs_bo, false);
                         add_batch_bo(copyPs->_fs_bo, false);
-                        uint32_t copyFmt = rt.format;
-                        if (copyFmt == NX_CMD_FMT_BGRA8_SRGB) copyFmt = NX_CMD_RT_BGRA8;
-                        else if (copyFmt == NX_CMD_FMT_RGBA8_SRGB) copyFmt = NX_CMD_RT_RGBA8;
-                        const uint64_t cvs = nx_bo_gpu_addr(copyPs->_vs_bo);
-                        const uint64_t cps_a = nx_bo_gpu_addr(copyPs->_fs_bo);
+                        nx_cmd_state_mem cstate = {};
+                        cstate.pci_device = pci_device;
+                        cstate.urb_size_kb = urb_size_kb;
+                        apply_state_slice(cstate, batch->slice);
                         ensure_instr_range(j, cvs, copyPs->_vs_bin.size, cps_a, copyPs->_fs_bin.size);
-                        const uint32_t copy_vs_urb = copyPs->_vs_bin.vs.urb_entry_size ? copyPs->_vs_bin.vs.urb_entry_size : 1u;
-                        const uint32_t sliceOff = (uint32_t)batch->slice * NX_CMD_RENDER_SLICE_STRIDE;
-                        nx_cmd_state_mem cstate = {
-                            state_base_map + sliceOff,
-                            state_base_addr + sliceOff,
-                            pci_device, urb_size_kb,
-                            state_base_addr, kPoolSize, sliceOff,
-                            batch->instr_base, batch->instr_pages
-                        };
+                        cstate.instr_base = batch->instr_base;
+                        cstate.instr_pages = batch->instr_pages;
                         nx_cmd_draw_3d cd = {};
                         cd.state = &cstate;
                         cd.rt.addr = nx_bo_gpu_addr(targetSnapshot->_bo);
@@ -1578,7 +1704,7 @@ int nx_render_batch_flush(nx_render_batch *b, NSError **err)
                         batch->slice++;
                     }
                     snapValid = true;
-                    dirtyEmpty = true;
+                    nDirty = 0;
                 }
             } else {
                 static uint64_t s_snap_seen[8];
@@ -1653,7 +1779,7 @@ int nx_render_batch_flush(nx_render_batch *b, NSError **err)
                                src + y * rt.pitch, rowBytes);
                 }
                 snapValid = true;
-                dirtyEmpty = true;
+                nDirty = 0;
             }
         }
         if (batch->pending && (batch->slice >= NX_RENDER_STATE_SLICES || batch->n_bos >= NX_RENDER_BATCH_MAX_BOS - 6)) {
@@ -1663,14 +1789,9 @@ int nx_render_batch_flush(nx_render_batch *b, NSError **err)
         }
         const uint64_t jvs = nx_bo_gpu_addr(job.ps->_vs_bo);
         const uint64_t jps = nx_bo_gpu_addr(job.ps->_fs_bo);
-        const uint32_t initSliceOff = (uint32_t)batch->slice * NX_CMD_RENDER_SLICE_STRIDE;
-        nx_cmd_state_mem state = {
-            state_base_map + initSliceOff,
-            state_base_addr + initSliceOff,
-            pci_device, urb_size_kb,
-            state_base_addr, kPoolSize, initSliceOff,
-            0, 0
-        };
+        nx_cmd_state_mem state = {};
+        state.pci_device = pci_device;
+        state.urb_size_kb = urb_size_kb;
         nx_cmd_draw_3d d = {};
         d.state = &state;
         d.rt = rt;
@@ -1803,6 +1924,10 @@ int nx_render_batch_flush(nx_render_batch *b, NSError **err)
                 d.attributes[i] = job.ps->_vertexAttributes[job.ps->_vs_bin.vs.input_metal_index[i]];
             nx_add_render_bo(job_bos, &job_nbos, job.vertex_buffer->_bo);
         }
+        nx_bo *tex_meta_bo[32];
+        uint32_t tex_meta_sid[32];
+        uint8_t tex_meta_up[32];
+        unsigned tex_meta_n = 0;
         if (job.draw) {
             for (unsigned slot = 0; slot < NX_MAX_RENDER_TEXTURES; slot++) {
                 const uint8_t bti = job.ps->_fs_bin.texture_bti[slot];
@@ -1836,6 +1961,13 @@ int nx_render_batch_flush(nx_render_batch *b, NSError **err)
                     st.buffer_size = nx_bo_size(tex->_bo);
                 }
                 d.texture_bti[slot] = bti;
+                if (tex->_surface && tex_meta_n < 32) {
+                    tex_meta_bo[tex_meta_n] = tex->_bo;
+                    tex_meta_sid[tex_meta_n] = IOSurfaceGetID(tex->_surface);
+                    tex_meta_up[tex_meta_n] = tex->_surfaceBO
+                        ? (tex->_surfaceBO->_isShmem ? 0u : 2u) : 1u;
+                    tex_meta_n++;
+                }
                 nx_add_render_bo(job_bos, &job_nbos, tex->_bo);
             }
             for (unsigned slot = 0; slot < NX_MAX_RENDER_SAMPLERS; slot++) {
@@ -1879,8 +2011,6 @@ int nx_render_batch_flush(nx_render_batch *b, NSError **err)
                 ret = flush_batch(1u);
                 if (ret != 0)
                     break;
-                state.map = state_base_map;
-                state.gpu_addr = state_base_addr;
             }
         }
         add_batch_bo(_colorTexture->_bo, true, false, color_sid, color_up_kind);
@@ -1889,12 +2019,11 @@ int nx_render_batch_flush(nx_render_batch *b, NSError **err)
                                   (hasStencil && job_bos[k] == stencilBo);
             uint32_t jsid = 0;
             uint8_t jup = 0;
-            if (!writable && job.draw) {
-                for (unsigned s = 0; s < NX_MAX_RENDER_TEXTURES; s++) {
-                    if (job.textures[s] && job.textures[s]->_bo == job_bos[k] && job.textures[s]->_surface) {
-                        jsid = IOSurfaceGetID(job.textures[s]->_surface);
-                        jup = job.textures[s]->_surfaceBO
-                            ? (job.textures[s]->_surfaceBO->_isShmem ? 0u : 2u) : 1u;
+            if (!writable && tex_meta_n) {
+                for (unsigned s = 0; s < tex_meta_n; s++) {
+                    if (tex_meta_bo[s] == job_bos[k]) {
+                        jsid = tex_meta_sid[s];
+                        jup = tex_meta_up[s];
                         break;
                     }
                 }
@@ -1907,9 +2036,8 @@ int nx_render_batch_flush(nx_render_batch *b, NSError **err)
             break;
         }
 
+        apply_state_slice(state, batch->slice);
         ensure_instr_range(j, jvs, job.ps->_vs_bin.size, jps, job.ps->_fs_bin.size);
-        const uint32_t sliceOff = (uint32_t)batch->slice * NX_CMD_RENDER_SLICE_STRIDE;
-        state.pool_offset = sliceOff;
         state.instr_base = batch->instr_base;
         state.instr_pages = batch->instr_pages;
         const uint32_t vs_urb = d.pipe.vs.urb_entry_size ? d.pipe.vs.urb_entry_size : 1u;
@@ -1940,17 +2068,8 @@ int nx_render_batch_flush(nx_render_batch *b, NSError **err)
             }
             const uint32_t rw = rx1 > rx0 ? (rx1 - rx0) : 0u;
             const uint32_t rh = ry1 > ry0 ? (ry1 - ry0) : 0u;
-            if (rw > 0 && rh > 0) {
-                if (dirtyEmpty) {
-                    dirtyX0 = rx0; dirtyY0 = ry0; dirtyX1 = rx1; dirtyY1 = ry1;
-                    dirtyEmpty = false;
-                } else {
-                    if (rx0 < dirtyX0) dirtyX0 = rx0;
-                    if (ry0 < dirtyY0) dirtyY0 = ry0;
-                    if (rx1 > dirtyX1) dirtyX1 = rx1;
-                    if (ry1 > dirtyY1) dirtyY1 = ry1;
-                }
-            }
+            if (rw > 0 && rh > 0)
+                add_dirty_rect(rx0, ry0, rx1, ry1);
             const uint32_t dkpix = (uint32_t)(((uint64_t)rw * (uint64_t)rh + 512ull) >> 10);
             if (rt.tiled) batch->tile_kpix += dkpix; else batch->lin_kpix += dkpix;
             const char *pname = (job.ps->_fragmentFunction && job.ps->_fragmentFunction->_name)

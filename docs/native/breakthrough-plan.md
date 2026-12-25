@@ -42,7 +42,7 @@
 
 - [ ] **P2.1 `vram_tag` 同 GPU 跨进程免拷贝**：参考 `plugin/NVMTLObjects.m:1299`。**已探测受限**：`renderD128` 上 `GEM_FLINK` 与 `/dev/dri/card0` 均为 `EACCES`，需内核侧支持 `IOSurface -> GEM` 导出或主节点权限后方可落地。
 - [x] **P2.2a `I915_EXEC_BLT` 硬件拷贝原语**（`native/xe-cmd/src/nx_state_blt.cpp` + `tests/m3_blt_copy.cpp` 真机 **PASS**，`bad=0`；`2880×1800` 热态 `exec=29–96 µs` / `wait=1.05–1.12 ms`、`10 MB` `wait=0.64 ms`；已接入 `NXBlit.mm` `>= 64 KiB` 单级 2D Tile4 拷贝）。
-- [ ] **P2.2b 减少/搬离 `NXRender` `copyPs`**：当前 `cp=4.0(9.9M)` 占 `wait=4.2–4.8 ms` 一半以上；需评估 `EXEC_FENCE` 串接 `RENDER <-> BLT` 或缩减 `dirty` 拷贝范围。
+- [x] **P2.2b 减少/搬离 `NXRender` `copyPs`**：`m4-fix63` 已落地多脏区列表（最多 8 矩形，面积比 `< 70%` 拆分 scissor 拷贝）+ `2 × 2 MiB` BT 窗口 512 切片池，重载 `d=93.6–95.2` `wait` 从 `9.05 ms` 降至 **`4.75–5.52 ms`**、`enc` 从 `4.26–7.95 ms` 降至 **`0.65–0.81 ms`**；后续可进一步评估 `EXEC_FENCE` 串接 `RENDER <-> BLT`。
 - [ ] **P2.3 增量 `3DSTATE_*` + persistent batch pool**：避免每笔 draw 全量重发状态与频繁分配/释放临时 BO。
 - [ ] **P2.4 真异步 fence / timeline**：摆脱 `_execQueue → _waitQueue` 串行 `GEM_WAIT` 模型（视 `xg_drm_sync` 或内核演进能力推进）。
 - [ ] **P2.5 评估上游新版 `XeGfx` 内核**：若后续获得匹配本机 `8086:7D51` 且含 `userptr` / `pmap_recycle_page` / SLPC 修复的开源内核树，独立评估升级（不与 `native/` 改动混在同一次试验中）。
@@ -50,7 +50,7 @@
 ### P3：扩大进程放开范围（系统 App 兼容性收尾）
 
 当前 `-SecurityAgent` + `!*` 已可顺利登录并加载 24 种进程，暴露的非致命缺口按需补齐：
-- [ ] `iconservicesagent` / `Spotlight`：`newTextureWithDescriptor failed: fmt=90`（`BGR10A2Unorm`, `66×66`/`258×258`, `usage=0x7 storage=1`）、`externFunctionNames` / 链接函数（`_outerGorS` / `_conv3x3sym` / `_asgDown*` / `_lanczosUp*`）与 `compute encoder without dispatch`。
+- [ ] `iconservicesagent` / `Spotlight`：~~`fmt=90`（`RGB10A2Unorm`）~~（`m3-fix62` 已修复，用户确认 Spotlight「应用程序」图标已显示）；仍待处理 `externFunctionNames` / 链接函数（`_outerGorS` / `_conv3x3sym` / `_asgDown*` / `_lanczosUp*`）与 `NXCommandBuffer.mm:471` 空 `compute encoder without dispatch`（导致 `CoreSceneUnderstanding` / `Vision` 报错）。
 - [ ] `VTDecoderXPCService` / `efilogin-helper`：定位并处理 `error: not implemented (M1)`。
 - [ ] `SecurityAgent`（登录窗口）：在 `LoginUIKit` → `AvatarKit -[AVTView initWithFrame:options:]` → `VFX` 崩溃（`SIGSEGV` at `0x18`，之前伴随 `RenderBox precondition failure` 和 `-[NXTexture setPurgeableState:]` stub）。修好前**必须保持 `-SecurityAgent` 排除**。
 

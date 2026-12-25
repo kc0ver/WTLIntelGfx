@@ -12,18 +12,19 @@
 - 提交路径唯一：i915 softpin（`EXEC_OBJECT_PINNED|SUPPORTS_48B_ADDRESS`）+ `I915_EXEC_NO_RELOC` + context；不编造 Mesa/genxml API。
 - 真机红线：保留 `/Library/XeGfx/autostart.disabled` 与 `org.nativexe.onscreenwatch`；NMXAccel 使用中绝不 `kmutil unload`；重启 WindowServer 前必须征得用户确认；**绝不在 `nvmtl-allow.txt` 放行 `SecurityAgent`**；仓库与提交中绝不写入 sudo 密码。
 
-## 2. 当前真机状态（`m3-fix61` 加速运行中，M3 结项基线）
+## 2. 当前真机状态（`m4-fix63` 加速运行中，M4 进行中）
 
-- 当前加速桌面：`WindowServer[12975]`（`stage=7`、`agdc=1`、`fb=1`、`zcflip=1`、`iop_ok=70757`、`zc_flips=70757`、`drop=0`、`fail=0`、`timeouts=0`、`debug.nvaccel_surface_gpu_on=0`、`debug.xegfx_gt_min=800`）。
-- 已安装插件：`out/m3-fix61/metal/NXMTLDriver`（重签 `org.nativexe.NXMTLDriver`）。
-  - 回滚备份：`/Library/XeGfx/backup-m1-plugin-20261225-193540`（`m3-fix60`）。
+- 当前加速桌面：`WindowServer[22188]`（`stage=7`、`agdc=1`、`fb=1`、`zcflip=1`、`iop_ok=85184`、`zc_flips=85184`、`drop=0`、`fail=0`、`debug.nvaccel_surface_gpu_on=0`、`debug.xegfx_gt_min=800`）。
+- 已安装插件：`out/m4-fix63/metal/NXMTLDriver`（重签 `org.nativexe.NXMTLDriver`，sha256 `eef19313...`）。
+  - 回滚备份：`/Library/XeGfx/backup-m1-plugin-20261225-201457`（`m3-fix62`）、`/Library/XeGfx/backup-m1-plugin-20261225-200618`（`m3-fix61`）。
 - 当前白名单 `/Library/GPUBundles/nvmtl-allow.txt`：
-  - `-SecurityAgent`、`-Spotlight`、`-iconservicesagent`、`!*`（注：`-Spotlight` / `-iconservicesagent` 为规避 `fmt=90` 临时排除；`m3-fix62` 已补齐 `RGB10A2Unorm (90)`）。
+  - `-SecurityAgent`、`-iconservicesagent`、`!*`（`Spotlight` 已重新放行，用户确认「应用程序」图标已显示）。
   - 安全备份：`/Library/XeGfx/nvmtl-allow.txt.bak-allopen`（`!WindowServer`、`!Terminal`、`!System Information`）。
 - 热关开关（无需重启 `WindowServer`）：
   - 关闭 `wsmark`：`sudo sysctl -w debug.nvaccel_surface_gpu_on=0`
   - 关闭 RT 定向 `IOSurface` 缓存：`sudo touch /Library/XeGfx/nosurfpin`
   - 关闭 `shmem` staging 缓存：`sudo touch /Library/XeGfx/noshmstage`（或仅关 seed 跳过：`noshmseed`）
+  - 关闭多脏区列表：`sudo touch /Library/XeGfx/nodirtylist`
   - 切换 `memcpy`：`sudo touch /Library/XeGfx/shmmemcpy`
 - 已安装 kext：`XeGfx 0.0.48`、`XeGfxIntelFB 0.10.4`、`XeGfxAGDC 0.1.1`、`XeGfxAccel 0.9`（无匹配本地内核源码树，`/Library/Developer/KDKs/` 为空）。
 
