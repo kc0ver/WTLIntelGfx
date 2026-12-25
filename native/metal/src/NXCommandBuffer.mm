@@ -503,6 +503,13 @@ void nx_ws_mark_ready(NXCommandBuffer *cb)
             st.array_len = (uint32_t)(tex->_arrayLength ? tex->_arrayLength : 1);
             st.levels = (uint32_t)tex.mipmapLevelCount;
             st.tiled = tex->_tiled ? 1u : 0u;
+            if (tex->_hasCustomSwizzle) {
+                st.has_swizzle = 1;
+                st.swizzle[0] = (uint8_t)tex->_swizzle.red;
+                st.swizzle[1] = (uint8_t)tex->_swizzle.green;
+                st.swizzle[2] = (uint8_t)tex->_swizzle.blue;
+                st.swizzle[3] = (uint8_t)tex->_swizzle.alpha;
+            }
             if (tex->_textureType == MTLTextureType3D)
                 st.volume_depth = (uint32_t)tex->_depth;
             if (tex->_buffer || tex->_bufferOffset) {
@@ -576,6 +583,7 @@ void nx_ws_mark_ready(NXCommandBuffer *cb)
                 if (!p) {
                     if (bb)
                         nx_bo_free(dev->_dev, bb);
+                    free_byte_bos();
                     nx_bo_free(dev->_dev, table_bo);
                     cleanup_state();
                     nx_cmd_destroy(cb);
@@ -612,7 +620,8 @@ void nx_ws_mark_ready(NXCommandBuffer *cb)
         } else {
             cs.inline_dwords = 2;
         }
-        bos[n_bos++] = table_bo;
+        if (n_bos < 92)
+            bos[n_bos++] = table_bo;
     } else {
         for (unsigned i = 0; i < 8; i++) {
             nx_bo *src_bo = NULL;
@@ -648,6 +657,7 @@ void nx_ws_mark_ready(NXCommandBuffer *cb)
                 if (i >= 4) {
                     nx_fail(err, [NSString stringWithFormat:
                                   @"NativeXe: M1 inline data supports 4 buffers (got index %u)", i]);
+                    free_byte_bos();
                     cleanup_state();
                     nx_cmd_destroy(cb);
                     return -ENOTSUP;

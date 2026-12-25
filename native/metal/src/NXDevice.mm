@@ -181,6 +181,7 @@ static bool nx_process_allowed(const char *me)
     for (uint32_t s = 0; s < NX_RENDER_SCRATCH_SLOTS; s++)
         _renderSlotFree[s] = dispatch_semaphore_create(1);
     _rtSurfCacheLock = OS_UNFAIR_LOCK_INIT;
+    _shmSurfCacheLock = OS_UNFAIR_LOCK_INIT;
     // Metal validates descriptors against the inherited limit table.
     if ([MTLIOAccelDevice instancesRespondToSelector:@selector(initLimits)])
         [super initLimits];
@@ -208,6 +209,26 @@ static bool nx_process_allowed(const char *me)
     _rtSurfCacheBytes = 0;
     os_unfair_lock_unlock(&_rtSurfCacheLock);
     oldSurf = nil;
+    NSMutableArray *oldShm = nil;
+    nx_bo *freeBOs[16] = {};
+    size_t nFree = 0;
+    os_unfair_lock_lock(&_shmSurfCacheLock);
+    oldShm = _shmSurfCache;
+    _shmSurfCache = nil;
+    _shmSurfCacheBytes = 0;
+    nFree = _shmFreeCount;
+    for (size_t i = 0; i < nFree; i++) {
+        freeBOs[i] = _shmFreeBOs[i];
+        _shmFreeBOs[i] = NULL;
+    }
+    _shmFreeCount = 0;
+    _shmFreeBytes = 0;
+    os_unfair_lock_unlock(&_shmSurfCacheLock);
+    oldShm = nil;
+    for (size_t i = 0; i < nFree; i++) {
+        if (freeBOs[i] && _dev)
+            nx_bo_free(_dev, freeBOs[i]);
+    }
     for (uint32_t s = 0; s < NX_RENDER_SCRATCH_SLOTS; s++) {
         if (_renderCmdBuf[s]) {
             nx_cmd_destroy(_renderCmdBuf[s]);
@@ -561,6 +582,29 @@ static bool nx_process_allowed(const char *me)
     if (completionHandler) {
         dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
             completionHandler(ps, nil, e);
+        });
+    }
+}
+
+- (id<MTLComputePipelineState>)newComputePipelineStateWithDescriptor:(MTLComputePipelineDescriptor *)descriptor
+                                                               error:(NSError **)err
+{
+    /* QuartzCore CA::OGL::MetalContext::get_compute_pipeline（compute_average_luma 等）
+     * 直接调 2 参数版本；不实现会落进 _MTLDevice 父类实现静默返回 nil 且 *err=nil。 */
+    return [self newComputePipelineStateWithDescriptor:descriptor
+                                               options:MTLPipelineOptionNone
+                                            reflection:NULL
+                                                 error:err];
+}
+
+- (void)newComputePipelineStateWithDescriptor:(MTLComputePipelineDescriptor *)descriptor
+                            completionHandler:(MTLNewComputePipelineStateCompletionHandler)completionHandler
+{
+    NSError *e = nil;
+    id<MTLComputePipelineState> ps = [self newComputePipelineStateWithDescriptor:descriptor error:&e];
+    if (completionHandler) {
+        dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
+            completionHandler(ps, e);
         });
     }
 }

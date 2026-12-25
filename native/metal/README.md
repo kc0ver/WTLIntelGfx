@@ -115,7 +115,13 @@
 
 - `NXDevice` 持有设备级串行提交队列 `_execQueue` 与完成队列 `_waitQueue`，以及 3 槽复用渲染状态/命令缓冲池。`commit` 异步派发到 `_execQueue`；纯渲染末尾批次经 `nx_submit_async` 提交后移交 `_waitQueue` 串行执行 `GEM_WAIT`、释放槽位并触发 `Completed` 与完成回调（遇到 blit/compute/event 前先排空 `_waitQueue`）。
 - CoreDisplay 的私有 SPI `commitAndWaitUntilSubmitted` 调用 `commit`：非 WindowServer 进程或内核 `debug.nvaccel_surface_gpu_on=0` 时等待 `Completed`；WindowServer 且内核开启 `debug.nvaccel_surface_gpu_on=1` 时，`commit` 先通过 `'XGDR'` selector 1（`nx_ws_surface_mark`）将写入的 `IOSurface` 标为 pending，`_waitQueue` 完成 `GEM_WAIT` 后再标为 ready，`commitAndWaitUntilSubmitted` 仅等待 `Scheduled`，由 `XeGfxAccel` 异步翻页线程等待完成标记实现 CPU/GPU 流水线重叠。
-- WindowServer 的 `MTLTextureUsageRenderTarget` `IOSurface` 走定向 LRU 缓存（最多 8 项 / 192 MiB，绝不缓存仅 `ShaderRead` 的客户端窗口 surface，支持 `/Library/XeGfx/nosurfpin` 1 秒热关），避免每帧在 `EXECBUFFER2` 中重复 wire 20 MB 显示目标页。
+- WindowServer 的 `MTLTextureUsageRenderTarget` `IOSurface` 走定向 LRU 缓存（最多 32 项 / 192 MiB，绝不缓存仅 `ShaderRead` 的客户端窗口 surface，支持 `/Library/XeGfx/nosurfpin` 1 秒热关），避免每帧在 `EXECBUFFER2` 中重复 wire 20 MB 显示目标页。
+- WindowServer 只读 `ShaderRead` 客户端 `IOSurface` 走 `GEM_CREATE` `shmem` staging 缓存（最多 32 项 / 192 MiB、`< 24 MiB`，`IOSurfaceGetSeed` 脏检查跳过未变化窗口拷贝，变更时换用空闲池 BO 写入 WC 映射避免竞态；支持 SSE2 `movntdq` 拷贝、`recopy >= 4 ms` 1 次即旁路到 `USERPTR`，零客户端页 pin；支持 `/Library/XeGfx/noshmstage` 与 `/Library/XeGfx/noshmseed` 热关）。
+- `NXTexture` 支持存储/视图纹理 `swizzle`（`newTextureViewWithPixelFormat:textureType:levels:slices:swizzle:`），`nx_cmd_render_target` 透传 `has_swizzle` / `swizzle[4]` 到 `isl_view.swizzle`。
+- `NXDevice` 补齐 `newComputePipelineStateWithDescriptor:error:` 与 `newComputePipelineStateWithDescriptor:completionHandler:`（`CA::OGL::MetalContext::get_compute_pipeline` 的 `compute_average_luma` 等调用路径）。
+- `NXRenderCommandEncoder` 实现 `memoryBarrierWithScope:afterStages:beforeStages:`、`memoryBarrierWithResources:count:afterStages:beforeStages:` 与 `textureBarrier`；线性 buffer 纹理视图行距校验放宽至 32B 对齐（由 ISL 做最终硬件校验）。
+- 跨 encoder 合并与自采样别名检测同时跟踪 `nx_bo *` 与 `IOSurfaceID`；批内 `3DSTATE_URB_ALLOC_*` 仅在 `VS urb_entry_size` 未变化时跳过。
+- `NXTexture` 实现 `newTextureViewWithPixelFormat:` 与 `newTextureViewWithPixelFormat:textureType:levels:slices:`（零拷贝共享父纹理 BO/IOSurface，支持同 bpp 格式重解释与线性单级 mip 视图；修复 Maps `calculate_average_luma` 传入 `nil` 纹理导致命令缓冲失败与 Dock 背景消失）。
 - `enqueue` 把状态置为 `Enqueued`；`commitAndContinue` 等同 `commit`。状态与 `error` 由 `NSCondition` 保护；
   已完成后添加的 completed handler 立即调用，已调度后添加的 scheduled handler 立即调用。
 - 后端 `nx_device` 的递归互斥锁仅保护 `next_va`、惰性 `bo->map` 与 `EXECBUFFER2` 提交；`GEM_CREATE` / `GEM_USERPTR` / `GEM_CLOSE` / `MUNMAP` / `GEM_WAIT` 在锁外执行，避免 GPU 等待阻塞主线程资源分配与导入。

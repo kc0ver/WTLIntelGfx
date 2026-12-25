@@ -179,12 +179,14 @@ QuartzCore 180 个着色器中 150 个可编译，剩 16 个 imageblock 内核�
 **阶段暂停与性能/稳定性现状（2026-12-25，`m3-fix35`）**：
 - 在 `m3-fix20` 消除 8×8 花屏后，经 `m3-fix31`–`m3-fix35` 完成：修复 `3DSTATE_URB_ALLOC_*` 回归伪影（`m3-fix33`）；回退引发 2 分钟 `pmap_recycle_page` panic 的通用 64 项 IOSurface 缓存（`m3-fix32`→`m3-fix33`）；拆分后端 `d->lock` 并接入 `'XGDR'` selector 1 `wsmark`（`m3-fix34`）；加入 `RenderTarget` 定向 8 项 `IOSurface` 缓存、`_execQueue`/`_waitQueue` 双队列 + 3 槽 scratch ring，以及 `compute_average_luma` 的 `load_num_workgroups`/SLM/barrier 离线修复（`m3-fix35`）。
 - **真机实测**：`debug.nvaccel_iop_zcflip=1`、`debug.nvaccel_surface_gpu_on=1` 下，Dock 悬停流畅度进步明显、输入法不再卡顿、滚网页与拖窗口有小幅提升，`async=21933 drop=0 fail=0 timeouts=3`；`batch-stat` 典型 `exec` 由 5.2–6.7 ms 降至 1.0–3.0 ms（重负载可达 4–7 ms），但仍未达到日用稳定 60 Hz。
-- **M3 尚未正式完成（当前暂停点）**：
-  1. 打开「地图」仍触发 WindowServer `SIGABRT`（`WindowServer-2026-12-25-005538.ips`，`compute_average_luma` 离线已过但线上仍崩）；
-  2. 拖动「系统信息」窗口存在视觉暂留（残影）；
-  3. 「终端」客户端区域与「系统信息」左侧栏文字仍缺失（暂缓修复）；
-  4. `m3_desktop` 正式验收与 ≥ 1 小时无 panic 连续稳定性跑测尚未完成。
-  详见 [findings.md](findings.md) §16 与 [M3 交接](m3-handoff.md)。
+- **M3 当前状态（2026-12-25 13:05，`m3-fix45` 基线）**：
+  - 已完成并真机验证：`m3-fix36`/`37` 修复地图 `compute_average_luma` 崩溃与 `newTextureView` 缺失（Dock/地图恢复正常）；`m3-fix40`/`41` 修复 `shm` staging 递归锁并接入 SSE2 `movntdq` + `shm-bypass`；`m3-fix43` 补齐硬件纹理 `swizzle`；`m3-fix45` 回退有回归的多级 mip / 局部 dirty-rect `copyPs`，放宽 `shm` 缓存至 `< 24 MiB`（`recopy >= 4 ms` 单次旁路），12/12 M3 离屏 PASS 且实机稳定运行 34 分钟 0 panic（`upF=0.5 / 8.7 MB`、`rt-surf-stat` 命中率 `99.6%`、`drop=0 fail=0`）。
+  - `m3-fix46`（2 步 `PIPE_CONTROL` + `Scheduled` 延后）离线 12/12 PASS 但重启 `WindowServer` 后冻结（`Retired/Kernel-2026-12-25-125113.panic`），系统插件与仓库源码均已回退至 `m3-fix45`。
+  - **M3 尚未正式完成（剩余 3 项硬指标）**：
+    1. 画面正确性：上半屏视觉暂留、访达左上角高光闪烁、锁屏回车背景加深（待 `noshmstage` 热关二分与单变量屏障排查）；「终端」与「系统信息」左侧栏文字缺失；鼠标指针切换破碎（内核 `XeGfxIntelFB 0.10.4` 缺源码）；
+    2. `m3_desktop` 正式验收用例；
+    3. 连续 ≥ 1 小时无 panic / 无 WindowServer 崩溃稳定性验收。
+  详见 [findings.md](findings.md) §16–§19 与 [HANDOFF.md](../../HANDOFF.md)。
 
 **风险**：Metal 的隐藏状态（`MTLDeviceSPI`、WindowServer 专用 SPI）；IOSurface 的 tiling/layout；
 崩溃循环会触发内核 panic（`org.nativexe.onscreenwatch` 现在只写 allow-list `-WindowServer`，不再 `kmutil unload`；

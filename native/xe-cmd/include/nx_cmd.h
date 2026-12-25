@@ -169,6 +169,8 @@ typedef struct nx_cmd_render_target {
     uint64_t buffer_size;   /* backing BO bytes when using a buffer view */
     uint32_t volume_depth;  /* nonzero for a 3D sampling surface */
     uint32_t tiled;         /* 1 = ISL Tile4 2D 单级布局；0 = linear */
+    uint8_t has_swizzle;    /* 1 = 按 swizzle[0..3] 配置采样通道映射（0=zero,1=one,2=r,3=g,4=b,5=a） */
+    uint8_t swizzle[4];
 } nx_cmd_render_target;
 
 /* 线性 2D 纹理（含 mip 链）的 ISL 布局。offset/pitch 都是字节；
@@ -348,6 +350,7 @@ typedef struct nx_cmd_index_buffer {
 #define NX_CMD_DRAW_NO_PIPELINE_SELECT (1u << 1) /* 批内非首笔 draw：跳过重复的 PIPELINE_SELECT(3D) 与 L3ALLOC */
 #define NX_CMD_DRAW_SKIP_SBA_BTPA      (1u << 2) /* 批内共享状态池且指令基址未变：跳过 STATE_BASE_ADDRESS / BINDING_TABLE_POOL_ALLOC 及前后 stall */
 #define NX_CMD_DRAW_NO_END_STALL       (1u << 3) /* 批内下一笔不采样本 draw 目标：跳过尾部 RT/HDC/Depth/Untyped stall */
+#define NX_CMD_DRAW_SKIP_URB_ALLOC     (1u << 4) /* 批内 VS urb_entry_size 与上一笔相同：跳过重复的 3DSTATE_URB_ALLOC_* */
 
 typedef struct nx_cmd_draw_3d {
     const nx_cmd_state_mem *state;

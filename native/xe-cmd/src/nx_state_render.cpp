@@ -419,7 +419,23 @@ bool nx_fill_surface_state(const NxRenderDev &dev, uint8_t *state,
     view.base_level = 0;
     view.levels = is_rt ? 1u : levels;
     view.array_len = array_len;
-    view.swizzle = ISL_SWIZZLE_IDENTITY;
+    if (!is_rt && rt->has_swizzle) {
+        auto map_ch = [](uint8_t s) -> enum isl_channel_select {
+            switch (s) {
+            case 0: return ISL_CHANNEL_SELECT_ZERO;
+            case 1: return ISL_CHANNEL_SELECT_ONE;
+            case 2: return ISL_CHANNEL_SELECT_RED;
+            case 3: return ISL_CHANNEL_SELECT_GREEN;
+            case 4: return ISL_CHANNEL_SELECT_BLUE;
+            case 5: return ISL_CHANNEL_SELECT_ALPHA;
+            default: return ISL_CHANNEL_SELECT_ZERO;
+            }
+        };
+        view.swizzle = { map_ch(rt->swizzle[0]), map_ch(rt->swizzle[1]),
+                         map_ch(rt->swizzle[2]), map_ch(rt->swizzle[3]) };
+    } else {
+        view.swizzle = ISL_SWIZZLE_IDENTITY;
+    }
 
     struct isl_surf_fill_state_info info{};
     info.surf = &surf;
@@ -1128,19 +1144,21 @@ extern "C" int nx_cmd_render_draw(nx_cmd_buf *c, const nx_cmd_draw_3d *d)
         if (ret) return ret;
     }
 
-    /* ---- URB 分配（VS urb_entry_size 随 draw 变化，不能只在批首发射，否则后续更大 VS 会溢出 URB） ---- */
-    for (int i = 0; i <= MESA_SHADER_GEOMETRY; i++) {
-        struct GFX125_3DSTATE_URB_ALLOC_VS u = { GFX125_3DSTATE_URB_ALLOC_VS_header };
-        u._3DCommandSubOpcode += (uint32_t)i;
-        if (urb.size[i] > 0)
-            u.VSURBEntryAllocationSize = urb.size[i] - 1;
-        u.VSURBStartingAddressSlice0 = urb.start[i];
-        u.VSURBStartingAddressSliceN = urb.start[i];
-        u.VSNumberofURBEntriesSlice0 = urb.entries[i];
-        u.VSNumberofURBEntriesSliceN = urb.entries[i];
-        ret = nx_pack_emit(c, GFX125_3DSTATE_URB_ALLOC_VS_length, u,
-                           GFX125_3DSTATE_URB_ALLOC_VS_pack);
-        if (ret) return ret;
+    /* ---- URB 分配（VS urb_entry_size 与上一笔相同时可跳过；变化时必须重发，否则会溢出 URB） ---- */
+    if (!(d->batch_flags & NX_CMD_DRAW_SKIP_URB_ALLOC)) {
+        for (int i = 0; i <= MESA_SHADER_GEOMETRY; i++) {
+            struct GFX125_3DSTATE_URB_ALLOC_VS u = { GFX125_3DSTATE_URB_ALLOC_VS_header };
+            u._3DCommandSubOpcode += (uint32_t)i;
+            if (urb.size[i] > 0)
+                u.VSURBEntryAllocationSize = urb.size[i] - 1;
+            u.VSURBStartingAddressSlice0 = urb.start[i];
+            u.VSURBStartingAddressSliceN = urb.start[i];
+            u.VSNumberofURBEntriesSlice0 = urb.entries[i];
+            u.VSNumberofURBEntriesSliceN = urb.entries[i];
+            ret = nx_pack_emit(c, GFX125_3DSTATE_URB_ALLOC_VS_length, u,
+                               GFX125_3DSTATE_URB_ALLOC_VS_pack);
+            if (ret) return ret;
+        }
     }
 
     /* ---- 固定功能与着色器状态 ---- */

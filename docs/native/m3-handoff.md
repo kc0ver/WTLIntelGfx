@@ -2,16 +2,11 @@
 
 2026-12-22 在 Intel Arc 130T（`8086:7D51`）、macOS 26.7.3（25G342）完成多组离屏验收。测试进程从构建目录加载 NativeXe，经 NMXAccel 和 i915 提交 GPU 绘制。WindowServer PID 始终为 198，AGDC、framebuffer 注册、IOP 和显示管线计数均为 0。
 
-最新状态（2026-12-25 01:02，**阶段暂停于 `m3-fix35`**）：
-- **已完成并真机验证**：8×8 花屏已修复（`m3-fix20`）；`m3-fix31` 的锁屏梯形/竖线伪影已在 `m3-fix33` 修复（`3DSTATE_URB_ALLOC_*` 移回 `if (!skip_ps)` 外）；`m3-fix32` 引发 2 分钟 `pmap_recycle_page` panic 的通用 64 项 IOSurface 缓存已移除；`m3-fix34` 完成后端 `d->lock` 拆分与 `'XGDR'` selector 1 `wsmark` 异步交接；`m3-fix35` 上线定向 `RenderTarget` 8 项 `IOSurface` 缓存、`_execQueue`/`_waitQueue` 双队列 + 3 槽 scratch ring，以及 `compute_average_luma` 的 `load_num_workgroups`/SLM/barrier 离线修复。
-- **真机反馈（`m3-fix35`）**：Dock 悬停流畅度明显进步，输入法不再卡顿；滚网页与拖窗口有微小进步，但距日用稳定 60 Hz 仍有差距。`sysctl` 统计（01:02）：`debug.nvaccel_iop_zcflip=1`、`debug.nvaccel_surface_gpu_on=1`、`async=21933 drop=0 fail=0 timeouts=3`、`dt_us=33330`。
-- **当前未决问题（下次恢复优先项）**：
-  1. **打开「地图」App 仍导致 WindowServer `SIGABRT`**（`WindowServer-2026-12-25-005538.ips`，`COREANIMATION / function=compute_average_luma`，崩溃前仅见 `newFunctionWithDescriptor:`，无编译报错日志）；
-  2. **拖动「系统信息」窗口有视觉暂留**（窗口部分内容残留在旧位置）；
-  3. **「终端」与「系统信息」左侧栏文字缺失**（暂缓）；
-  4. **性能**：`rt-surf-stat` 在 `held=8` 时窗口切换会出现集中 miss 抖动（`misses=4901`），未缓存的 `ShaderRead` 客户端 IOSurface 每次仍走 `GEM_USERPTR`，`exec_us` 仍占 1–4 ms（重负载可达 7 ms）；
-  5. **正式验收**：≥ 1 小时连续稳定性无 panic 与 `m3_desktop` 验收尚未完成。
-  详见 `docs/native/findings.md` §16。
+最新状态（2026-12-25 13:05，**已回退至 `m3-fix45` 基线，关机前安全软件桌面**）：
+- **已完成并真机验证**：`m3-fix36`/`37` 修复地图 `compute_average_luma` `SIGABRT` 与 `newTextureView` 缺失（Dock/地图背景恢复正常），RT 缓存扩至 32 项（命中率 `99.6%`）；`m3-fix40`/`41` 修复 `shm` staging `-O2` ARC 递归锁，加入 SSE2 `movntdq` + `shm-bypass`；`m3-fix43` 补齐硬件纹理 `swizzle` 与 `wait-top:`；`m3-fix45` 回退有回归的多级 mip / 局部 dirty-rect `copyPs`，将 `shm` 缓存放宽至 `< 24 MiB`（`recopy >= 4 ms` 单次旁路），12/12 M3 离屏 PASS，实机 `WindowServer[22759]` 稳定运行 34 分钟（`upF=0.5 / 8.7 MB`、`drop=0 fail=0`、0 条 `NativeXe: error:`）。
+- **`m3-fix46` 已回退**：2 步 `PIPE_CONTROL`（`state_bo + 0x1A00` + `DepthStallEnable`）+ `Scheduled` 延后至提交后在重启 `WindowServer[29128]` 约 12s 后冻结（`Retired/Kernel-2026-12-25-125113.panic`），系统插件与仓库源码均已回退至 `m3-fix45`（`ff9424d2...`）。
+- **当前未决问题**：① 上半屏视觉暂留、访达左上角高光闪烁、锁屏回车背景加深（待干净启动后先用 `/Library/XeGfx/noshmstage` 热关二分）；② 「终端」与「系统信息」左侧栏文字缺失；③ 鼠标指针切换破碎（内核 `XeGfxIntelFB 0.10.4` 缺源码）；④ `m3_desktop` 正式验收与 ≥ 1 小时无 panic 稳定性跑测；⑤ M4 性能优化（`_shmSlowSids[64]`、拆分 `_snapshotCache` 消除 linear/Tile4 互相踢出）。
+  详见 `docs/native/findings.md` §16–§19 与 `HANDOFF.md`。
 
 此前状态（2026-12-23 晚）：`m3_quartzcore`（系统 CARenderer 离屏合成红背景 + 圆角绿子层）连续 3 次
 PASS（`corner=0xffff0000 center=0xff00ff00`）；`m3_urb_transition` 与全部 16 项 M1/M2/M3 离屏回归同批 PASS。

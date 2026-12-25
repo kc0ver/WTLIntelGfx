@@ -94,8 +94,9 @@ FS 使用非透视插值（`BIM_LINEAR_*` / `uses_nonperspective_interp_modes`�
 `NX_CMD_DRAW_NO_PIPELINE_SELECT` 跳过批内重复的 `PIPELINE_SELECT(3D)` 与 `L3ALLOC`，
 `NX_CMD_DRAW_SKIP_SBA_BTPA` 在共享状态池（`nx_cmd_state_mem.pool_gpu_addr` / `pool_size` / `pool_offset`）
 且 `instr_base` / `instr_pages` 覆盖范围未变时跳过重复的 `STATE_BASE_ADDRESS` 与 `BINDING_TABLE_POOL_ALLOC`，
-`NX_CMD_DRAW_NO_END_STALL` 在下一笔不采样本 draw 目标时跳过尾部 RT/HDC/Depth/Untyped stall），
+`NX_CMD_DRAW_NO_END_STALL` 在下一笔不采样本 draw 目标时跳过尾部 RT/HDC/Depth/Untyped stall，
+`NX_CMD_DRAW_SKIP_URB_ALLOC` 在批内 `VS urb_entry_size` 与上一笔相同时跳过重复的 `3DSTATE_URB_ALLOC_*`），
 共享状态池切片步长为 `NX_CMD_RENDER_SLICE_STRIDE`（8 KB，2 MiB 池可容纳 256 笔 draw）；
-跨 encoder 合并时按 RAW/WAR 依赖使用 `nx_cmd_render_barrier` 插入轻量 RT/depth/HDC/untyped + texture cache 失效屏障，
-并按 draw 发射 `3DSTATE_URB_ALLOC_*`（`VSURBEntryAllocationSize` 随 VS 变化，不能只在批首发射），
+跨 encoder 合并时按 RAW/WAR 依赖（含 `IOSurfaceID` 别名）使用 `nx_cmd_render_barrier` 插入轻量 RT/depth/HDC/untyped + texture cache 失效屏障，
+并在 `VS urb_entry_size` 变化时重发 `3DSTATE_URB_ALLOC_*`（`VSURBEntryAllocationSize` 随 VS 变化，不能只在批首无条件跳过），
 由 `nx_cmd_render_end` 在批末尾统一做完整 flush。

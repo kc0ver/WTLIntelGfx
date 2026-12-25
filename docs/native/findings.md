@@ -438,3 +438,68 @@ id dev = [[NSClassFromString(@"NVMTLDevice") alloc] initWithAcceleratorPort:svc]
 4. **帧率仍未稳定 60 Hz**：当前仍受限于 `exec_us`（未缓存的 `ShaderRead` 客户端 IOSurface 每次仍走 `GEM_USERPTR`）及 `wait_us`（GPU 执行与状态包冗余），且 `held=8` 的 RT 缓存在窗口切换时存在 miss 抖动。
 5. **M3 稳定性门槛未闭环**：`m3-fix35` 尚未完成 ≥ 1 小时无 panic、无 WindowServer 崩溃连续运行验收。
 
+## 17. `m3-fix36` 离线根因修复与优化（2026-12-25 上午）
+
+本轮基于 `m3-fix35` 崩溃报告、系统 `QuartzCore` 反汇编、`WindowServer[15272]` 统一日志遥测及 Mesa 26.2.5 源码完成四项修复/优化（均已零警告构建至 `out/m3-fix36` 并通过选择器自检与 `m3_submit_state`，**尚未装机/重启 WindowServer 实测**）：
+
+1. **「地图」`compute_average_luma` 崩溃根因（已反汇编实证）+ `NXCommandBuffer.mm` 泄漏/边界修复**：
+   - `lldb` 反汇编系统 `QuartzCore` 的 `CA::OGL::MetalContext::get_compute_pipeline`（`0x7ff810284c6d`）确认其直接调用 2 参数 `newComputePipelineStateWithDescriptor:error:`；`NXDevice` 未实现该方法（及 `completionHandler:` 重载），落入 `_MTLDevice` 父类静默返回 `nil` 且 `*err = nil`，与 `WindowServer-2026-12-25-005538.ips`（`details=["function=compute_average_luma","(null)"]`，1.6 ms 内无编译错误日志即崩溃）完全吻合。
+   - 已在 `native/metal/src/NXDevice.mm` 补齐 `newComputePipelineStateWithDescriptor:error:` 与 `newComputePipelineStateWithDescriptor:completionHandler:`。
+   - 在 `native/metal/src/NXCommandBuffer.mm` 补齐两处错误路径遗漏的 `free_byte_bos()`，并为 `bos[n_bos++] = table_bo` 增加 `< 92` 边界守卫（`!bin.uses_buffer_table` 分支的 `i >= 4` `-ENOTSUP` 检查原已存在）。
+2. **`IOSurfaceID` 别名与跨 encoder 屏障追踪**：
+   - `native/metal/src/NXRender.mm` 的 `aliasesTarget` 原先仅比较 `IOSurfaceRef` 指针相等；`nx_render_batch` 的 `bo_was_written` / `bo_was_read` 原先仅比较 `nx_bo *`。当同一 `IOSurfaceID` 经两个不同 `nx_bo *`（如缓存的 RT 与未缓存的 `ShaderRead` 视图）别名时，会漏刷自采样快照或漏发 `nx_cmd_render_barrier`。现已在 `nx_render_batch` 增加 `bo_sid[]`，同时按 `nx_bo *` 与 `IOSurfaceID` 判定别名与 RAW/WAR 依赖。
+3. **RT `IOSurface` 缓存扩容 + `3DSTATE_URB_ALLOC_*` 条件去重**：
+   - 从 `WindowServer[15272]` 统一日志（`00:58:09–00:58:48`）确认 `rt-surf-stat` 出现连续 4,000 次 0% 命中 miss（`hits` 卡死在 `1383`、`misses` 从 `617` 升至 `4617`），而缓存占用仅 `16–36 MB`（远低于 `192 MiB` 上限），瓶颈是 **8 项数量上限**。已在 `native/metal/src/NXTexture.mm` 将数量上限从 `8` 扩至 `32`，保持 `192 MiB` 字节上限、仅缓存 `MTLTextureUsageRenderTarget`（不缓存客户端临时 `ShaderRead` surface）及 `/Library/XeGfx/nosurfpin` 热关不变。
+   - 在 `native/xe-cmd/include/nx_cmd.h`、`native/xe-cmd/src/nx_state_render.cpp` 与 `NXRender.mm` 新增 `NX_CMD_DRAW_SKIP_URB_ALLOC`，仅在批内 `VS urb_entry_size` 与上一笔一致时跳过重复发射 `3DSTATE_URB_ALLOC_*`（`intel_get_urb_config` 仅依赖设备 `urb.size` 与 `vs.urb_entry_size`），避免重现 `m3-fix31` 的梯形/竖线伪影。
+4. **`memoryBarrierWithScope:` 实现与线性纹理视图对齐放宽**：
+   - `WindowServer[15272]` 统一日志（`00:55:52.180`）实证 `-[NXRenderCommandEncoder memoryBarrierWithScope:afterStages:beforeStages:]` 此前落入 `NXProtocolStub` no-op；已在 `NXRender.mm` 实现 `memoryBarrierWithScope:afterStages:beforeStages:`、`memoryBarrierWithResources:count:afterStages:beforeStages:` 与 `textureBarrier`（通过 `_pendingBarrier` 在下一笔 draw 前保证刷新/屏障生效）。
+   - 对照 Mesa 26.2.5 `src/intel/isl/isl.c`（2877–2903 行）确认非 display 线性表面只需按元素大小对齐（采样纹理为 1B），已在 `NXTexture.mm` 将 `newLinearTextureWithDescriptor:` 的 `bytesPerRow` 校验从 `% 64` 放宽至 `% 32`（仍由 `isl_surf_init_s` 做最终硬件校验）。
+
+**验证**：`out/m3-fix36` 零警告构建通过；5 个新增选择器均确认为类自身实现（`own=1`）；`m3_submit_state: PASS`。真机 GPU 回归与 WindowServer 上屏复测待用户确认后执行。
+
+## 18. `m3-fix36` → `m3-fix39` 真机验证、打点数据与死锁记录（2026-12-25 上午）
+
+1. **`m3-fix36` 真机结果（`WindowServer[5359]`）**：
+   - 12/12 M3 离屏回归全 PASS；`compute_average_luma` descriptor 管线创建真机 PASS（`maxThreads=112 simd=16 slm=0`）。
+   - 打开「地图」**不再崩溃**，拖动「系统信息」视觉暂留**基本消失**。
+   - `rt-surf-stat` 命中率由 `23–48%` 升至 **`99.6%`**（`hits=8966 misses=34 held=32 bytes=183MB`）。
+   - 会话唯一错误（506 次）为 `missing compute texture at index 0`，伴随 `protocol stub installed: -[NXTexture newTextureViewWithPixelFormat:textureType:levels:slices:]`；`QuartzCore` 反汇编确认 `calculate_average_luma` 正是用该 selector 创建纹理视图后绑定到 `setTexture:atIndex:0`。
+   - 终端与系统信息左侧栏文字仍未恢复（`tex-stat` 见 `1400x760 fmt=1` `A8Unorm` 纹理，待后续专项排查）。
+2. **`m3-fix37` 真机结果（`WindowServer[9515]`）**：
+   - 在 `NXMetal.h` / `NXTexture.mm` 实现零拷贝 `newTextureViewWithPixelFormat:` 与 `newTextureViewWithPixelFormat:textureType:levels:slices:`（同 bpp 格式重解释 + 线性单级 mip 视图）。
+   - 506 次 `missing compute texture` 与 `newTextureView` stub **全部归零**；0 条 `NativeXe: error:`；`rt-surf-stat` 命中率 `97.1–98.6%`。
+   - 用户确认**地图与 Dock 背景恢复正常**（地图瓦片受网络服务器限制未下载，暂不排查）；但开启后仍较卡。
+3. **`m3-fix38` 分项打点实测（`WindowServer[12283]`）**：
+   - 轻负载（`d=3.4 bo=14.8`）：`avg=1669(enc=58 exec=1410 q=45 wait=200)`、`urb=57%`、`upF=1.0(1.3MB)`、`upC=1.5(30.0MB)`
+   - 常规（`d=20.9 bo=32.2`）：`avg=3352(enc=124 exec=970 q=1431 wait=918)`、`urb=84%`、`upF=0.8(6.9MB)`、`upC=2.3(39.6MB)`
+   - 重负载（`d=28.3 bo=43.3`）：`avg=10605(enc=227 exec=3524 q=2884 wait=4167)`、`urb=73%`、`upF=1.4(19.6MB)`、`upC=2.0(39.5MB)`
+   - 重负载（`d=24.0 bo=38.5`）：`avg=10908(enc=202 exec=3603 q=2864 wait=4370)`、`urb=65%`、`upF=1.5(21.0MB)`、`upC=2.0(39.6MB)`
+   - 结论：**`enc`（CPU 编码 + ISL）仅占 2–4%**，`urb` 去重命中 57–88%；真正的大头是 **`exec`（`upF` 未缓存 `ShaderRead` `GEM_USERPTR`，1.3–21 MB 耗 1.4–3.6 ms）** 与 **`wait`（GPU 执行 0.9–4.4 ms，连带 `q` 排队 1.4–4.4 ms）**。
+4. **`m3-fix39` 崩溃/死锁根因与 `m3-fix40` 修复**：
+   - `m3-fix39`（只读 `ShaderRead` 客户端 `IOSurface` 走 `GEM_CREATE` WC `shmem` staging + `IOSurfaceGetSeed` 脏检查）连续两次在重启 `WindowServer` 后秒级冻结（`Kernel-2026-12-25-101717.panic`、`Retired/Kernel-2026-12-25-103117.panic`）。
+   - 第二次复测抓到了 `WindowServer-2026-12-25-102457.ips`：**根因并非内核死锁或 `shmem` 机制，而是 `NXTexture.mm` 的 `-O2` ARC 递归 `os_unfair_lock` bug**（`_os_unfair_lock_recursive_abort`：`-[NXSurfaceBO dealloc]` ← `-[NXTexture initWithDevice:descriptor:iosurface:plane:]`）。当 `seed` 变化时在持有 `_shmSurfCacheLock` 的情况下执行 `[cache removeObjectAtIndex:i]`，`e` 后续不再使用导致 ARC 在锁内提前释放触发 `dealloc` 重入同一把锁，`WindowServer` 异常死亡后才引发二次 `mp_kdp_enter()` 整机冻结。
+   - 已回退系统 bundle 至 `m3-fix38`（`76fa2485...`，备份 `backup-m1-plugin-20261225-102329`）。
+   - 已在 **`m3-fix40`** 用 `(__bridge_retained CFTypeRef)` 在锁内手动持引用、**锁外 `CFRelease`** 修复该递归锁（并加固 `_shmSurfCache` / `_rtSurfCache` 移至队首和淘汰路径），`out/m3-fix40` 零警告构建通过。
+
+## 19. `m3-fix40` → `m3-fix46` 性能调优、画面回归与回退记录（2026-12-25 午）
+
+1. **`m3-fix40` → `m3-fix42`（`shm` staging 优化与无效剪包回退）**：
+   - `m3-fix40` 修复递归锁后实机跑出 `shm-stat`，但暴露出大客户端 `IOSurface`（如 `2880×1580` `17.4 MB`）CPU 读取仅 `1.0–2.1 GB/s`（`avg_cp=17.1 ms`，`recopy=2944/2946`），阻塞 `WindowServer` 主线程。
+   - `m3-fix41` 加入 SSE2 `movntdq`（`nx_stream_copy_wc()`）、拆分 `shm-stat`（`lock/cp/ul`）、`>= 4 ms` 两次即触发 `shm-bypass` 回退 `USERPTR` 并修正 `upC` 计数。实测 `d=24.0` 时 `upF=0.5 (8.7 MB)`。
+   - `m3-fix42` 尝试跳过 `if (!skip_ps)` 常量包与 per-draw `VFCacheInvalidationEnable`，离线 12 项全过但实机锁屏/Finder 出现黑块且无帧率收益，已完全回退；保留的 `< 4 MiB` `wantShmStage` 截断后来发现把几乎所有 2x Retina 窗口挡出缓存，导致 `upF` 涨回 `1.5 (21.0 MB)`。
+2. **`m3-fix43` → `m3-fix45`（`copyPs` 定位、回退与 `shm` 策略修复）**：
+   - `m3-fix43` 补齐硬件纹理 `swizzle`（`has_swizzle`/`swizzle[4]`）与 `wait-top:` 打点，发现重负载每批执行 `cp=8.0–22.7` 次全屏 `2880×1800` `copyPs` 拷贝；确认 `A8Unorm`、自定义 `swizzle`（0 次）、`replaceRegion dropped:`（0 次）均非终端/系统信息文字缺失根因。
+   - `m3-fix44` 实现单槽增量 dirty-rect `copyPs`，将 `wait-top` `avg_wait` 从 `7174 µs` 降至 `5747 µs`（-20%）、轻负载 `wait` 降 58%、拷贝面积减半（`41.4 → 19.7 Mpix`），但用户报告上半屏出现 Antigravity 窗口水平截断残影，且访达左上角高光闪烁与锁屏回车背景加深仍存在。
+   - **`m3-fix45`（当前装机与 `HEAD` 基线，12/12 离屏 PASS，实机稳定运行 34 分钟 0 panic）**：
+     - 回退 `m3-fix43` 多级 mip GPU `copyPs` 与 `m3-fix44` 局部 dirty-rect `copyPs`（仅保留单级 RT 整幅 GPU `copyPs`）；
+     - `wantShmStage` 上限放宽至 `< 24 MiB`，改为首次 `miss` 记 1（保留静止窗口走 `seed skip`）、`recopy >= 4 ms` 1 次即旁路到 `USERPTR`。
+     - 实机 `WindowServer[22759]`：`upF` 从 `1.5 (21.0 MB)` 回落至 `0.5 (8.7 MB)`、`exec=2.7–3.2 ms`、`rt-surf-stat` 命中率 `99.6%`（`held=20 bytes=141MB`）、`drop=0 fail=0`、0 条 `NativeXe: error:`。
+     - 实测发现上述三个画面问题（视觉暂留、访达左上角高光闪烁、锁屏回车背景加深）在 `m3-fix45` 上**依然存在**，说明真凶不在这两项 `copyPs` 改动中；另发现 Electron 轮转 > 25 个 `17.4 MB` surface 会顶出 `_shmSlowSids[16]` 环形表。
+3. **`m3-fix46`（实验性改动 → 实机冻结 → 已完整回退）**：
+   - 改动内容：① 将 `nx_cmd_render_barrier` / 批内尾部 `PIPE_CONTROL` 改为 2 步 End-of-Pipe（`CS_STALL | RT | Depth | DepthStall | HDC | Untyped | TileCache | DC | PostSync=WriteImmediateData` 写 `state_bo + 0x1A00`，`bo_writable[0]=1`，再单独发 `TextureCacheInvalidation`）；② 在 `NXCommandBuffer.mm` 将 `Scheduled` 广播延后至 `nx_executeEncoders` 之后；③ `_shmSlowSids` 扩至 64 槽。
+   - 离线 12/12 M3 测试全 PASS，但装机重启 `WindowServer[29128]`（`starts=8`, `enableAccelerator call #19`, `uptime≈2h06m`）约 12 秒后（`12:37:15.868`）全机硬冻结，重启后生成 `Retired/Kernel-2026-12-25-125113.panic`（`mp_kdp_enter() NMI pending on cpus: 0 1`，与 `101717`/`103117` 同款签名）。
+   - **处置**：已将系统 `/Library/GPUBundles/NXMTLDriver.bundle` 与仓库源码一并回退至 `m3-fix45`（`ff9424d2640b7a9143162f7524877d194d617a2936d4aafd7df96b32a2086604`，备份 `/Library/XeGfx/backup-m1-plugin-20261225-123657`）。后续若再测试 2 步 `PIPE_CONTROL`，须拆开单变量并在干净重启（`starts=1`）下验证，避免在 `state_bo` 上置 `bo_writable` 或同时改动 `Scheduled` 时机。
+4. **内核与只读边界确认**：
+   - 本机无匹配 `XeGfx 0.0.48` / `XeGfxIntelFB 0.10.4` / `XeGfxAccel 0.9` 的内核源码树（`/Library/Developer/KDKs/` 为空）；鼠标指针切换破碎源于 `XeGfxIntelFB` 单缓冲 `fCurKva` 原地覆盖，暂不在 `native/` 范围内。
+
+

@@ -83,11 +83,35 @@ BOOL nx_mtl_format_renderable(MTLPixelFormat fmt);
     uint32_t _renderNextSlot;
     NSMutableArray<NXTexture *> *_snapshotCache; /* 复用的 render-target 自采样快照（最多 32 张） */
     NXRenderPipelineState *_copyPipeline;        /* GPU targetSnapshot 拷贝管线（txf，按需编译） */
-    os_unfair_lock _rtSurfCacheLock;             /* 仅缓存 WindowServer RenderTarget IOSurface（最多 8 项 / 192 MiB） */
+    os_unfair_lock _rtSurfCacheLock;             /* 仅缓存 WindowServer RenderTarget IOSurface（最多 32 项 / 192 MiB） */
     NSMutableArray *_rtSurfCache;
     size_t _rtSurfCacheBytes;
     uint64_t _rtSurfHits;
     uint64_t _rtSurfMisses;
+    os_unfair_lock _shmSurfCacheLock;            /* WindowServer 只读 ShaderRead IOSurface 的 shmem staging 缓存（零 GEM_USERPTR） */
+    NSMutableArray *_shmSurfCache;
+    size_t _shmSurfCacheBytes;
+    nx_bo *_shmFreeBOs[16];
+    size_t _shmFreeCount;
+    size_t _shmFreeBytes;
+    uint64_t _shmHits;
+    uint64_t _shmSeedSkips;
+    uint64_t _shmRecopies;
+    uint64_t _shmMisses;
+    uint64_t _shmFreeReuses;
+    uint64_t _shmLockUs;
+    uint64_t _shmCopyUs;
+    uint64_t _shmUnlockUs;
+    uint64_t _shmCopyBytes;
+    uint64_t _shmCopyMaxUs;
+    uint64_t _shmCopies;
+    uint32_t _shmLastW;
+    uint32_t _shmLastH;
+    uint32_t _shmLastFmt;
+    uint32_t _shmSlowSids[16];
+    uint8_t _shmSlowStrikes[16];
+    uint32_t _shmSlowNext;
+    uint64_t _shmBypassHits;
 }
 - (id)nx_newLibraryWithData:(NSData *)bytes error:(NSError **)err;
 - (id<MTLTexture>)newTextureWithDescriptor:(MTLTextureDescriptor *)descriptor
@@ -147,7 +171,7 @@ BOOL nx_mtl_format_renderable(MTLPixelFormat fmt);
 }
 @end
 
-// 仅用于 WindowServer RenderTarget swapchain IOSurface 的共享 BO 缓存（最多 8 项 / 192 MiB）。
+// 仅用于 WindowServer RenderTarget swapchain IOSurface 的共享 BO 缓存（最多 32 项 / 192 MiB）。
 @interface NXSurfaceBO : NSObject {
 @public
     __unsafe_unretained NXDevice *_device;
@@ -158,6 +182,12 @@ BOOL nx_mtl_format_renderable(MTLPixelFormat fmt);
     void *_aligned;
     size_t _size;
     size_t _allocSize;
+    uint32_t _seed;
+    uint32_t _width;
+    uint32_t _height;
+    size_t _bpr;
+    MTLPixelFormat _pixelFormat;
+    BOOL _isShmem;   /* YES = GEM_CREATE staging BO（无 GEM_USERPTR，不 hold IOSurfaceRef） */
 }
 @end
 
@@ -173,6 +203,7 @@ BOOL nx_mtl_format_renderable(MTLPixelFormat fmt);
     NSUInteger _surfacePlane;
     NXSurfaceBO *_surfaceBO;
     NXBuffer *_buffer;
+    NXTexture *_parentTexture;
     NSUInteger _bufferOffset;
     NSUInteger _width, _height, _depth;
     NSUInteger _arrayLength;
@@ -185,6 +216,8 @@ BOOL nx_mtl_format_renderable(MTLPixelFormat fmt);
     MTLStorageMode _storageMode;
     MTLTextureType _textureType;
     NSInteger _textureTypeRaw;
+    MTLTextureSwizzleChannels _swizzle;
+    BOOL _hasCustomSwizzle;
     NSUInteger _mipmapLevels;
     nx_cmd_texture_level _levels[NX_MAX_TEXTURE_MIP_LEVELS];
     BOOL _tiled;
@@ -312,6 +345,7 @@ typedef struct nx_mtl_draw {
     BOOL depthBoundsEnable;
     float depthMinBound;
     float depthMaxBound;
+    BOOL barrierBefore;
     float blendColor[4];
 } nx_mtl_draw;
 
@@ -352,6 +386,7 @@ typedef struct nx_mtl_draw {
     unsigned _drawsCap;
     unsigned _numDraws;
     NXTexture *_snapshotUsed;
+    BOOL _pendingBarrier;
     BOOL _ended;
     NSString *_label;
 }
@@ -367,8 +402,24 @@ struct nx_render_async_wait {
     uint32_t draws;
     uint32_t bos;
     uint32_t reason;
+    uint32_t fresh_up_n;
+    uint32_t fresh_up_kb;
+    uint32_t cached_up_n;
+    uint32_t cached_up_kb;
+    uint32_t urb_skip;
+    uint32_t urb_emit;
+    uint32_t lin_kpix;
+    uint32_t tile_kpix;
+    uint32_t copy_draws;
+    uint32_t copy_kpix;
+    uint32_t copy_skips;
+    char top_ps[48];
+    uint32_t top_ps_kpix;
+    uint32_t top_ps_draws;
+    uint64_t enc_us;
     uint64_t exec_us;
     uint64_t t0_ns;
+    uint64_t submit_done_ns;
     bool valid;
 };
 struct nx_render_batch {
@@ -382,11 +433,27 @@ struct nx_render_batch {
     nx_bo *bos[NX_RENDER_BATCH_MAX_BOS];
     uint8_t bo_writable[NX_RENDER_BATCH_MAX_BOS];
     uint8_t bo_read[NX_RENDER_BATCH_MAX_BOS];
+    uint8_t bo_up_kind[NX_RENDER_BATCH_MAX_BOS]; /* 0=none, 1=fresh userptr, 2=cached RT userptr */
+    uint32_t bo_sid[NX_RENDER_BATCH_MAX_BOS];
     size_t n_bos;
     unsigned slice;
     unsigned pending;
+    uint32_t urb_skip;
+    uint32_t urb_emit;
+    uint32_t lin_kpix;
+    uint32_t tile_kpix;
+    uint32_t copy_draws;
+    uint32_t copy_kpix;
+    uint32_t copy_skips;
+    const char *ps_names[8];
+    uint32_t ps_kpix[8];
+    uint32_t ps_draws[8];
+    unsigned ps_n;
+    uint64_t enc_ns;
     uint64_t instr_base;
     uint32_t instr_pages;
+    uint32_t last_vs_urb_size;
+    bool urb_valid;
     bool sba_valid;
 };
 int nx_render_batch_begin(NXDevice *dev, nx_render_batch *b, NSError **err);
