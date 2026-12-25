@@ -547,6 +547,27 @@ static bool nx_process_allowed(const char *me)
     }
 }
 
+/* CoreImage 在 Tahoe 上会调用 newLibraryWithStitchedDescriptor:error:；
+ * 掉进 _MTLDevice 默认实现会在 createStitchingScriptHash 处空指针 SIGSEGV（WindowServer[4303]）。 */
+- (id<MTLLibrary>)newLibraryWithStitchedDescriptor:(MTLStitchedLibraryDescriptor *)descriptor
+                                             error:(NSError **)err
+{
+    (void)descriptor;
+    return nx_fail(err, @"NativeXe: stitched libraries not supported");
+}
+
+- (void)newLibraryWithStitchedDescriptor:(MTLStitchedLibraryDescriptor *)descriptor
+                       completionHandler:(MTLNewLibraryCompletionHandler)completionHandler
+{
+    NSError *e = nil;
+    id<MTLLibrary> lib = [self newLibraryWithStitchedDescriptor:descriptor error:&e];
+    if (completionHandler) {
+        dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
+            completionHandler(lib, e);
+        });
+    }
+}
+
 - (id<MTLComputePipelineState>)newComputePipelineStateWithFunction:(id<MTLFunction>)computeFunction
                                                               error:(NSError **)err
 {

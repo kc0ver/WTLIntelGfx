@@ -17,7 +17,7 @@
 2. 每个设备建一次 `struct brw_compiler`（`brw_compiler_create`）。
 3. 每个 shader：按 stage 调 `brw_compile_cs` / `brw_compile_vs` / `brw_compile_fs`，拿回二进制和 `prog_data`。
 4. 把 `prog_data` 里的 SIMD、dispatch_width、GRF 数、SLM、绑定数量填进 `nx_shader_bin`。
-5. 缓存：key = sha256(AIR) + devinfo 指纹 + 编译器版本；目录 `NX_SHADER_CACHE`（默认 `~/Library/Caches/NativeXe/shader/`）。
+5. 缓存：key = tag + `sizeof(nx_shader_bin)` + stage + devinfo + `sha256(nir_serialize)`；目录 `NX_SHADER_CACHE_DIR`（默认 `$DARWIN_USER_CACHE_DIR/org.nativexe.sc`，设 `NX_NO_SHADER_CACHE=1` 或 `NX_DUMP` 关闭）。
 
 ## 约束
 

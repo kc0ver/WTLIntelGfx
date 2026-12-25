@@ -70,7 +70,7 @@
 - 编译前先跑 `nir_shader_gather_info` + `brw_preprocess_nir`，再做 `brw_nir_lower_cs_intrinsics` 与 `brw_compile`；M1 的 `nx_lower_mem_to_inline()` 把直绑 buffer 的 SSBO/UBO 访问改写成 `InlineData` 里的 GPU VA 全局访问。
 - 产物 `nx_shader_bin`：机器码 + 元数据（SIMD 宽度、dispatch width、GRF 寄存器数、SLM 大小、surface/sampler/push 常量数量）。
 - 设备描述：`nx_devinfo`（Arc 130T：`0x7D51`、graphics 12.70、7 Xe-core、112 EU）；`brw_compiler_create(devinfo)` 每个设备建一次。
-- 缓存：`NX_SHADER_CACHE`（默认 `~/Library/Caches/NativeXe/shader/`）。
+- 缓存：`NX_SHADER_CACHE_DIR`（默认 `$DARWIN_USER_CACHE_DIR/org.nativexe.sc`；设 `NX_NO_SHADER_CACHE=1` 或 `NX_DUMP` 关闭）。
 - 约束：不链接 `libLLVM`；只链接 Mesa 的编译器组件（见 [dependencies.md](dependencies.md)）。
 
 ### 2.4 native/xe-plan —— Metal 状态 → 计划
@@ -146,7 +146,7 @@ int        nx_submit_exec(nx_device *d, const nx_submit *s, char *err, size_t er
 ## 6. 日志、调试与缓存
 
 - 日志：`nx_log_msg`（`native/metal/src/NXDevice.mm`），环境变量 `NX_LOG`（如 `NX_LOG=info`、`NX_LOG=all`；`NX_LOG=info` 打印每次提交的 BO 列表与 fence 状态）；默认不输出。
-- 着色器缓存：`NX_SHADER_CACHE=<dir>`，设 `NX_SHADER_CACHE=0` 关闭。
+- 着色器缓存：`NX_SHADER_CACHE_DIR=<dir>`（默认 `$DARWIN_USER_CACHE_DIR/org.nativexe.sc`），设 `NX_NO_SHADER_CACHE=1` 或 `NX_DUMP` 关闭。
 - 所有环境变量与 boot-arg 风格一致（上游用 `xegfx.*`；这里统一 `NX_` 前缀的环境变量，避免和内核 boot-arg 混淆）。
 - 进程内测试：`NX_TEST_PLUGIN=<NXMTLDriver 路径>`（兼容 `NM_TEST_PLUGIN`）——`dlopen` 后直接 `[[NXDevice alloc] initWithAcceleratorPort:]`（服务 `NMXAccel`），
   不装 `/Library/GPUBundles`、不重启 WindowServer 即可跑 `m1_metal_compute`；`NX_TEST_METALLIB=<path>` 可跳过 MSL 源码编译器直接加载 `.metallib`。

@@ -339,14 +339,42 @@ static void nx_stream_copy_wc(void *dst, const void *src, size_t n)
         memcpy(d + i, s + i, n - i);
 }
 
-static bool nx_shm_sid_bypassed(NXDevice *dev, uint32_t sid)
+static bool nx_shm_bypass_allowed(void)
 {
+    static std::atomic<uint64_t> s_last_chk{0};
+    static std::atomic<int> s_on{0};
+    const uint64_t now = clock_gettime_nsec_np(CLOCK_UPTIME_RAW);
+    uint64_t prev = s_last_chk.load(std::memory_order_relaxed);
+    if (now - prev > 1000000000ull &&
+        s_last_chk.compare_exchange_strong(prev, now, std::memory_order_relaxed)) {
+        /* m3-fix60: 默认禁止 shm-bypass -> GEM_USERPTR（防止 4-6ms recopy 触发
+         * 每帧 +3.6-5.9ms EXECBUFFER2 与 pmap_recycle_page/zone_require panic）。 */
+        s_on.store(access("/Library/XeGfx/allowshmbypass", F_OK) == 0 ? 1 : 0,
+                   std::memory_order_relaxed);
+    }
+    return s_on.load(std::memory_order_relaxed) != 0;
+}
+
+static bool nx_shm_sid_bypassed(NXDevice *dev, uint32_t sid, uint32_t w, uint32_t h,
+                                size_t bpr, uint32_t fmt)
+{
+    if (!nx_shm_bypass_allowed())
+        return false;
     bool bypassed = false;
     os_unfair_lock_lock(&dev->_shmSurfCacheLock);
     for (int k = 0; k < 128; k++) {
-        if (dev->_shmSlowSids[k] == sid && dev->_shmSlowStrikes[k] >= 2) {
-            dev->_shmBypassHits++;
-            bypassed = true;
+        if (dev->_shmSlowSids[k] == sid) {
+            if (dev->_shmSlowW[k] == w && dev->_shmSlowH[k] == h &&
+                dev->_shmSlowBpr[k] == bpr && dev->_shmSlowFmt[k] == fmt) {
+                if (dev->_shmSlowStrikes[k] >= 2) {
+                    dev->_shmBypassHits++;
+                    bypassed = true;
+                }
+            } else {
+                /* IOSurfaceID 被不同尺寸/格式复用时清除旧 bypass 记录。 */
+                dev->_shmSlowSids[k] = 0;
+                dev->_shmSlowStrikes[k] = 0;
+            }
             break;
         }
     }
@@ -355,13 +383,27 @@ static bool nx_shm_sid_bypassed(NXDevice *dev, uint32_t sid)
 }
 
 static void nx_shm_note_copy_time(NXDevice *dev, uint32_t sid, uint32_t w, uint32_t h,
-                                  size_t bytes, size_t bpr, uintptr_t srcAlign, uintptr_t dstAlign,
+                                  size_t bytes, size_t bpr, uint32_t fmt,
+                                  uintptr_t srcAlign, uintptr_t dstAlign,
                                   bool usedMemcpy, uint64_t lockUs, uint64_t cpUs, uint64_t ulUs,
                                   bool isRecopy)
 {
     const uint64_t totalUs = lockUs + cpUs + ulUs;
     if (totalUs < 4000ull)
         return;
+    if (!nx_shm_bypass_allowed()) {
+        static std::atomic<uint64_t> s_slow_n{0};
+        const uint64_t n = s_slow_n.fetch_add(1, std::memory_order_relaxed);
+        if (isRecopy && (n < 8 || (n % 200) == 0)) {
+            nx_oslog_msg("shm-slow(kept): sid=%u %ux%u %.1fMB bpr=%zu sa=%lu da=%lu fn=%s lock=%lluus cp=%lluus ul=%lluus n=%llu",
+                         sid, w, h, (double)bytes / 1048576.0, bpr,
+                         (unsigned long)srcAlign, (unsigned long)dstAlign,
+                         usedMemcpy ? "memcpy" : "sse2_nt",
+                         (unsigned long long)lockUs, (unsigned long long)cpUs, (unsigned long long)ulUs,
+                         (unsigned long long)n);
+        }
+        return;
+    }
     bool tripped = false;
     os_unfair_lock_lock(&dev->_shmSurfCacheLock);
     int idx = -1;
@@ -371,6 +413,17 @@ static void nx_shm_note_copy_time(NXDevice *dev, uint32_t sid, uint32_t w, uint3
     if (idx < 0) {
         idx = (int)(dev->_shmSlowNext++ & 127u);
         dev->_shmSlowSids[idx] = sid;
+        dev->_shmSlowW[idx] = w;
+        dev->_shmSlowH[idx] = h;
+        dev->_shmSlowBpr[idx] = bpr;
+        dev->_shmSlowFmt[idx] = fmt;
+        dev->_shmSlowStrikes[idx] = 0;
+    } else if (dev->_shmSlowW[idx] != w || dev->_shmSlowH[idx] != h ||
+               dev->_shmSlowBpr[idx] != bpr || dev->_shmSlowFmt[idx] != fmt) {
+        dev->_shmSlowW[idx] = w;
+        dev->_shmSlowH[idx] = h;
+        dev->_shmSlowBpr[idx] = bpr;
+        dev->_shmSlowFmt[idx] = fmt;
         dev->_shmSlowStrikes[idx] = 0;
     }
     if (isRecopy) {
@@ -423,30 +476,40 @@ static nx_bo *nx_shm_alloc_bo(NXDevice *dev, size_t size, bool *reused, char *er
 @implementation NXSurfaceBO
 - (void)dealloc
 {
-    if (_bo && _device && _device->_dev) {
-        if (_isShmem && _device->_shmSurfCache != nil) {
-            const size_t bsz = nx_bo_size(_bo);
-            bool recycled = false;
-            os_unfair_lock_lock(&_device->_shmSurfCacheLock);
-            if (_device->_shmSurfCache != nil &&
-                _device->_shmFreeCount < 64 &&
-                _device->_shmFreeBytes + bsz <= (384u << 20)) {
-                _device->_shmFreeBOs[_device->_shmFreeCount++] = _bo;
-                _device->_shmFreeBytes += bsz;
-                recycled = true;
-            }
-            os_unfair_lock_unlock(&_device->_shmSurfCacheLock);
-            if (!recycled)
-                nx_bo_free(_device->_dev, _bo);
+    nx_bo *raw = _bo;
+    NXDevice *dev = _device;
+    const BOOL isShmem = _isShmem;
+    IOSurfaceRef surf = _surface;
+    _bo = NULL;
+    _surface = NULL;
+
+    if (raw && dev && dev->_dev) {
+        if (isShmem && dev->_waitQueue) {
+            /* 延后到串行 _waitQueue 再回收或释放：保证此前提交并引用该 staging BO 的 GPU 批已 GEM_WAIT 完成，
+             * 避免主线程刚淘汰就复用 BO 导致 CPU 覆盖 GPU 正在采样的纹理数据。 */
+            dispatch_async(dev->_waitQueue, ^{
+                bool recycled = false;
+                if (dev->_shmSurfCache != nil) {
+                    const size_t bsz = nx_bo_size(raw);
+                    os_unfair_lock_lock(&dev->_shmSurfCacheLock);
+                    if (dev->_shmSurfCache != nil &&
+                        dev->_shmFreeCount < 64 &&
+                        dev->_shmFreeBytes + bsz <= (384u << 20)) {
+                        dev->_shmFreeBOs[dev->_shmFreeCount++] = raw;
+                        dev->_shmFreeBytes += bsz;
+                        recycled = true;
+                    }
+                    os_unfair_lock_unlock(&dev->_shmSurfCacheLock);
+                }
+                if (!recycled)
+                    nx_bo_free(dev->_dev, raw);
+            });
         } else {
-            nx_bo_free(_device->_dev, _bo);
+            nx_bo_free(dev->_dev, raw);
         }
     }
-    _bo = NULL;
-    if (_surface) {
-        CFRelease(_surface);
-        _surface = NULL;
-    }
+    if (surf)
+        CFRelease(surf);
 }
 @end
 
@@ -771,7 +834,8 @@ static nx_bo *nx_shm_alloc_bo(NXDevice *dev, size_t size, bool *reused, char *er
                               (desc.usage & MTLTextureUsageShaderRead) != 0 &&
                               (desc.usage & (MTLTextureUsageRenderTarget | MTLTextureUsageShaderWrite)) == 0 &&
                               nx_shm_stage_enabled() &&
-                              !nx_shm_sid_bypassed(dev, sid);
+                              !nx_shm_sid_bypassed(dev, sid, (uint32_t)desc.width, (uint32_t)desc.height,
+                                                   bpr, (uint32_t)desc.pixelFormat);
     if (wantShmStage) {
         const size_t copyBytes = (size_t)bpr * sh;
         const size_t stageSize = (copyBytes + 4095u) & ~(size_t)4095u;
@@ -810,8 +874,6 @@ static nx_bo *nx_shm_alloc_bo(NXDevice *dev, size_t size, bool *reused, char *er
         if (!hit && !needRecopy)
             dev->_shmMisses++;
         os_unfair_lock_unlock(&dev->_shmSurfCacheLock);
-        if (removed)
-            CFRelease(removed);
 
         if (!hit) {
             char serr[256] = {};
@@ -848,7 +910,8 @@ static nx_bo *nx_shm_alloc_bo(NXDevice *dev, size_t size, bool *reused, char *er
                 /* 仅对已 fault 的热态复用 BO 计入 shm-bypass，避免冷建 BO 的 1st fault (11–38 ms) 误将大窗口踢回 GEM_USERPTR。 */
                 if (reused) {
                     nx_shm_note_copy_time(dev, sid, (uint32_t)desc.width, (uint32_t)desc.height,
-                                          copyBytes, bpr, ((uintptr_t)srcPtr & 63u), ((uintptr_t)smap & 63u),
+                                          copyBytes, bpr, (uint32_t)desc.pixelFormat,
+                                          ((uintptr_t)srcPtr & 63u), ((uintptr_t)smap & 63u),
                                           useMemcpy, lockUs, cpUs, ulUs, needRecopy);
                 }
 
@@ -856,7 +919,10 @@ static nx_bo *nx_shm_alloc_bo(NXDevice *dev, size_t size, bool *reused, char *er
                 if (hit) {
                     hit->_device = dev;
                     hit->_bo = sbo;
-                    hit->_surface = NULL;   /* 不 hold 客户端 IOSurfaceRef */
+                    /* 保留 IOSurfaceRef 以保活跨进程虚拟映射（不走 GEM_USERPTR、不 pin IOMemoryDescriptor）：
+                     * 实测 2880x1578 跨进程重新 lookup 每次 minor fault 耗 7.0-7.9 ms (2.1-2.4 GB/s)，
+                     * 保活后降至 1.0-1.4 ms (12.4-16.3 GB/s)；淘汰/recopy 时在锁外 CFRelease。 */
+                    hit->_surface = (IOSurfaceRef)CFRetain(surface);
                     hit->_surfaceID = sid;
                     hit->_plane = plane;
                     hit->_aligned = NULL;
@@ -886,7 +952,7 @@ static nx_bo *nx_shm_alloc_bo(NXDevice *dev, size_t size, bool *reused, char *er
                     }
                     dev->_shmCopies++;
                     while (dev->_shmSurfCache.count > 1 &&
-                           (dev->_shmSurfCache.count > 32 || dev->_shmSurfCacheBytes > (192u << 20))) {
+                           (dev->_shmSurfCache.count > 32 || dev->_shmSurfCacheBytes > (256u << 20))) {
                         NXSurfaceBO *old = [dev->_shmSurfCache lastObject];
                         dev->_shmSurfCacheBytes -= old->_size;
                         if (!evicted)
@@ -905,6 +971,8 @@ static nx_bo *nx_shm_alloc_bo(NXDevice *dev, size_t size, bool *reused, char *er
                 nx_texture_log("shm stage alloc/map failed (%s), falling back to USERPTR", serr);
             }
         }
+        if (removed)
+            CFRelease(removed);
         if (hit) {
             uint64_t o_h = 0, o_sk = 0, o_rc = 0, o_m = 0, o_fr = 0, o_byp = 0;
             uint64_t o_lu = 0, o_cu = 0, o_uu = 0, o_cb = 0, o_mx = 0, o_cn = 0;
@@ -912,7 +980,7 @@ static nx_bo *nx_shm_alloc_bo(NXDevice *dev, size_t size, bool *reused, char *er
             size_t o_cnt = 0, o_mb = 0;
             os_unfair_lock_lock(&dev->_shmSurfCacheLock);
             const uint64_t tot = dev->_shmHits + dev->_shmMisses;
-            const bool logIt = tot && (tot % 500 == 0);
+            const bool logIt = (tot == 50 || tot == 200 || (tot && (tot % 500 == 0)));
             if (logIt) {
                 o_h = dev->_shmHits; o_sk = dev->_shmSeedSkips; o_rc = dev->_shmRecopies;
                 o_m = dev->_shmMisses; o_fr = dev->_shmFreeReuses; o_byp = dev->_shmBypassHits;

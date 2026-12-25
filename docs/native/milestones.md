@@ -186,11 +186,15 @@ QuartzCore 180 个着色器中 150 个可编译，剩 16 个 imageblock 内核�
     - `m3-fix47` 单变量拆分 `PIPE_CONTROL`（Flush + `DC`/`TileCache` → 单独 Invalidate），12/12 PASS 且运行稳定（排除 `m3-fix46` 冻结原因），但未解决 3 个画面 bug；
     - **`m3-fix48` 找到并修复真凶**：移除 `NXRender.mm:335` 单 encoder 64-draw 静默丢弃（放宽至 `2048` 并加 `draw-gt64:` 日志，实机 1 分钟命中 `com.apple.coreanimation.assembly-encoder` 16+ 次），**默认配置下（`shm` 缓存开启 + `wsmark=1`）全部 3 个桌面画面 bug（上半屏视觉暂留、访达左上角高光闪烁、锁屏回车背景加深）彻底恢复**；
     - `m3-fix49` 补齐 `NX_VERTEX_USHORT2`（`MTLVertexFormatUShort2`），放行 `!WeTypeSettings` 后 `0` 条 `NativeXe: error:`；`_shmSlowSids` 已扩至 128 槽。
-  - **M3 尚未正式完成（剩余硬指标）**：
-    1. 「终端」与「系统信息」左侧栏文字缺失；鼠标指针切换破碎（内核 `XeGfxIntelFB 0.10.4` 缺源码）；
-    2. `m3_desktop` 正式验收用例；
-    3. 连续 ≥ 1 小时无 panic / 无 WindowServer 崩溃稳定性验收。
-  详见 [findings.md](findings.md) §16–§20 与 [HANDOFF.md](../../HANDOFF.md)。
+  - **M3 最新进展（2026-12-25 晚，`m3-fix58` → `m3-fix59`）**：
+    - `m3-fix56`/`57` 彻底定位「终端」客户区与「系统信息」左侧栏缺字根因（`nvmtl-allow.txt` 未放行导致回退残缺软件 `OGL`），放行后恢复；
+    - `m3-fix58` 将 `nx_compile.cpp` 改为 4 槽并发 + 磁盘着色器缓存（`Terminal`/`System Information` 启动 `11–28s` → `< 0.5s`），并修 `_shmSlowSids` `(w, h, bpr, fmt)` 校验；
+    - `m3-fix59`（12/12 M3 离屏 PASS，当前装机 `WindowServer[8290]`）保活 `_shmSurfCache` 的 `IOSurfaceRef`（跨进程 `2880×1578` 探针 `7.5 ms → 1.1 ms`；实机 `cp` `7.6–31.0 ms → 4.4–5.8 ms`）、将 `-[NXSurfaceBO dealloc]` 的 `_isShmem` BO 回收延后至 `_waitQueue`、拦截 `newLibraryWithStitchedDescriptor:error:` 防 `CoreImage` 崩溃；`-SecurityAgent` + `!*` 成功进入加速桌面（24 种进程）。
+    - `m3-fix60`（12/12 M3 PASS，当前装机 `WindowServer[10378]`）：默认关闭 `shm-bypass -> GEM_USERPTR`（`upF=0.0(0.0MB)`、`exec` `3.95–5.39 ms → 1.15–1.54 ms`、`shm-stat` 稳态 `cp≈2.38 ms`、`error:/draw-drop:/shm-bypass:` 均为 `0`），并加固 `nx_compile.cpp` `NXSC-v2` 缓存（移除 `__DATE__|__TIME__`）。
+  - **M3 尚未正式完成（剩余 P1 硬指标，完整计划见 [breakthrough-plan.md](breakthrough-plan.md)）**：
+    1. `backend/xnu-i915` ppGTT VA 回收、复测 `gt_min` 升频、`m3_desktop` 正式验收用例与连续 ≥ 1 小时无 panic / 无 `WindowServer` 崩溃验收。
+  - **内核边界（缺源码，不阻塞 M3 关门）**：鼠标指针切换破碎（`XeGfxIntelFB 0.10.4`）。
+  详见 [breakthrough-plan.md](breakthrough-plan.md)、[findings.md](findings.md) §16–§21 与 [HANDOFF.md](../../HANDOFF.md)。
 
 **风险**：Metal 的隐藏状态（`MTLDeviceSPI`、WindowServer 专用 SPI）；IOSurface 的 tiling/layout；
 崩溃循环会触发内核 panic（`org.nativexe.onscreenwatch` 现在只写 allow-list `-WindowServer`，不再 `kmutil unload`；

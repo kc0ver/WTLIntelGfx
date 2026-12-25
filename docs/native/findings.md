@@ -554,6 +554,72 @@ id dev = [[NSClassFromString(@"NVMTLDevice") alloc] initWithAcceleratorPort:svc]
    - **`m3-fix55` 实机验证（`WindowServer[13660]`, `starts=3`, 12/12 M3 PASS）**：
      - 修复 `-[NXDevice newBufferWithBytesNoCopy:length:options:deallocator:]` 仅做一次性拷贝且丢弃 `deallocator` 的真实 bug：在 `NXBuffer` 保存 `_hostPtr` / `_hostLen` / `_hostDealloc`，`-contents` 返回 `_hostPtr`，并在 `didModifyRange:` 与渲染前通过 `nx_syncFromHost:` 回灌变更字节（零 `GEM_USERPTR`）。
      - **实机铁证**：上线即命中 `nocopy-resync(tex)` **16+ 次**（`8 KB–368 KB` 原地改写），`enc` 仅增 `+50–80 µs`（`216–301 → 317–367 µs`），`0` 条 `NativeXe: error:`。但「终端」客户区与「系统信息」左侧栏文字**仍未恢复**（保留该修复防过期纹理/泄漏）。
-   - 待办：进一步离线排查「终端」客户区与「系统信息」左侧栏缺失文字（需定位具体渲染层/变体，如 `CoreAnimation` 文本/vibrancy 通道或 `didModifyData` 等私有 SPI）；针对真实 Electron `IOSurface` 读取慢（`2.4 GB/s` vs 自建 `12.7 GB/s`）做 `shmmemcpy` / 读端缓存调查以减少 `shm-bypass -> GEM_USERPTR`；`m3_desktop` 与 ≥ 1 小时稳定性验收。
+   - **`m3-fix56` / `m3-fix57` 实机定位根因（「终端」客户区与「系统信息」左侧栏缺失文字彻底破案）**：
+     - 通过临时热开关 `/Library/XeGfx/nostallskip` 排除 `batch_flags`（`NO_END_STALL` / `NO_FABRIC_FLUSH` / `SKIP_SBA_BTPA` / `NO_PIPELINE_SELECT` / `SKIP_URB_ALLOC`）。
+     - 通过 `/Library/XeGfx/tracedraw` 锁定「终端」客户区唯一缺失层：`TR-D[0]: spec=TimgXcn_Isrc t=[3:f115/1754x934/t0/s47/sh0/o0/sw0 9:f80/32x32/t0/s0/sh0/o0/sw0]`（`MTLPixelFormatRGBA16Float`）。
+     - 通过 `/Library/XeGfx/tracesurf` 直接采样 `WindowServer` 收到的终端 `IOSurface`（`1792x934`, `f=115`, `4cc=0x52476841 / RGhA`）：无论走 `shm`（`sid=321` `sh=1`）还是 `USERPTR`（`sid=300` `sh=0`），均是**全零**（`nz=0 nza=0 q=0x0 c=0x0 fnz=0x0@0,0`）。
+     - **真正根因**：`/Library/GPUBundles/nvmtl-allow.txt` 仅放行 `!WindowServer`，导致 `Terminal` 和 `System Information` 都拿到 `not allow-listed: no device`，在 macOS 26 上回退至残缺软件 `OGL` CoreAnimation 路径（`System Information` 日志实锤 `[com.apple.coreanimation:OGL] unhandled combiner function: 11`）。
+     - 在 `/Library/GPUBundles/nvmtl-allow.txt` 放行 `!Terminal` 和 `!System Information` 后（无需重启 `WindowServer`），终端 `IOSurface` 立即变为 `nz=64/64 nza=64/64`（`q=0x3c0032c631853105`, `fnz=0x3c003ad13acc3aca@110,58`），`System Information` 的 `OGL` 报错完全消失，终端文字恢复正常。
+   - **`m3-fix58` 实机修复（12/12 M3 PASS，原子替换安装未重启 `WindowServer[4915]`）**：
+     - **启动卡 11–28s 根因（`sample 7490` 铁证）**：[`native/nir-to-xe/src/nx_compile.cpp`](../../native/nir-to-xe/src/nx_compile.cpp) 原先在 `fork()` + `poll()` 等待子进程期间持有单全局 `compile_mutex`，`dispatch_async_pipeline` 编译 `fixed_frag_lpf_cpf`（`Xgc`，13 纹理）时把前台 `CA::CG::Queue`（主线程 `CABackingStoreGetFrontTexture` 同步等待）阻塞在 `__psynch_mutexwait`（823/823 样本）。
+     - **修复**：
+       1. `nx_compile.cpp`：单全局锁改为 **4 槽并发限流**（仅在 `pipe()+fork()` 瞬间加 `fork_mutex`），并新增基于 `nir_serialize` + SHA-256 的**按 UID 隔离原子磁盘着色器缓存**（`O_NOFOLLOW`、`0700` 目录、`0600` 文件、构建时间戳与 `sizeof(nx_shader_bin)` 校验，`NX_NO_SHADER_CACHE=1` 或 `NX_DUMP` 可禁用）。
+       2. `NXTexture.mm` / `NXMetal.h`：`_shmSlowSids` 记录 `(w, h, bpr, fmt)`，`IOSurfaceID` 被不同尺寸/格式复用时自动清除旧 bypass 记录（此前 Electron `2880x1580` 的 `sid=47` bypass 会污染后续终端复用的 `1754x934 RGBA16Float`）。
+       3. `NXRender.mm`：清理临时 `nostallskip`/`tracedraw`/`tracesurf` 诊断代码，保留 `>= 200ms` 的 `slow-compile:` 耗时日志。
+     - **实机验证**：`Terminal[8726]` 管线就绪从 `11.4–14.2s` 降至 **`0.50s`**（热启动 `Terminal[8926]` **`0.28s`**）；`System Information[8728]` 从 `28.2s` 降至 **`0.37s`**（热启动 `System Information[8974]` `0.14–0.83s`）；`slow-compile` **0 条**，磁盘缓存命中 56 个 `.bin`，`WindowServer[4915]` `r=200/0/0/0` 持续稳定。
+     - **已知小现象**：新进程冷启动首帧因 QuartzCore 异步创建管线（及首次加载 metallib / `air_to_nir`），仍会短暂闪一下空白/缺字状态（<0.3s）后恢复。
+   - 待办：修复 `-[NXSurfaceBO dealloc]` 未等 GPU 退休即回收 raw `nx_bo *` 至 `_shmFreeBOs` 的竞态；调查真实 Electron `IOSurface` 读取慢（`2.4 GB/s` vs 自建 `12.7 GB/s`）以减少 `shm-bypass -> GEM_USERPTR`；`backend/xnu-i915` ppGTT VA coalescing free-list；`m3_desktop` 与 ≥ 1 小时稳定性验收。
+
+## 21. 破局诊断与 `m3-fix59` 实测（2026-12-25 晚）
+
+在 `m3-fix58` 装机后 `18:39:49` 再次发生 `Retired/Kernel-2026-12-25-183949.panic`（`pmap_recycle_page: page 0x180026000 is referenced @pmap.c:1511`，`Antigravity Helper` `_mmap`，前置日志为 `shm-bypass -> USERPTR`）。随后通过横向对比 `UniXNU/NativeMetal`、`NullMoth/nvidia-macos-driver`（本仓库只读 `plugin/NVMTLObjects.m`）、`WTLIntelGfx`/`ArrowWhatever` 及离线定量探针，定位出真正的架构瓶颈：
+
+### 21.1 全员放开（`!*`）实验与 `SecurityAgent` / `stitched` 发现
+
+- **纯 `!*` 失败根因**：`SecurityAgent`（登录窗口）被放行后，报两条 `[com.apple.renderbox:error] precondition failure:` 与 `-[NXTexture setPurgeableState:]` stub，随即在 `LoginUIKit` → `AvatarKit -[AVTView initWithFrame:options:]` → `VFX` → `objc_msgSend` 处 `SIGSEGV`（`0x18`，`SecurityAgent-2026-12-25-185101.ips`）；两次崩溃均在 **227–229 ms 后**带走 `WindowServer`（`3503`/`3626` 无 `.ips`），触发 `onscreen-watch.sh` 熔断写入 `-WindowServer`（无新 panic）。
+- **`-SecurityAgent` + `!*` 成功进入加速桌面**（`WindowServer[4303]`）：共 24 种进程加载 `NXMTLDriver`（`SecurityAgent` 拒绝 1 次）；非致命日志缺口集中在 `iconservicesagent` / `Spotlight`（`newTextureWithDescriptor failed: fmt=90 66x66/258x258 usage=0x7 storage=1`、`_outerGorS`/`_innerGorS`/`_conv3x3sym`/`_asgDown*`/`_lanczosUp*` `function not found`、`compute encoder without dispatch`）及 `VTDecoderXPCService` / `efilogin-helper`（`error: not implemented (M1)`）。
+- **捕获新崩溃点**：`WindowServer-2026-12-25-190726.ips`（`WindowServer[4303]`）在 `CoreImage CI::StitchableFunctionDAGDescriptor::compile` → `-[_MTLDevice newLibraryWithStitchedDescriptor:error:]` → `createStitchingScriptHash` 处空指针 `SIGSEGV`（`0x0`）。
+
+### 21.2 跨进程 `IOSurface` 7.6× 悬崖根因（已定量证实）
+
+- 排除 `kIOSurfaceCacheMode`（自建 `2880×1578` 默认/Copyback/WriteCombine/Inhibit 四模式 `sse2_nt` 均为 `1.31–1.52 ms` / `11.2–12.9 GB/s`）。
+- 跨进程 `fork()` 探针（子进程创建并写入 `2880×1578` `17.4 MB`，父进程 `IOSurfaceLookup` + `sse2_nt`）直接坐实：
+  - 每次重新 `IOSurfaceLookup` + `CFRelease`：`7.18–7.91 ms`（`2.1–2.4 GB/s`，每次 unmap 并重触发 4,440 次 minor fault）；
+  - 保留 1 份 `IOSurfaceRef`：`holder` 后每次 `IOSurfaceLookup` **复用同一虚拟地址（`same=1`）**，耗时降至 **`1.04–1.37 ms`（`12.4–16.3 GB/s`，快 7.6×）**。
+- 对应根因正是 `NXTexture.mm` 原先 `hit->_surface = NULL; /* 不 hold 客户端 IOSurfaceRef */`。
+
+### 21.3 `sysctl` 状态修正与 SLPC `gt_min` A/B 实测
+
+- **零拷贝翻页已在工作**：当前 `sysctl -a` 显示 `debug.nvaccel_iop_zc_flips: 9552`（`cache_hit=9546 / miss=6`），此前日志中的 `flips=0` 是旧统计字段。
+- **GPU 频率采样**：忙碌时可冲到 `2200 MHz`，帧间睡进 `RC6 (0 MHz)`。
+- **相同负载 `gt_min` A/B（`d=24.5 bo=38.5 px=37.7/10.4M cp=4.0(9.9M) upF=0.5(8.7MB) upC=2.0(39.6MB)`）**：
+  - `gt_min=800`：`wait=5714–5906 µs`、`wait-top=7742–8096 µs`、`avg=9851–10631 µs`；
+  - `gt_min=2000`：**`wait=4090–4321 µs`（-28%）**、`wait-top=6505–7164 µs`（-14%）、`avg=7756–9805 µs`；`exec` 仍为 `3606–5394 µs`（纯 `GEM_USERPTR`）。
+
+### 21.4 `m3-fix59` 改动与实机结果（12/12 M3 离屏 PASS，备份 `/Library/XeGfx/backup-m1-plugin-20261225-191859`）
+
+- 改动：
+  1. `native/metal/src/NXTexture.mm`：`_shmSurfCache` 改为 `CFRetain(surface)` 保活映射（`needRecopy` 时将旧 `NXSurfaceBO` 的 `CFRelease` 延后至 `sse2_nt` 后且锁外执行）；`-[NXSurfaceBO dealloc]` 中 `_isShmem` `nx_bo *` 经 `dispatch_async(dev->_waitQueue, ...)` 延后回收/释放，杜绝 GPU 采样未结束即被复用覆盖。
+  2. `native/metal/src/NXDevice.mm`：实现 `newLibraryWithStitchedDescriptor:error:` 与 `completionHandler:`，返回 `nil` + `NSError`（防止 `CoreImage` 崩溃）。
+- 实机（`WindowServer[8290]`，`-SecurityAgent` + `!*`，`19:19:50` 后 **0 错误 / 0 崩溃 / 0 panic**）：
+  - `shm-bypass` `2880×1580` `cp` 从 `7.6–31.0 ms`（`m3-fix58`）降至 **`4.4–5.8 ms`**；
+  - 被踢回 `USERPTR` 前，`batch-stat` `exec` 从 `3.95–4.84 ms` 降至 **`2.59–3.12 ms`**，`avg` 从 `9.85–10.63 ms` 降至 **`6.49–8.57 ms`**；
+  - `gt_min=2000` 复测 `wait=4.13–4.47 ms`；
+  - **关键结论**：`4.4–5.8 ms` 仍刚好超过 `shm-bypass` 的 `4.0 ms` 阈值，导致 `sid` 在首次 recopy 后仍被踢回 `GEM_USERPTR`（每帧多吃 `3.6–5.9 ms` `exec` + 必爆 panic）。`m3-fix60` 应默认关闭 `shm-bypass -> GEM_USERPTR` 并移除 `nx_compile.cpp` `kTag` 中的 `__DATE__|__TIME__`（本次重编插件导致磁盘缓存全部失效、`Xgc` 重编耗时 `11.7s`）。
+- 完整后续执行单已固化至 [breakthrough-plan.md](breakthrough-plan.md)。
+
+### 21.5 `m3-fix60` 实机验证——正式突破死区（2026-12-25 19:29，12/12 M3 PASS，备份 `/Library/XeGfx/backup-m1-plugin-20261225-192624`）
+
+- 改动：
+  1. `native/metal/src/NXTexture.mm`：默认关闭 `shm-bypass -> GEM_USERPTR`（仅 `/Library/XeGfx/allowshmbypass` 存在时开启），保留限频 `shm-slow(kept):` 日志；`_shmSurfCache` 字节上限由 `192 MiB` 提至 `256 MiB`；`shm-stat:` 提前至第 `50` / `200` 次及之后每 `500` 次打印。
+  2. `native/nir-to-xe/src/nx_compile.cpp`：缓存 key 改为 `NXSC-v2|mesa-26.2.5`（移除 `__DATE__|__TIME__`），补齐 `st.st_size` 校验、`EINTR` 重试、`pipe()/fork()` 回退存缓存与 `nir_serialize(..., false)`。
+- 实机（`WindowServer[10378]`，`-SecurityAgent` + `!*`，`debug.nvaccel_iop_zc_flips=26073/26073`）：
+  - **`error:`、`draw-drop:`、`shm-bypass:` 均为 `0`**；无崩溃、无 panic；
+  - **`upF` 彻底归零**：`batch-stat` 稳定 `upF=0.0(0.0MB)`（偶发 `0.1–0.2 / 0.1MB` 微小非 shm 表面）；
+  - **`exec` 骤降 65–75%**：同负载 `d=24.5 bo=38.5 cp=4.0(9.9M)` 由 `3947–5394 µs`（`m3-fix58`）降至 **`1151–1541 µs`**；`avg` 由 `9851–10631 µs` 降至 **`5791–7381 µs`**（轻负载 `avg=2021 µs`、`exec=991 µs`、`wait=991 µs`）；
+  - **`shm-stat` 稳态拷贝 `2.38 ms`（16.7 MB ≈ 7.0 GB/s）**：`tot=200` 时 `avg(cp)=3881 µs`，`tot=500` 时降至 `2982 µs`（`hits=448 recopy=448 miss=52 reuse=464 byp=0 held=32 bytes=242MB`），折算后 300 次稳态均值 **`2382 µs`**；`shm-slow(kept)` 仅登录初期出现 6 次（`n=5`, `cp=3976 µs`）。
+  - 当前批耗时结构已彻底反转：`wait` 占 ~78%（`5.86 / 7.38 ms`），下一步 P1（`d->next_va` 回收、评估 `gt_min` 升频、`m3_desktop`、≥1 小时稳定性）与 P2（`vram_tag` / `I915_EXEC_BLT` 搬离 `copyPs`）均可直接带来线性收益。
+
+
 
 

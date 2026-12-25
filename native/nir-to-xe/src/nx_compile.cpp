@@ -13,20 +13,28 @@
 #include <string.h>
 
 #include <algorithm>
+#include <condition_variable>
+#include <fcntl.h>
 #include <mutex>
 #include <new>
 #include <poll.h>
 #include <signal.h>
+#include <sys/stat.h>
 #include <sys/wait.h>
 #include <unistd.h>
+#ifdef __APPLE__
+#include <CommonCrypto/CommonDigest.h>
+#endif
 
 #include "compiler/nir/nir.h"
 #include "compiler/nir/nir_builder.h"
+#include "compiler/nir/nir_serialize.h"
 #include "dev/intel_debug.h"
 #include "dev/intel_device_info.h"
 #include "intel/compiler/brw/brw_compiler.h"
 #include "intel/compiler/brw/brw_nir.h"
 #include "isl/isl.h"
+#include "util/blob.h"
 #include "util/ralloc.h"
 
 namespace {
@@ -947,6 +955,8 @@ bool nx_write_all(int fd, const void *p, size_t n)
     const uint8_t *b = (const uint8_t *)p;
     while (n) {
         ssize_t w = write(fd, b, n);
+        if (w < 0 && errno == EINTR)
+            continue;
         if (w <= 0)
             return false;
         b += w;
@@ -961,9 +971,13 @@ bool nx_read_all(int fd, void *p, size_t n, int timeout_ms)
     while (n) {
         struct pollfd pfd = { fd, POLLIN, 0 };
         int pr = poll(&pfd, 1, timeout_ms);
+        if (pr < 0 && errno == EINTR)
+            continue;
         if (pr <= 0)
             return false;
         ssize_t r = read(fd, b, n);
+        if (r < 0 && errno == EINTR)
+            continue;
         if (r <= 0)
             return false;
         b += r;
@@ -972,10 +986,210 @@ bool nx_read_all(int fd, void *p, size_t n, int timeout_ms)
     return true;
 }
 
+#ifdef __APPLE__
+constexpr uint32_t kNxShaderCacheMagic = 0x4353584eu; /* "NXSC" */
+constexpr uint32_t kNxShaderCacheVersion = 2u;
+constexpr uint32_t kNxShaderCacheMaxCode = 4u << 20;
+
+struct NxShaderCacheHeader {
+    uint32_t magic;
+    uint32_t version;
+    uint8_t key[32];
+    uint32_t bin_size;
+    uint32_t code_size;
+};
+
+bool nx_cache_enabled()
+{
+    static int s_enabled = -1;
+    if (s_enabled < 0) {
+        const char *no_cache = getenv("NX_NO_SHADER_CACHE");
+        const char *dump = getenv("NX_DUMP");
+        s_enabled = (!(no_cache && no_cache[0] && no_cache[0] != '0') &&
+                     !(dump && dump[0])) ? 1 : 0;
+    }
+    return s_enabled != 0;
+}
+
+bool nx_cache_dir(char *out, size_t outlen)
+{
+    static char s_dir[512];
+    static std::mutex s_dir_mu;
+    static bool s_init = false;
+    static bool s_ok = false;
+
+    std::lock_guard<std::mutex> lock(s_dir_mu);
+    if (s_init) {
+        if (!s_ok)
+            return false;
+        return snprintf(out, outlen, "%s", s_dir) < (int)outlen;
+    }
+    s_init = true;
+
+    const uid_t euid = geteuid();
+    char base[512] = {};
+    const char *env_dir = getenv("NX_SHADER_CACHE_DIR");
+    if (env_dir && env_dir[0]) {
+        snprintf(base, sizeof(base), "%s", env_dir);
+    } else if (confstr(_CS_DARWIN_USER_CACHE_DIR, base, sizeof(base)) > 0 && base[0]) {
+        const size_t len = strlen(base);
+        snprintf(base + len, sizeof(base) - len, "%sorg.nativexe.sc",
+                 (len && base[len - 1] == '/') ? "" : "/");
+    } else {
+        snprintf(base, sizeof(base), "/var/tmp/org.nativexe.sc-%u", (unsigned)euid);
+    }
+
+    if (mkdir(base, 0700) != 0 && errno != EEXIST)
+        return false;
+    struct stat st{};
+    if (lstat(base, &st) != 0 || !S_ISDIR(st.st_mode) || st.st_uid != euid)
+        return false;
+    if ((st.st_mode & 0077) != 0)
+        (void)chmod(base, 0700);
+    snprintf(s_dir, sizeof(s_dir), "%s", base);
+    s_ok = true;
+    return snprintf(out, outlen, "%s", s_dir) < (int)outlen;
+}
+
+bool nx_cache_compute_key(nx_air_stage stage, const nx_devinfo *dev, const nir_shader *nir,
+                          uint8_t out_key[32], char *out_path, size_t pathlen)
+{
+    char dir[512];
+    if (!nx_cache_dir(dir, sizeof(dir)))
+        return false;
+
+    struct blob b{};
+    blob_init(&b);
+    nir_serialize(&b, nir, false);
+    if (b.out_of_memory || !b.data || !b.size) {
+        blob_finish(&b);
+        return false;
+    }
+
+    static const char kTag[] = "NXSC-v2|mesa-26.2.5";
+    const uint32_t meta[6] = {
+        (uint32_t)sizeof(nx_shader_bin),
+        (uint32_t)stage,
+        dev->pci_vendor,
+        dev->pci_device,
+        dev->graphics_ver,
+        (uint32_t)b.size,
+    };
+    CC_SHA256_CTX ctx;
+    CC_SHA256_Init(&ctx);
+    CC_SHA256_Update(&ctx, kTag, (CC_LONG)sizeof(kTag));
+    CC_SHA256_Update(&ctx, meta, (CC_LONG)sizeof(meta));
+    CC_SHA256_Update(&ctx, b.data, (CC_LONG)b.size);
+    CC_SHA256_Final(out_key, &ctx);
+    blob_finish(&b);
+
+    static const char kHex[] = "0123456789abcdef";
+    char hex[65];
+    for (int i = 0; i < 32; i++) {
+        hex[i * 2] = kHex[out_key[i] >> 4];
+        hex[i * 2 + 1] = kHex[out_key[i] & 0x0f];
+    }
+    hex[64] = '\0';
+    return snprintf(out_path, pathlen, "%s/%s.bin", dir, hex) < (int)pathlen;
+}
+
+bool nx_cache_load(const char *path, const uint8_t key[32], nx_shader_bin *out)
+{
+    const int fd = open(path, O_RDONLY | O_NOFOLLOW);
+    if (fd < 0)
+        return false;
+    struct stat st{};
+    if (fstat(fd, &st) != 0 || !S_ISREG(st.st_mode) || st.st_uid != geteuid()) {
+        close(fd);
+        return false;
+    }
+    NxShaderCacheHeader hdr{};
+    if (!nx_read_all(fd, &hdr, sizeof(hdr), 5000) ||
+        hdr.magic != kNxShaderCacheMagic ||
+        hdr.version != kNxShaderCacheVersion ||
+        hdr.bin_size != sizeof(nx_shader_bin) ||
+        hdr.code_size == 0 || (hdr.code_size & 3u) ||
+        hdr.code_size > kNxShaderCacheMaxCode ||
+        st.st_size != (off_t)(sizeof(hdr) + sizeof(nx_shader_bin) + hdr.code_size) ||
+        memcmp(hdr.key, key, 32) != 0) {
+        close(fd);
+        return false;
+    }
+    nx_shader_bin bin{};
+    if (!nx_read_all(fd, &bin, sizeof(bin), 5000)) {
+        close(fd);
+        return false;
+    }
+    uint8_t *code = (uint8_t *)malloc(hdr.code_size);
+    if (!code || !nx_read_all(fd, code, hdr.code_size, 5000)) {
+        free(code);
+        close(fd);
+        return false;
+    }
+    close(fd);
+    bin.code = code;
+    bin.size = hdr.code_size;
+    *out = bin;
+    return true;
+}
+
+void nx_cache_store(const char *path, const uint8_t key[32], const nx_shader_bin *bin)
+{
+    if (!bin || !bin->code || !bin->size || (bin->size & 3u) || bin->size > kNxShaderCacheMaxCode)
+        return;
+    char tmp[640];
+    if (snprintf(tmp, sizeof(tmp), "%s.tmp.%d.%p", path, (int)getpid(), (const void *)bin) >= (int)sizeof(tmp))
+        return;
+    const int fd = open(tmp, O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW, 0600);
+    if (fd < 0)
+        return;
+    NxShaderCacheHeader hdr{};
+    hdr.magic = kNxShaderCacheMagic;
+    hdr.version = kNxShaderCacheVersion;
+    memcpy(hdr.key, key, 32);
+    hdr.bin_size = (uint32_t)sizeof(nx_shader_bin);
+    hdr.code_size = (uint32_t)bin->size;
+    nx_shader_bin stored = *bin;
+    stored.code = NULL;
+    const bool ok = nx_write_all(fd, &hdr, sizeof(hdr)) &&
+                    nx_write_all(fd, &stored, sizeof(stored)) &&
+                    nx_write_all(fd, bin->code, bin->size);
+    close(fd);
+    if (ok)
+        (void)rename(tmp, path);
+    else
+        (void)unlink(tmp);
+}
+#endif
+
+struct NxCompileSlot {
+    static constexpr int kMaxConcurrent = 4;
+    static std::mutex &mu() { static std::mutex m; return m; }
+    static std::condition_variable &cv() { static std::condition_variable c; return c; }
+    static int &active() { static int a = 0; return a; }
+
+    NxCompileSlot()
+    {
+        std::unique_lock<std::mutex> lock(mu());
+        cv().wait(lock, []() { return active() < kMaxConcurrent; });
+        active()++;
+    }
+    ~NxCompileSlot()
+    {
+        {
+            std::lock_guard<std::mutex> lock(mu());
+            active()--;
+        }
+        cv().notify_one();
+    }
+};
+
 } // namespace
 
 /* Mesa 的 brw 后端对个别着色器会命中 __builtin_trap（SIGILL）。在 WindowServer 里这会
- * 直接打死整个图形服务，所以把编译放进 fork 出来的子进程：子进程崩溃/超时只返回错误。 */
+ * 直接打死整个图形服务，所以把编译放进 fork 出来的子进程：子进程崩溃/超时只返回错误。
+ * 使用 4 槽并发限流代替单全局锁，避免后台异步编译大型 uber-shader（如 QuartzCore Xgc）
+ * 时把 CA::CG::Queue 的轻量着色器阻塞 10–14s 进而拖死主线程。 */
 extern "C" int nx_compile(nx_air_stage stage, const nx_devinfo *dev, struct nir_shader *nir,
                           nx_shader_bin *out, char *err, size_t errlen)
 {
@@ -985,20 +1199,49 @@ extern "C" int nx_compile(nx_air_stage stage, const nx_devinfo *dev, struct nir_
         return -EINVAL;
     }
     memset(out, 0, sizeof(*out));
-    if (getenv("NX_COMPILE_INPROCESS"))
-        return nx_compile_inprocess(stage, dev, nir, out, err, errlen);
+#ifdef __APPLE__
+    uint8_t cache_key[32] = {};
+    char cache_path[640] = {};
+    const bool use_cache = nx_cache_enabled() &&
+                           nx_cache_compute_key(stage, dev, nir, cache_key, cache_path, sizeof(cache_path));
+    if (use_cache && nx_cache_load(cache_path, cache_key, out))
+        return 0;
+#endif
+    if (getenv("NX_COMPILE_INPROCESS")) {
+        const int r = nx_compile_inprocess(stage, dev, nir, out, err, errlen);
+#ifdef __APPLE__
+        if (r == 0 && use_cache)
+            nx_cache_store(cache_path, cache_key, out);
+#endif
+        return r;
+    }
 
-    static std::mutex compile_mutex;
-    std::lock_guard<std::mutex> lock(compile_mutex);
+    NxCompileSlot slot;
 
     int fds[2];
-    if (pipe(fds) != 0)
-        return nx_compile_inprocess(stage, dev, nir, out, err, errlen);
-    const pid_t pid = fork();
-    if (pid < 0) {
-        close(fds[0]);
-        close(fds[1]);
-        return nx_compile_inprocess(stage, dev, nir, out, err, errlen);
+    pid_t pid = -1;
+    bool fork_failed = false;
+    {
+        static std::mutex fork_mutex;
+        std::lock_guard<std::mutex> lock(fork_mutex);
+        if (pipe(fds) != 0) {
+            fork_failed = true;
+        } else {
+            pid = fork();
+            if (pid < 0) {
+                close(fds[0]);
+                close(fds[1]);
+                fork_failed = true;
+            }
+        }
+    }
+    if (fork_failed) {
+        const int r = nx_compile_inprocess(stage, dev, nir, out, err, errlen);
+#ifdef __APPLE__
+        if (r == 0 && use_cache)
+            nx_cache_store(cache_path, cache_key, out);
+#endif
+        return r;
     }
     if (pid == 0) {
         close(fds[0]);
@@ -1062,5 +1305,9 @@ extern "C" int nx_compile(nx_air_stage stage, const nx_devinfo *dev, struct nir_
     bin.code = code;
     bin.size = (size_t)code_size;
     *out = bin;
+#ifdef __APPLE__
+    if (use_cache)
+        nx_cache_store(cache_path, cache_key, out);
+#endif
     return 0;
 }

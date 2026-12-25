@@ -103,7 +103,15 @@ int nx_pipeline_compile_stage(NXDevice *dev, NXFunction *fn, nx_air_stage stage,
 
     nx_shader_bin bin = {};
     nx_devinfo devinfo = dev->_devinfo;
+    const uint64_t t_c0 = clock_gettime_nsec_np(CLOCK_UPTIME_RAW);
     int ret = nx_compile(stage, &devinfo, nir, &bin, e, sizeof(e));
+    const uint64_t c_ms = (clock_gettime_nsec_np(CLOCK_UPTIME_RAW) - t_c0) / 1000000ull;
+    if (c_ms >= 200ull) {
+        nx_oslog_msg("slow-compile: '%s' spec=%s stage=%d ret=%d took=%llums sz=%zu",
+                     fn->_name.UTF8String ?: "?",
+                     fn->_specializedName.UTF8String ?: "-",
+                     (int)stage, ret, (unsigned long long)c_ms, bin.size);
+    }
     nx_nir_destroy(nir);
     if (ret != 0) {
         nx_oslog_msg("compile '%s' stage=%d NIR->Xe failed: %s",
