@@ -733,6 +733,18 @@ id dev = [[NSClassFromString(@"NVMTLDevice") alloc] initWithAcceleratorPort:svc]
   3. `NXMetal.h` / `NXDevice.mm` / `NXTexture.mm`：统一定义 `NX_SHM_FREE_MAX = 128` 并加越界夹紧，修复栈溢出并扩大 `shm` `WB` 复用槽位（仍受 `384 MiB` 上限约束）。
 - **验证状态**：已在软件安全模式下离线编译通过（`out/m4-fix66/metal/NXMTLDriver`）；因当前 `XeGfx` 未加载，12/12 M3 硬件回归与 `vm-stat:` 实测待下次武装后执行。
 
+### 22.7 `m4-fix66` 真机验证——`exec` 骤降 ~60%、`pool_hit=87.9%`（2026-12-25 20:58）
+
+- **离线硬件回归**（`arm-gpu.sh --no-ws`，`stage 7`、`heads_piped=16`、`zcflip=1`）：
+  - **12/12 M3 PASS**（`TOTAL_FAIL=0`）+ `test_m4_win_dirty` **PASS** + `test_m4_lazy_snap` **PASS** + `stress_vm_pool` **PASS**（4 线程 × 300 次 = 1,200 次并发 alloc/map/write/free，未达 `mmap=50` 日志阈值）。
+- **实机验证**（`WindowServer[3254]`，备份 `/Library/XeGfx/backup-m1-plugin-20261225-205532` 为 `m4-fix65`，默认 `debug.xegfx_gt_min=800`）：
+  - **`vm-stat:`**：`mmap=200 munmap=0 remap=0 pool_hit=1454 pool_miss=200 evict=0 held=17 bytes=5MB`（**87.9% 复用命中率**，仅占 `5 MB`，登录首分钟后续未再触达 `mmap=500`）。
+  - **`exec` 骤降 ~60%**：`m4-fix63/64/65` 的 `1150–1540 µs` → **`446–564 µs`**（`g_nx_vm_lock` + `bo_pool` 消除了热路径 `MMAP`/`MUNMAP`/`GEM_CLOSE` 争抢）。
+  - **默认 `gt_min=800` 下 `avg`**：
+    - 登录（`d=14.8`）：**`1000 µs`**（`exec=510 wait=423 max=1619`）；
+    - 桌面（`d=24.4–29.8`）：**`3046–4594 µs`**（`exec=446–501`；`20:57:57` 偶发 1 次 `1170 ms` 登录期尖峰后即回落至 `11–24 ms`）。
+  - `rt-surf-stat: hits=479 misses=21 (95.8%)`、`shm-stat: hits=164(skip=0 recopy=164) miss=36 reuse=177 byp=0`、`r=200/0/0/0`、`zc_flips=589/589`、`timeouts=0`、`0 error / 0 draw-drop / 0 shm-bypass`。
+
 
 
 
