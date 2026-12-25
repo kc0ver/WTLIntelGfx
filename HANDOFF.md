@@ -1,6 +1,6 @@
-# HANDOFF — NativeXe M3 桌面加速（当前基线：`m3-fix60`）
+# HANDOFF — NativeXe（M3 已结项，进入 M4；当前装机：`m3-fix61`）
 
-更新时间：2026-12-25 19:30（`m3-fix60` 已装机运行于 `WindowServer[10378]`，P0 已全部达成并提交检查点，详见 [docs/native/breakthrough-plan.md](docs/native/breakthrough-plan.md)）。工作区：`/Users/xiake/Desktop/nativexe`。
+更新时间：2026-12-25 20:05（**M3 按用户决策在 ~27 分钟实测稳定后结项通过**；`m3-fix62` 已离线提交 `61600ad` 待装机）。工作区：`/Users/xiake/Desktop/nativexe`。
 接手前先读本文件，再读 `AGENTS.md`、`docs/native/breakthrough-plan.md`、`docs/native/findings.md`（尤其 §20–§21）、`docs/native/architecture.md`、`docs/native/milestones.md`。
 
 ## 1. 当前目标与硬约束
@@ -12,13 +12,13 @@
 - 提交路径唯一：i915 softpin（`EXEC_OBJECT_PINNED|SUPPORTS_48B_ADDRESS`）+ `I915_EXEC_NO_RELOC` + context；不编造 Mesa/genxml API。
 - 真机红线：保留 `/Library/XeGfx/autostart.disabled` 与 `org.nativexe.onscreenwatch`；NMXAccel 使用中绝不 `kmutil unload`；重启 WindowServer 前必须征得用户确认；**绝不在 `nvmtl-allow.txt` 放行 `SecurityAgent`**；仓库与提交中绝不写入 sudo 密码。
 
-## 2. 当前真机状态（`m3-fix60` 加速运行中）
+## 2. 当前真机状态（`m3-fix61` 加速运行中，M3 结项基线）
 
-- 当前加速桌面：`WindowServer[10378]`（`stage=7`、`agdc=1`、`fb=1`、`zcflip=1`、`debug.nvaccel_iop_zc_flips=26073/26073`、`debug.nvaccel_surface_gpu_on=0`、`debug.xegfx_gt_min=800`）。
-- 已安装插件：`out/m3-fix60/metal/NXMTLDriver`（重签 `org.nativexe.NXMTLDriver`，`installed sha256: 109d38a4...`）。
-  - 回滚备份：`/Library/XeGfx/backup-m1-plugin-20261225-192624`（`m3-fix59`）。
+- 当前加速桌面：`WindowServer[12975]`（`stage=7`、`agdc=1`、`fb=1`、`zcflip=1`、`iop_ok=70757`、`zc_flips=70757`、`drop=0`、`fail=0`、`timeouts=0`、`debug.nvaccel_surface_gpu_on=0`、`debug.xegfx_gt_min=800`）。
+- 已安装插件：`out/m3-fix61/metal/NXMTLDriver`（重签 `org.nativexe.NXMTLDriver`）。
+  - 回滚备份：`/Library/XeGfx/backup-m1-plugin-20261225-193540`（`m3-fix60`）。
 - 当前白名单 `/Library/GPUBundles/nvmtl-allow.txt`：
-  - `-SecurityAgent` + `!*`（已实测顺利过登录屏并加载 24 种进程）。
+  - `-SecurityAgent`、`-Spotlight`、`-iconservicesagent`、`!*`（注：`-Spotlight` / `-iconservicesagent` 为规避 `fmt=90` 临时排除；`m3-fix62` 已补齐 `RGB10A2Unorm (90)`）。
   - 安全备份：`/Library/XeGfx/nvmtl-allow.txt.bak-allopen`（`!WindowServer`、`!Terminal`、`!System Information`）。
 - 热关开关（无需重启 `WindowServer`）：
   - 关闭 `wsmark`：`sudo sysctl -w debug.nvaccel_surface_gpu_on=0`
@@ -40,11 +40,12 @@
   - 默认关闭 `shm-bypass -> GEM_USERPTR`（仅 `/Library/XeGfx/allowshmbypass` 可重开），`_shmSurfCache` 扩至 `256 MiB`；
   - 6 分钟稳态 `WindowServer[10378]`：`upF=0.0(0.0MB)`、`exec=0.98–1.28 ms`、`avg=5.23–6.16 ms`、`rt-surf-stat=99.5%`、`shm-stat` 4,500 次 `17.2 MB` 均值 `2.60 ms`（`byp=0`、`skip=0`）、`error:/draw-drop:/shm-bypass:` 均为 `0`；
   - `nx_compile.cpp` 缓存升级 `NXSC-v2|mesa-26.2.5`（移除 `__DATE__|__TIME__`），补齐 `st.st_size` / `EINTR` / `fork` fallback 存缓存 / `nir_serialize(..., false)`。
-- **`m3-fix61`（12/12 M3 PASS，已构建 `out/m3-fix61/metal/NXMTLDriver`，待装机）**：
-  - P1.1 `backend/xnu-i915` `d->next_va` 改为 `std::map` 双向合并 `free_va`（`1 MiB` 对齐，`GEM_CLOSE` 成功后回收）；
-  - P1.2 完成 `gt_min` `800`/`1600`/`2000` 三档实测（`2000`：`wait=4.20–4.40 ms`、`avg=5.74–5.99 ms`、`max=9.40–10.71 ms`）；
-  - P1.3 落地 `tests/m3_desktop.sh`（即时验收 PASS）。
-- **下一步**：装机 `m3-fix61` 并启动 `bash tests/m3_desktop.sh --duration 3600`（P1.4），同时筹备 **P2（`vram_tag` / `I915_EXEC_BLT` 搬离 `copyPs`）** 以进一步突破 `wait=4.2 ms` 与 `shm cp=2.6 ms` 的体感流畅度上限。
+- **`m3-fix61`（M3 结项基线，12/12 M3 PASS，~27 分钟零崩溃零 panic）**：
+  - `19:37:45 → 20:04:43`（+37,119 帧）：`rt-surf-stat=99.9%`、`shm-stat` `35,000` 次均值 `2.34 ms`（`byp=0`、`upF=0.0`）、`exec=1.35–1.58 ms`、`avg=5.89–6.93 ms`、`drop=0 fail=0 timeouts=0`、`0 error / 0 draw-drop / 0 shm-bypass`。
+- **`m3-fix62`（已离线构建并提交 `61600ad`，待装机进入 M4）**：
+  - `I915_EXEC_BLT` / `GFX125_XY_BLOCK_COPY_BLT` 原语（`m3_blt_copy` 真机全 `bad=0`）+ 接入 `NXBlit.mm`；
+  - 补齐 `MTLPixelFormatRGB10A2Unorm (90)`（`ISL_FORMAT_R10G10B10A2_UNORM`）。
+- **下一步（M4）**：装机验证 `m3-fix62`（并测移除 `-Spotlight` / `-iconservicesagent` 效果），然后推进 P2.2b（`copyPs` / `BLT` / `RENDER`）、P2.3（增量 `3DSTATE_*` + persistent batch pool）、P2.4（真异步 fence）及 `gt_min` 动态策略。
 
 ## 5. 工作区与常用命令
 

@@ -647,6 +647,16 @@ id dev = [[NSClassFromString(@"NVMTLDevice") alloc] initWithAcceleratorPort:svc]
 - **`native/xe-cmd/src/nx_state_blt.cpp` + `tests/m3_blt_copy.cpp`**：已实现 `nx_cmd_blt_copy` / `nx_cmd_blt_end` 并真机 **PASS**（`LIN->LIN`、`LIN->Tile4->LIN`、`Tile4->Tile4 777×555` 子矩形均 `bad=0`，越界与 `bpp=3` 拒绝）；已接入 `NXBlit.mm` 作为 `>= 64 KiB` 单级 2D Tile4 拷贝硬件加速路径（失败自动回退 CPU）。
 - **`MTLPixelFormatRGB10A2Unorm (90)` 补齐**：`Spotlight[13202]` 打开「应用程序」无图标的直接日志是 `newTextureWithDescriptor failed: fmt=90 258x258 usage=0x7 storage=1` + `compute encoder without dispatch`（此前只支持 `BGR10A2Unorm (94)`）；已在 `nx_cmd.h` / `nx_state_render.cpp` / `NXTexture.mm` 补齐 `NX_CMD_FMT_RGB10A2`（`ISL_FORMAT_R10G10B10A2_UNORM`），并先在 `/Library/GPUBundles/nvmtl-allow.txt` 临时排除 `-Spotlight` / `-iconservicesagent`。`out/m3-fix62` 离线构建与 `m3_onscreen_compat` / `m3_quartzcore` PASS（待 1 小时验收结束后装机复测）。
 
+### 21.8 M3 结项实测记录（`m3-fix61`，2026-12-25 19:37–20:04）
+
+- 按用户决策在连续运行 **~27 分钟**（`19:37:45 → 20:04:43`，原定 60 分钟提前结项）后判定 M3 通过：
+  - `WindowServer[12975]` 全程存活（`stage=7 agdc=1 fb=1`），`iop_ok=70757`、`zc_flips=70757`（期间推进 **+37,119 帧**，`cache=70745/12`）；
+  - `drop=0`、`fail=0`、`timeouts=0`、`error:/draw-drop:/shm-bypass:` 均为 **`0`**、无新增 `.ips` / `.panic`；
+  - `rt-surf-stat: hits=35470 misses=30 (99.9%) held=29 bytes=174MB`；
+  - `shm-stat: hits=34495(skip=0 recopy=34495) miss=505 reuse=34957 byp=0 held=14 bytes=242MB avg(lock=10 cp=2342 ul=19)us avg=17.3MB`（**35,000 次 `17.3 MB` 客户端拷贝均值 `2.34 ms`、`byp=0`、`upF=0.0(0.0MB)`**）；
+  - `batch-stat`: `avg=5.89–6.93 ms`、`exec=1.35–1.58 ms`、`max=11.08–17.50 ms`、`r=200/0/0/0`。
+
+
 
 
 

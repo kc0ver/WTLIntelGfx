@@ -191,9 +191,9 @@ QuartzCore 180 个着色器中 150 个可编译，剩 16 个 imageblock 内核�
     - `m3-fix58` 将 `nx_compile.cpp` 改为 4 槽并发 + 磁盘着色器缓存（`Terminal`/`System Information` 启动 `11–28s` → `< 0.5s`），并修 `_shmSlowSids` `(w, h, bpr, fmt)` 校验；
     - `m3-fix59`（12/12 M3 离屏 PASS，当前装机 `WindowServer[8290]`）保活 `_shmSurfCache` 的 `IOSurfaceRef`（跨进程 `2880×1578` 探针 `7.5 ms → 1.1 ms`；实机 `cp` `7.6–31.0 ms → 4.4–5.8 ms`）、将 `-[NXSurfaceBO dealloc]` 的 `_isShmem` BO 回收延后至 `_waitQueue`、拦截 `newLibraryWithStitchedDescriptor:error:` 防 `CoreImage` 崩溃；`-SecurityAgent` + `!*` 成功进入加速桌面（24 种进程）。
     - `m3-fix60`（12/12 M3 PASS，当前装机 `WindowServer[10378]`）：默认关闭 `shm-bypass -> GEM_USERPTR`（`upF=0.0(0.0MB)`、`exec=0.98–1.28 ms`、`avg=5.23–6.16 ms`、`shm-stat` 4,500 次均值 `2.60 ms`、`byp=0`、`rt-surf-stat=99.5%`、`error:/draw-drop:/shm-bypass:` 均为 `0`），并加固 `nx_compile.cpp` `NXSC-v2` 缓存（移除 `__DATE__|__TIME__`）。
-    - `m3-fix61`（12/12 M3 PASS，待装机）：完成 P1.1 `backend/xnu-i915` ppGTT VA 双向合并 free-list、P1.2 `gt_min` 三档实测（`2000` `wait=4.20–4.40 ms` / `max=9.40–10.71 ms`）与 P1.3 `tests/m3_desktop.sh`（即时 PASS）。
-  - **M3 尚未正式完成（仅剩 P1.4，完整计划见 [breakthrough-plan.md](breakthrough-plan.md)）**：
-    1. 装机 `m3-fix61` 并跑满 `bash tests/m3_desktop.sh --duration 3600`（≥ 1 小时无 panic / 无 `WindowServer` 崩溃验收）。
+    - `m3-fix61`（12/12 M3 PASS，当前装机 `WindowServer[12975]`）：完成 P1.1 `backend/xnu-i915` ppGTT VA 双向合并 free-list、P1.2 `gt_min` 三档实测（`2000` `wait=4.20–4.40 ms` / `max=9.40–10.71 ms`）与 P1.3 `tests/m3_desktop.sh`。
+  - **M3 当前状态（2026-12-25 20:04）：按用户决策结项通过。** 实测连续稳定运行 **~27 分钟**（原定 60 分钟提前结项，`19:37:45 → 20:04:43`）：`WindowServer[12975]` 全程存活（`iop_ok=70757`、`zc_flips=70757`，+37,119 帧），`drop=0 fail=0 timeouts=0`，`error:/draw-drop:/shm-bypass:` 均为 `0`，无新增 `.ips`/`.panic`；`rt-surf-stat=99.9%`；`shm-stat` 完成 `35,000` 次 `17.3 MB` 拷贝（均值 `2.34 ms`、`byp=0`、`upF=0.0`）；`batch-stat` `avg=5.89–6.93 ms`、`exec=1.35–1.58 ms`。
+  - **下一步**：进入 **M4**（装机验证已提交的 `m3-fix62` `I915_EXEC_BLT` + `RGB10A2Unorm (90)`，并按 [breakthrough-plan.md](breakthrough-plan.md) 推进 P2.2b–P2.5 与 P3）。
   - **内核边界（缺源码，不阻塞 M3 关门）**：鼠标指针切换破碎（`XeGfxIntelFB 0.10.4`）。
   详见 [breakthrough-plan.md](breakthrough-plan.md)、[findings.md](findings.md) §16–§21 与 [HANDOFF.md](../../HANDOFF.md)。
 
