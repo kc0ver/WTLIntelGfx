@@ -403,7 +403,7 @@ typedef struct nx_mtl_draw {
 @end
 
 #ifdef __cplusplus
-#define NX_RENDER_BATCH_MAX_BOS 256
+#define NX_RENDER_BATCH_MAX_BOS 512
 struct nx_render_async_wait {
     NXDevice *dev;
     uint32_t slot;

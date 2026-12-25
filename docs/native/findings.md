@@ -671,16 +671,29 @@ id dev = [[NSClassFromString(@"NVMTLDevice") alloc] initWithAcceleratorPort:svc]
   3. `native/metal/src/NXRender.mm`：用 `tex_meta_bo[32]` 替代 `O(job_nbos × 256)` 嵌套纹理元数据扫描。
 - 实机对比（`WindowServer[22188]`，同为 `gt_min=800`、`m3_desktop.sh` 即时验收 **PASS**、`0 error / 0 draw-drop / 0 shm-bypass`、`zc_flips=85184/85184`、无新增 `.ips` / `.panic`）：
   - **常规负载**（`d=24.5–25.0 bo=38.5 cp=4.0–4.5(9.9M)`）：
-    - `enc`：`314–416 µs` → **`195–202 µs`**（**-40%～-51%**）
-    - `exec`：`1212–1505 µs` → **`929–973 µs`**（**-23%～-36%**）
-    - `wait`：`4830–5462 µs` → **`4351–4373 µs`**（**-10%～-20%**）
-    - `avg`：`6083–6961 µs` → **`5311–5378 µs`**（**-13%～-24%**）
-    - `max`：`12670–16230 µs` → **`11926–12133 µs`**（登录瞬间曾出现 1 次 `282738 µs` 尖峰，随后恢复稳态）
+    - 登录后短时（`20:18:50–55`）：`avg=5311–5378 µs`、`enc=195–202 µs`、`exec=929–973 µs`、`wait=4351–4373 µs`、`max=11926–12133 µs`（登录瞬间曾出现 1 次 `282738 µs` 尖峰）。
+    - 回落稳态（`20:19:18–32`）：`avg=6267–6908 µs`、`enc=371–401 µs`、`exec=1306–1482 µs`、`wait=4879–5554 µs`（说明刚登录时的低值含 CPU/GPU 短时睿频因素，稳态与 `m3-fix62` 持平）。
   - **重载场景**（`d=84–97`）：
-    - `r`：`153/0/47/0` → **`200/0/0/0`**（**消除中途同步 flush**）
+    - `r`：`153/0/47/0` → **`200/0/0/0`**（**消除 `slice` 中途同步 flush**；仅 `d=111.1 bo=71.7` 触发 `r=181/19/0/0` 的 `NX_RENDER_BATCH_MAX_BOS=256` 限制）
     - `enc`：`4262–7950 µs` → **`648–805 µs`**（**-81%～-90%**）
     - `wait`：`9051 µs`（`d=96.9`, `cp=7.1(18.0M)`）→ **`4751–5516 µs`**（`d=93.6–95.2`, `cp=13.2–14.0(9.4–10.8M)`，**-39%～-48%**）
-  - `rt-surf-stat: hits=978 misses=22 (97.8%)`、`shm-stat: hits=444(skip=0 recopy=444) miss=56 reuse=452 byp=0 avg(cp=2434)us avg=16.2MB`。
+  - **`wait-top:` 新线索**：`fixed_frag_lpf_cpf` 批次占 `71.2M` 线性像素（`14.4` 倍全屏）+ `copyPs` **`19.8M` 像素（整整 `4.0` 次全屏拷贝）**；`d=25.0` 的 `tile_kpix=10.4M` 中 `copyPs=9.9M` 占了 **95%**。
+  - `rt-surf-stat: hits=978 misses=22 (97.8%)`、`shm-stat: hits=1925(skip=0 recopy=1925) miss=75 reuse=1948 byp=0 avg(cp=2245)us avg=17.0MB`。
+
+### 22.3 `m4-fix64` + `gt_min=2000` 实机与 `copy-who:` 定位（2026-12-25 20:37）
+
+- 改动（备份 `/Library/XeGfx/backup-m1-plugin-20261225-203632` 为 `m4-fix63`；12/12 M3 PASS）：
+  1. `backend/xnu-i915/src/nx_backend_xnu.cpp` + `native/metal/src/NXMetal.h`：`NX_RENDER_BATCH_MAX_BOS` / `nx_submit_async` 上限 `256 → 512`（探针实测 `8086:7D51` `EXECBUFFER2` 对 `256/300/384/512` 均 `OK (wait=0)`）。
+  2. `native/metal/src/NXRender.mm`：每 500 次 `copyPs` 打印 1 行 `copy-who:`。
+- 实机（`WindowServer[26688]`，`debug.xegfx_gt_min=2000`、`debug.xegfx_gt_act=2000`、`m3_desktop.sh` **PASS**、`0 error / 0 draw-drop / 0 shm-bypass`、`zc_flips=96372/96372`）：
+  - `d=24.7 bo=37.8 cp=4.1(8.7M)`：`avg=5115 µs`（`enc=322 exec=1184 wait=3876 max=11360`），较 `gt_min=800` 的 `6961–7824 µs` 下降 **27%～35%**；轻场景 `d=24.8` 降至 **`avg=2854 µs`（`wait=1802 µs`）**。
+- **`copy-who:` 实锤（采样 19/19 全为 `fixed_frag_lpf_cpf`）**：
+  - `n=3501/6501/8501`：`snap=0 ds=0`，`js=(22,84 32x32)` / `(576,572 32x32)` 却整屏拷贝 `2880×1800`（**5,062× 过拷贝**）；
+  - `n=501`：`snap=1 ds=1`，`js=(1416,1588 48x48)` 却整屏拷贝 `2880×1800`（**2,250× 过拷贝**）；
+  - `n=1001`：`snap=0 ds=0`，`js=(2286,92 32x16)` 却整屏拷贝 `2880×192`（**1,080× 过拷贝**）；
+  - `n=3001/7501`：`snap=1 ds=1`，脏区 `(0,38 52x54)` 与 `js=(2830,40 50x50)` **完全不相交**仍触发 `copyPs`；
+  - `n=8001`：`js=(312,398 1754x998)` 却整屏拷贝 `2880×1800`（**2.96× 过拷贝**）。
+- **结论**：下一轮 `m4-fix65` 直接落地 `64×64` **懒同步脏瓦片位图**（`dirtyRow[64]`，按 `reads_target` 的 `expand(scissor, 64px)` 按需同步并仅清除已拷贝瓦片位，热开关 `/Library/XeGfx/nolazysnap`），可把上述几十到几千倍的 `copyPs` 过拷贝一网打尽且对模糊半径 `<= 64 px` 仍 100% 精确。
 
 
 

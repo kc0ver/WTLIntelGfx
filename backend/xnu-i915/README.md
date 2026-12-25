@@ -104,6 +104,7 @@ $NX_OUT/m1_backend_submit
 
 ## 会踩到的点（上游已验证）
 
+- 单批 BO 上限：`nx_submit_async` 支持最多 `512` 个 BO（`<= 128` 走栈数组，`> 128` 动态分配；已在 `8086:7D51` 实测 `256/300/384/512` 均 `OK`）。
 - 沙盒：WindowServer 不能直接开 `/dev/dri`，必须走 accelerator 的 IOKit 通道；且转发校验“调用者 == 打开 DRM 实例的进程”。
 - 缓存模式：`GEM_MMAP_OFFSET` 用 `I915_MMAP_OFFSET_WC`；XNU 下映射只支持 WB/WC/UC，GTT 被拒。
 - `OSKextRequestResource` 不读 aux KC 里的 Resources，所以 GuC 固件是链进 kext 的——不用动。

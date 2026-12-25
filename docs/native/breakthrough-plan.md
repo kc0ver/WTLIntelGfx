@@ -50,7 +50,7 @@
 ### P3：扩大进程放开范围（系统 App 兼容性收尾）
 
 当前 `-SecurityAgent` + `!*` 已可顺利登录并加载 24 种进程，暴露的非致命缺口按需补齐：
-- [ ] `iconservicesagent` / `Spotlight`：~~`fmt=90`（`RGB10A2Unorm`）~~（`m3-fix62` 已修复，用户确认 Spotlight「应用程序」图标已显示）；仍待处理 `externFunctionNames` / 链接函数（`_outerGorS` / `_conv3x3sym` / `_asgDown*` / `_lanczosUp*`）与 `NXCommandBuffer.mm:471` 空 `compute encoder without dispatch`（导致 `CoreSceneUnderstanding` / `Vision` 报错）。
+- [ ] `iconservicesagent` / `Spotlight`：~~`fmt=90`（`RGB10A2Unorm`）~~（`m3-fix62` 已修复，用户确认 Spotlight「应用程序」图标已显示）；仍待处理 `externFunctionNames` / 链接函数（`_outerGorS` / `_conv3x3sym` / `_asgDown*` / `_lanczosUp*`）与 `NXCommandBuffer.mm:471` 空 `compute encoder without dispatch`（注意 `m3_async_submit` 与 `m3_submit_state` 依赖空 compute encoder 作为人为错误触发用例，放开时需同步迁移这两项测试）。
 - [ ] `VTDecoderXPCService` / `efilogin-helper`：定位并处理 `error: not implemented (M1)`。
 - [ ] `SecurityAgent`（登录窗口）：在 `LoginUIKit` → `AvatarKit -[AVTView initWithFrame:options:]` → `VFX` 崩溃（`SIGSEGV` at `0x18`，之前伴随 `RenderBox precondition failure` 和 `-[NXTexture setPurgeableState:]` stub）。修好前**必须保持 `-SecurityAgent` 排除**。
 

@@ -422,7 +422,7 @@ extern "C" int nx_submit_async(nx_device *d, const nx_submit *s, uint32_t *out_b
         nx_err(err, errlen, "nx_submit_async: bad argument");
         return -EINVAL;
     }
-    if (s->n_bos > 256) {
+    if (s->n_bos > 512) {
         nx_err(err, errlen, "nx_submit_async: too many BOs (%zu)", s->n_bos);
         return -EINVAL;
     }
@@ -445,10 +445,23 @@ extern "C" int nx_submit_async(nx_device *d, const nx_submit *s, uint32_t *out_b
     memcpy(batch_map, s->cmd, batch_bytes);
     __sync_synchronize();
 
-    drm_i915_gem_exec_object2 objs[256]{};
+    drm_i915_gem_exec_object2 objs_stack[128]{};
+    drm_i915_gem_exec_object2 *objs_heap = nullptr;
+    drm_i915_gem_exec_object2 *objs = objs_stack;
+    if (s->n_bos > 128) {
+        objs_heap = static_cast<drm_i915_gem_exec_object2 *>(
+            calloc(s->n_bos, sizeof(drm_i915_gem_exec_object2)));
+        if (!objs_heap) {
+            nx_err(err, errlen, "nx_submit_async: out of memory for %zu BOs", s->n_bos);
+            nx_dev_unlock(d);
+            return -ENOMEM;
+        }
+        objs = objs_heap;
+    }
     for (size_t i = 0; i < s->n_bos; i++) {
         if (!s->bos[i]) {
             nx_err(err, errlen, "nx_submit_async: NULL BO at index %zu", i);
+            free(objs_heap);
             nx_dev_unlock(d);
             return -EINVAL;
         }
@@ -482,11 +495,13 @@ extern "C" int nx_submit_async(nx_device *d, const nx_submit *s, uint32_t *out_b
     const uint32_t batch_handle = batch->handle;
     const int fd = d->fd;
     const uint64_t t_exec0 = s->exec_us ? clock_gettime_nsec_np(CLOCK_UPTIME_RAW) : 0;
-    if (nx_xnu_ioctl(fd, DRM_IOCTL_I915_GEM_EXECBUFFER2, &eb) != 0) {
-        int e = errno;
-        nx_err(err, errlen, "nx_submit_async: EXECBUFFER2: %s", strerror(e));
+    const int eb_ret = nx_xnu_ioctl(fd, DRM_IOCTL_I915_GEM_EXECBUFFER2, &eb);
+    const int eb_err = eb_ret != 0 ? errno : 0;
+    free(objs_heap);
+    if (eb_ret != 0) {
+        nx_err(err, errlen, "nx_submit_async: EXECBUFFER2: %s", strerror(eb_err));
         nx_dev_unlock(d);
-        return -e;
+        return -eb_err;
     }
     if (s->exec_us)
         *s->exec_us = (clock_gettime_nsec_np(CLOCK_UPTIME_RAW) - t_exec0) / 1000ull;
