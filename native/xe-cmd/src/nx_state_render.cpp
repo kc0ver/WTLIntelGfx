@@ -1064,22 +1064,25 @@ extern "C" int nx_cmd_render_draw(nx_cmd_buf *c, const nx_cmd_draw_3d *d)
     /* 绑定表 1 项：entry[0] = surface state 相对 SurfaceStateBaseAddress 的偏移换算值。
      * 本文件把 surface state 放在状态内存偏移 0，所以 entry[0] = 0（memset 已清）。 */
 
-    /* ---- URB 配置（VS 用 urb_entry_size；其它几何阶段关闭但给 1 的块大小） ---- */
-    struct intel_urb_config urb{};
-    urb.size[MESA_SHADER_VERTEX] = d->pipe.vs.urb_entry_size ? d->pipe.vs.urb_entry_size : 1;
-    urb.size[MESA_SHADER_TESS_CTRL] = 1;
-    urb.size[MESA_SHADER_TESS_EVAL] = 1;
-    urb.size[MESA_SHADER_GEOMETRY] = 1;
-    bool constrained = false;
-    struct intel_device_info urb_devinfo = dev.info;
-    urb_devinfo.urb.size = d->state->urb_size_kb;
-    intel_get_urb_config(&urb_devinfo, dev.l3, false, false, &urb, &constrained);
-    (void)constrained;
-
-    int ret = 0;
-
     const bool skip_ps = (d->batch_flags & NX_CMD_DRAW_NO_PIPELINE_SELECT) != 0;
     const bool skip_sba = (d->batch_flags & NX_CMD_DRAW_SKIP_SBA_BTPA) != 0;
+    const bool skip_urb = skip_ps && ((d->batch_flags & NX_CMD_DRAW_SKIP_URB_ALLOC) != 0);
+
+    /* ---- URB 配置（VS 用 urb_entry_size；其它几何阶段关闭但给 1 的块大小） ---- */
+    struct intel_urb_config urb{};
+    if (!skip_urb) {
+        urb.size[MESA_SHADER_VERTEX] = d->pipe.vs.urb_entry_size ? d->pipe.vs.urb_entry_size : 1;
+        urb.size[MESA_SHADER_TESS_CTRL] = 1;
+        urb.size[MESA_SHADER_TESS_EVAL] = 1;
+        urb.size[MESA_SHADER_GEOMETRY] = 1;
+        bool constrained = false;
+        struct intel_device_info urb_devinfo = dev.info;
+        urb_devinfo.urb.size = d->state->urb_size_kb;
+        intel_get_urb_config(&urb_devinfo, dev.l3, false, false, &urb, &constrained);
+        (void)constrained;
+    }
+
+    int ret = 0;
     /* ---- 切 3D pipeline ---- */
     if (!skip_ps) {
         /* 当前 pipeline 来自上次提交（compute 结束时是 GPGPU）：先刷 HDC/untyped + CS stall。 */
@@ -1192,7 +1195,7 @@ extern "C" int nx_cmd_render_draw(nx_cmd_buf *c, const nx_cmd_draw_3d *d)
 
     /* ---- 固定功能与着色器状态 ---- */
     /* 清掉所有阶段的 push 常量（M2 不用常量缓冲）。 */
-    {
+    if (!skip_ps || d->rt.mocs != 0) {
         struct GFX125_3DSTATE_CONSTANT_ALL ca = { GFX125_3DSTATE_CONSTANT_ALL_header };
         ca.ShaderUpdateEnable = 0x1f;
         ca.MOCS = mocs;
@@ -1200,6 +1203,8 @@ extern "C" int nx_cmd_render_draw(nx_cmd_buf *c, const nx_cmd_draw_3d *d)
                            GFX125_3DSTATE_CONSTANT_ALL_pack);
         if (ret) return ret;
     }
+    /* m4-fix68 真机二分确认（8086:7D51）：批内跳过 3DSTATE_MULTISAMPLE / SAMPLE_MASK
+     * 会立刻触发随机闪烁的黑色/彩色矩形块（开即现、关即消），保留每笔发射（仅 4 DW）。 */
     {
         struct GFX125_3DSTATE_MULTISAMPLE ms = { GFX125_3DSTATE_MULTISAMPLE_header };
         ms.NumberofMultisamples = 0; /* 1x */
@@ -1207,8 +1212,7 @@ extern "C" int nx_cmd_render_draw(nx_cmd_buf *c, const nx_cmd_draw_3d *d)
         ret = nx_pack_emit(c, GFX125_3DSTATE_MULTISAMPLE_length, ms,
                            GFX125_3DSTATE_MULTISAMPLE_pack);
         if (ret) return ret;
-    }
-    {
+
         struct GFX125_3DSTATE_SAMPLE_MASK sm = { GFX125_3DSTATE_SAMPLE_MASK_header };
         sm.SampleMask = 0x1;
         ret = nx_pack_emit(c, GFX125_3DSTATE_SAMPLE_MASK_length, sm,
@@ -1236,7 +1240,7 @@ extern "C" int nx_cmd_render_draw(nx_cmd_buf *c, const nx_cmd_draw_3d *d)
         if (ret) return ret;
     }
     /* 关闭 HS/TE/DS/STREAMOUT/GS。 */
-    {
+    if (!skip_ps) {
         struct GFX125_3DSTATE_HS hs = { GFX125_3DSTATE_HS_header };
         ret = nx_pack_emit(c, GFX125_3DSTATE_HS_length, hs, GFX125_3DSTATE_HS_pack);
         if (ret) return ret;
@@ -1272,7 +1276,7 @@ extern "C" int nx_cmd_render_draw(nx_cmd_buf *c, const nx_cmd_draw_3d *d)
         ret = nx_pack_emit(c, GFX125_3DSTATE_CLIP_length, clip, GFX125_3DSTATE_CLIP_pack);
         if (ret) return ret;
     }
-    {
+    if (!skip_urb) {
         struct GFX125_3DSTATE_SF sf = { GFX125_3DSTATE_SF_header };
         sf.ViewportTransformEnable = true;
         sf.StatisticsEnable = true;
@@ -1283,7 +1287,7 @@ extern "C" int nx_cmd_render_draw(nx_cmd_buf *c, const nx_cmd_draw_3d *d)
         ret = nx_pack_emit(c, GFX125_3DSTATE_SF_length, sf, GFX125_3DSTATE_SF_pack);
         if (ret) return ret;
     }
-    {
+    if (!skip_ps) {
         struct GFX125_3DSTATE_RASTER r = { GFX125_3DSTATE_RASTER_header };
         r.ScissorRectangleEnable = true;
         r.CullMode = CULLMODE_NONE;

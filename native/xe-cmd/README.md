@@ -92,11 +92,11 @@ FS 使用非透视插值（`BIM_LINEAR_*` / `uses_nonperspective_interp_modes`�
 `nx_cmd_buf` 的分配、追加、`MI_NOOP`（0x00000000）、`MI_BATCH_BUFFER_END`（0x05000000）；
 `nx_cmd_emit_compute`（M1；M3 补齐 `slm_bytes` → `SharedLocalMemorySize` 与 `uses_barrier` → `NumberOfBarriers = BARRIER_SIZE_B1`、`BarrierEnable = false`，匹配 ANV GFX12.5/12.7）与 `nx_cmd_render_draw` / `nx_cmd_render_end`（M2，2026-12-22 真机 PASS）。
 `nx_cmd_render_draw` 支持 `batch_flags`（`NX_CMD_DRAW_NO_FABRIC_FLUSH` 跳过批内非末尾的 DC/Tile/LLC/L3Fabric flush，
-`NX_CMD_DRAW_NO_PIPELINE_SELECT` 跳过批内重复的 `PIPELINE_SELECT(3D)` 与 `L3ALLOC`，
+`NX_CMD_DRAW_NO_PIPELINE_SELECT` 跳过批内重复的 `PIPELINE_SELECT(3D)`、`L3ALLOC` 与批内不变的固定功能包（`CONSTANT_ALL`（当 `rt.mocs == 0`）、`HS/TE/DS/STREAMOUT/GS`、`RASTER`；注：`3DSTATE_MULTISAMPLE` 与 `3DSTATE_SAMPLE_MASK` 经 `m4-fix68` 真机二分证实跳过会在 `8086:7D51` 触发随机闪烁色块，必须每笔保留发射），
 `NX_CMD_DRAW_SKIP_SBA_BTPA` 在共享状态池（`nx_cmd_state_mem.pool_gpu_addr` / `pool_size` / `pool_offset`）
 且 `instr_base` / `instr_pages` 覆盖范围未变时跳过重复的 `STATE_BASE_ADDRESS` 与 `BINDING_TABLE_POOL_ALLOC`，
 `NX_CMD_DRAW_NO_END_STALL` 在下一笔不采样本 draw 目标时跳过尾部 RT/HDC/Depth/Untyped stall，
-`NX_CMD_DRAW_SKIP_URB_ALLOC` 在批内 `VS urb_entry_size` 与上一笔相同时跳过重复的 `3DSTATE_URB_ALLOC_*`），
+`NX_CMD_DRAW_SKIP_URB_ALLOC` 在批内（且带 `NO_PIPELINE_SELECT`）`VS urb_entry_size` 与上一笔相同时跳过 `intel_get_urb_config`、`3DSTATE_URB_ALLOC_*` 与 `3DSTATE_SF`），
 共享状态池切片步长为 `NX_CMD_RENDER_SLICE_STRIDE`（8 KB，2 MiB 池可容纳 256 笔 draw）；
 跨 encoder 合并时按 RAW/WAR 依赖（含 `IOSurfaceID` 别名）使用 `nx_cmd_render_barrier` 插入轻量 RT/depth/HDC/untyped + texture cache 失效屏障，
 并在 `VS urb_entry_size` 变化时重发 `3DSTATE_URB_ALLOC_*`（`VSURBEntryAllocationSize` 随 VS 变化，不能只在批首无条件跳过），

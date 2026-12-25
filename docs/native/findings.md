@@ -776,6 +776,21 @@ id dev = [[NSClassFromString(@"NVMTLDevice") alloc] initWithAcceleratorPort:svc]
 - **「系统信息」`Metal 2` → `Metal: 支持` 原因**：收紧白名单漏掉了 `system_profiler`；补回 `!system_profiler` 后 `system_profiler SPDisplaysDataType` 立即恢复显示 `Metal Support: Metal 2`。
 - **结论**：已回滚 `native/xe-cmd/src/nx_state_render.cpp` 与 `native/xe-cmd/README.md` 至 `m4-fix66`（保留 `NXRender.mm` 移除 `copy-who:` 的清理），当前实机 **`m4-fix66` + `gt_min=2000` + `!WindowServer`/`!Terminal`/`!System Information`/`!system_profiler`** 为最新黄金基线（`d=26–126` `avg=2.51–4.91 ms`、`exec=422–600 µs`、零色块、零 error）。
 
+### 22.11 `m4-fix68` 热切换二分锁定罪魁 & `m4-fix69` 固化安全跳过集合（2026-12-25 21:33–21:41）
+
+- **二分设计**（`m4-fix68`，单次重启 `WindowServer[6917]`，1 秒热读 `/Library/XeGfx/` 开关）：
+  - Group 1（默认开，`noskipgeom` 关）：`3DSTATE_HS/TE/DS/STREAMOUT/GS` → **安全（完全干净无色块）**；
+  - Group 2（`skipms` 开）：`3DSTATE_MULTISAMPLE` + `3DSTATE_SAMPLE_MASK` → **罪魁！**（`touch skipms` 后立刻出现随机闪烁色块，`rm -f skipms` 后立刻消失）；
+  - Group 3（`skiprast` 开）：`3DSTATE_RASTER` → **安全（无色块，体感略流畅）**；
+  - Group 4（`skipconst` 开）：`3DSTATE_CONSTANT_ALL`（当 `d->rt.mocs == 0`）→ **安全（无色块）**；
+  - Group 5（`skipsf` 开）：`intel_get_urb_config` + `3DSTATE_SF`（当 `skip_urb`）→ **安全（无色块）**。
+- **叠加验证**：Group 1 + 3 + 4 + 5 全部开启（仅保留 `MULTISAMPLE` + `SAMPLE_MASK` 这 4 DW / draw）时**完全无色块**。
+  - `WindowServer[6917]` 实时采样：`enc=310–563 µs`、`exec=473–622 µs`、`vm-stat: pool_hit=18812/19778`（95.1%）、`zc_flips=17807/17807`、零 panic / 零 crash。
+- **`m4-fix69`**：移除所有临时 `access("/Library/XeGfx/...")` 热切换开关，永久保留安全跳过集合（Group 1 + 3 + 4 + 5），并永久保留每笔发射 `3DSTATE_MULTISAMPLE` + `3DSTATE_SAMPLE_MASK`（仅 4 DW）。
+  - 15/15 硬件回归全绿（`12/12 M3` + `test_m4_win_dirty` + `test_m4_lazy_snap` + `stress_vm_pool`，`out/m4-fix69/metal/NXMTLDriver` 构建 sha256 `066454dc...`，装机签名后 `94dacad5...`）。
+  - 实机验证（`WindowServer[9698]`，`gt_min=2000`，备份 `/Library/XeGfx/backup-m1-plugin-20261225-214428-m4-fix68`）：**零色块**，桌面 `d=23.5–42.4` `enc=166–306 µs`（偶发 `484 µs`）、`exec=386–571 µs`、`avg=2.79–4.07 ms`、`vm-stat: pool_hit=6490/6986`（**92.9%**）、`rt-surf-stat=96.0%`、`shm-stat: hits=471(skip=0) byp=0 avg_cp=1.94 ms`、`r=200/0/0/0`、`0 error / 0 draw-drop / 0 shm-bypass`。
+  - 后续若需深究为何跳过 `MULTISAMPLE`/`SAMPLE_MASK` 会在 `8086:7D51` 触发色块，可单独拆分二者或检查其是否充当 `NX_CMD_DRAW_NO_END_STALL` 下的隐式管线同步/状态锁存。
+
 
 
 

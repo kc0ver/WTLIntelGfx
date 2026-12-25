@@ -12,16 +12,14 @@
 - 提交路径唯一：i915 softpin（`EXEC_OBJECT_PINNED|SUPPORTS_48B_ADDRESS`）+ `I915_EXEC_NO_RELOC` + context；不编造 Mesa/genxml API。
 - 真机红线：保留 `/Library/XeGfx/autostart.disabled` 与 `org.nativexe.onscreenwatch`；NMXAccel 使用中绝不 `kmutil unload`；重启 WindowServer 前必须征得用户确认；**绝不在 `nvmtl-allow.txt` 放行 `SecurityAgent`**；仓库与提交中绝不写入 sudo 密码。
 
-## 2. 当前真机状态（`m4-fix66` 黄金基线加速运行中，收紧白名单）
+## 2. 当前真机状态（`m4-fix69` 黄金基线运行中，收紧白名单）
 
-- 当前加速桌面：`WindowServer[5170]`（`stage=7`、`agdc=1`、`fb=1`、`zcflip=1`、`iop_ok=9152`、`zc_flips=9152`、`drop=0`、`fail=0`、`debug.nvaccel_surface_gpu_on=0`、`debug.xegfx_gt_min=2000`）。
-- 已安装插件：`out/m4-fix66/metal/NXMTLDriver`（sha256 `ac840895...`；`m4-fix67` 因跳过 `3DSTATE_*` 引入随机闪烁黑/彩色块已回退，备份在 `/Library/XeGfx/backup-m1-plugin-20261225-m4-fix67`）。
+- 当前加速桌面：`WindowServer[9698]`（`stage=7`、`fb=1`、`zcflip=1`、`iop_ok=27856`、`zc_flips=27856`、`debug.nvaccel_surface_gpu_on=0`、`debug.xegfx_gt_min=2000`）。
+- 已安装插件：`out/m4-fix69/metal/NXMTLDriver`（装机签名 sha256 `94dacad5...`，15/15 硬件回归全绿，已清理 `/Library/XeGfx/` 全部二分开关）。
+- `m4-fix69` + `gt_min=2000` 实机表现（详见 `docs/native/findings.md` §22.11）：`m4-fix68` 热切换确认 **`3DSTATE_MULTISAMPLE` + `3DSTATE_SAMPLE_MASK`** 是闪烁色块唯一罪魁（已保留每笔发射，仅 4 DW），永久跳过 `HS/TE/DS/STREAMOUT/GS`、`RASTER`、`CONSTANT_ALL`（`rt.mocs==0`）及 `skip_urb` 时的 `intel_get_urb_config`+`3DSTATE_SF`。**零色块**，桌面 `enc=166–306 µs`、`exec=386–571 µs`、`avg=2.79–4.07 ms`、`pool_hit=92.9%`、`rt-surf-stat=96.0%`、`shm-stat` `byp=0`、`0 error`。
 - 当前白名单 `/Library/GPUBundles/nvmtl-allow.txt`：**`!WindowServer` / `!Terminal` / `!System Information` / `!system_profiler`**（`system_profiler` 已恢复 `Metal Support: Metal 2`；原 `!*` 备份于 `/Library/XeGfx/nvmtl-allow.txt.bak-m4-allopen`）。
-- `m4-fix66` + `gt_min=2000` 实机表现：`d=26–126` `avg=2.51–4.91 ms`、`exec=422–600 µs`、`pool_hit=87–97%`、`rt-surf-stat=97.2%`、`shm-stat` `byp=0`、零色块、零 error。
+- 回退备份：`/Library/XeGfx/backup-m1-plugin-20261225-214428-m4-fix68`（`m4-fix68`）、`/Library/XeGfx/backup-m1-plugin-20261225-213334`（`m4-fix66`）。
 - 待排查视觉问题：见 `docs/native/breakthrough-plan.md` §4（三色按钮、Safari 下载按钮、Dock 右键菜单无模糊、日历图标缺失等）。
-- 当前白名单 `/Library/GPUBundles/nvmtl-allow.txt`：
-  - `-SecurityAgent`、`-iconservicesagent`、`!*`（`Spotlight` 已重新放行，用户确认「应用程序」图标已显示）。
-  - 安全备份：`/Library/XeGfx/nvmtl-allow.txt.bak-allopen`（`!WindowServer`、`!Terminal`、`!System Information`）。
 - 热关开关（无需重启 `WindowServer`）：
   - 关闭 `wsmark`：`sudo sysctl -w debug.nvaccel_surface_gpu_on=0`
   - 恢复默认最低频率：`sudo sysctl -w debug.xegfx_gt_min=800`
