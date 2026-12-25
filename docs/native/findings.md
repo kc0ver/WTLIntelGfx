@@ -765,6 +765,17 @@ id dev = [[NSClassFromString(@"NVMTLDevice") alloc] initWithAcceleratorPort:svc]
   - `native/metal/src/NXRender.mm`：移除临时 `copy-who:` 定位日志。
 - **验证状态**：`out/m4-fix67/metal/NXMTLDriver` 已在软件安全模式下编译通过；因保持软件模式未加载 `XeGfx`，**未安装、未跑 12/12 M3 硬件回归**。
 
+### 22.10 `m4-fix67` 实机 A/B 回归——随机闪烁黑/彩色块，已回退至 `m4-fix66`（2026-12-25 21:20–21:29）
+
+- `m4-fix67` 通过 15/15 离线硬件回归后上屏（`WindowServer[3045]`，`gt_min=2000`）：
+  - 性能创项目新高（`enc=139–247 µs`、`exec=372–447 µs`、`avg=1.61–3.55 ms`、`pool_hit=34603/35575` = **97.3%**）；
+  - **视觉回归**：出现随机闪烁的黑色/彩色矩形块。
+  - **二分隔离**：
+    1. `sudo touch /Library/XeGfx/nolazysnap` 后色块仍存在 → **排除 `m4-fix65` `64×64` 懒同步脏瓦片**；
+    2. 临时回退至 `m4-fix66`（`WindowServer[5170]`，备份 `/Library/XeGfx/backup-m1-plugin-20261225-m4-fix67`）后**色块立即消失** → **锁定回归在 `m4-fix67` 的 `nx_state_render.cpp` 跳过 `3DSTATE_*` 包**（后续若再做 P2.3，须逐包二分排查 `CONSTANT_ALL`/`MULTISAMPLE`/`SAMPLE_MASK`/`HS..GS`/`RASTER`/`SF`）。
+- **「系统信息」`Metal 2` → `Metal: 支持` 原因**：收紧白名单漏掉了 `system_profiler`；补回 `!system_profiler` 后 `system_profiler SPDisplaysDataType` 立即恢复显示 `Metal Support: Metal 2`。
+- **结论**：已回滚 `native/xe-cmd/src/nx_state_render.cpp` 与 `native/xe-cmd/README.md` 至 `m4-fix66`（保留 `NXRender.mm` 移除 `copy-who:` 的清理），当前实机 **`m4-fix66` + `gt_min=2000` + `!WindowServer`/`!Terminal`/`!System Information`/`!system_profiler`** 为最新黄金基线（`d=26–126` `avg=2.51–4.91 ms`、`exec=422–600 µs`、零色块、零 error）。
+
 
 
 
