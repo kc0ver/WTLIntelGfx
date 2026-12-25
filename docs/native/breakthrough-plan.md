@@ -40,8 +40,9 @@
 
 参考来源：`UniXNU/NativeMetal`（`SubmitManifestFlex` / 零拷贝 IOVA / UBWC）、`NullMoth/nvidia-macos-driver`（本仓库只读 [plugin/NVMTLObjects.m](../../plugin/NVMTLObjects.m) 的 `vram_tag` / `surface-remark`）、`WTLIntelGfx` / `ArrowWhatever` / `samwu07/xegfx-thinkbook14plus-mtl`（`ANV` 增量状态 / `BLT` / `userptr` 修复）。
 
-- [ ] **P2.1 `vram_tag` 同 GPU 跨进程免拷贝**：参考 `plugin/NVMTLObjects.m:1299`，给 `Terminal` / `System Information` 等 NativeXe 客户端渲染进 `IOSurface` 的帧打 `(surfaceID, plane, seed)` 标签（配合共享 GEM / `FLINK` 或内核导出），让 `WindowServer` 跳过 `surface-in` 拷贝。
-- [ ] **P2.2 `I915_EXEC_BLT` 搬离 `copyPs`**：把纹理全屏拷贝从 3D `RENDER` 引擎迁到 `BLT`/`BCS` 引擎，或进一步减少 linear ↔ Tile4 往返，直接压低 `wait=4.1 ms` 的 ~272 MB/batch 带宽消耗。
+- [ ] **P2.1 `vram_tag` 同 GPU 跨进程免拷贝**：参考 `plugin/NVMTLObjects.m:1299`。**已探测受限**：`renderD128` 上 `GEM_FLINK` 与 `/dev/dri/card0` 均为 `EACCES`，需内核侧支持 `IOSurface -> GEM` 导出或主节点权限后方可落地。
+- [x] **P2.2a `I915_EXEC_BLT` 硬件拷贝原语**（`native/xe-cmd/src/nx_state_blt.cpp` + `tests/m3_blt_copy.cpp` 真机 **PASS**，`bad=0`；`2880×1800` 热态 `exec=29–96 µs` / `wait=1.05–1.12 ms`、`10 MB` `wait=0.64 ms`；已接入 `NXBlit.mm` `>= 64 KiB` 单级 2D Tile4 拷贝）。
+- [ ] **P2.2b 减少/搬离 `NXRender` `copyPs`**：当前 `cp=4.0(9.9M)` 占 `wait=4.2–4.8 ms` 一半以上；需评估 `EXEC_FENCE` 串接 `RENDER <-> BLT` 或缩减 `dirty` 拷贝范围。
 - [ ] **P2.3 增量 `3DSTATE_*` + persistent batch pool**：避免每笔 draw 全量重发状态与频繁分配/释放临时 BO。
 - [ ] **P2.4 真异步 fence / timeline**：摆脱 `_execQueue → _waitQueue` 串行 `GEM_WAIT` 模型（视 `xg_drm_sync` 或内核演进能力推进）。
 - [ ] **P2.5 评估上游新版 `XeGfx` 内核**：若后续获得匹配本机 `8086:7D51` 且含 `userptr` / `pmap_recycle_page` / SLPC 修复的开源内核树，独立评估升级（不与 `native/` 改动混在同一次试验中）。

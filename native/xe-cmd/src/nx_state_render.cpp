@@ -272,6 +272,7 @@ enum isl_format nx_render_isl_format(uint32_t format)
     case NX_CMD_FMT_RGBA32_FLOAT: return ISL_FORMAT_R32G32B32A32_FLOAT;
     case NX_CMD_FMT_A8_UNORM: return ISL_FORMAT_A8_UNORM;
     case NX_CMD_FMT_RGBA16_UNORM: return ISL_FORMAT_R16G16B16A16_UNORM;
+    case NX_CMD_FMT_RGB10A2: return ISL_FORMAT_R10G10B10A2_UNORM;
     default: return ISL_FORMAT_UNSUPPORTED;
     }
 }

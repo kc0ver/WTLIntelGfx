@@ -3,6 +3,9 @@
 
 #import "NXMetal.h"
 
+#include "nx_backend.h"
+#include "nx_cmd.h"
+
 #include <IOSurface/IOSurface.h>
 #include <algorithm>
 #include <errno.h>
@@ -138,6 +141,68 @@ typedef void (^NXBlitOperation)(void);
     [self nx_recordOperation:^{
         uint8_t *src = sourceSpan.address();
         uint8_t *dst = destinationSpan.address();
+        /* 大尺寸单级 2D 纹理拷贝（>= 64 KiB、不同 BO）优先走专用 Copy/BLT 引擎
+         * （I915_EXEC_BLT / GFX125_XY_BLOCK_COPY_BLT），免去 CPU Tile4 swizzle。 */
+        if (sourceSpan.texture && destinationSpan.texture &&
+            sourceSpan.texture->_bo && destinationSpan.texture->_bo &&
+            sourceSpan.texture->_bo != destinationSpan.texture->_bo &&
+            sourceSpan.texture.mipmapLevelCount == 1 &&
+            destinationSpan.texture.mipmapLevelCount == 1 &&
+            sourceSpan.texture->_arrayLength <= 1 &&
+            destinationSpan.texture->_arrayLength <= 1 &&
+            sourceSpan.texture->_pixelFormat == destinationSpan.texture->_pixelFormat &&
+            (sourceSpan.tiled || destinationSpan.tiled) &&
+            rowBytes * rows >= (64u << 10) &&
+            _device && _device->_dev) {
+            const uint32_t bpp = sourceSpan.texture->_bpp ? sourceSpan.texture->_bpp : 4u;
+            const bool sameSurf = sourceSpan.texture->_surface && destinationSpan.texture->_surface &&
+                IOSurfaceGetID(sourceSpan.texture->_surface) == IOSurfaceGetID(destinationSpan.texture->_surface);
+            if (!sameSurf && (rowBytes % bpp) == 0 && (sourceSpan.originXByte % bpp) == 0 &&
+                (destinationSpan.originXByte % bpp) == 0) {
+                nx_cmd_blt_copy_params bp{};
+                bp.src.addr = nx_bo_gpu_addr(sourceSpan.texture->_bo);
+                bp.src.width = (uint32_t)sourceSpan.texture->_width;
+                bp.src.height = (uint32_t)sourceSpan.texture->_height;
+                bp.src.pitch = (uint32_t)sourceSpan.pitch;
+                bp.src.tiled = sourceSpan.tiled ? 1u : 0u;
+                bp.dst.addr = nx_bo_gpu_addr(destinationSpan.texture->_bo);
+                bp.dst.width = (uint32_t)destinationSpan.texture->_width;
+                bp.dst.height = (uint32_t)destinationSpan.texture->_height;
+                bp.dst.pitch = (uint32_t)destinationSpan.pitch;
+                bp.dst.tiled = destinationSpan.tiled ? 1u : 0u;
+                bp.src_x = sourceSpan.originXByte / bpp;
+                bp.src_y = sourceSpan.originY;
+                bp.dst_x = destinationSpan.originXByte / bpp;
+                bp.dst_y = destinationSpan.originY;
+                bp.width = (uint32_t)(rowBytes / bpp);
+                bp.height = (uint32_t)rows;
+                bp.bpp = bpp;
+                nx_cmd_buf *cb = nx_cmd_create(32);
+                nx_bo *batch = cb ? nx_bo_alloc(_device->_dev, 4096, nullptr, 0) : nullptr;
+                if (cb && batch && nx_cmd_blt_copy(cb, &bp) == 0 && nx_cmd_blt_end(cb) == 0) {
+                    __sync_synchronize();
+                    nx_bo *bos[3] = { sourceSpan.texture->_bo, destinationSpan.texture->_bo, batch };
+                    uint8_t wr[3] = { 0, 1, 0 };
+                    nx_submit sub{};
+                    sub.ring = NX_RING_COPY;
+                    sub.cmd = nx_cmd_data(cb);
+                    sub.cmd_dwords = nx_cmd_len(cb);
+                    sub.bos = bos;
+                    sub.n_bos = 3;
+                    sub.bo_writable = wr;
+                    char berr[128] = {};
+                    const int r = nx_submit_exec(_device->_dev, &sub, berr, sizeof(berr));
+                    nx_bo_free(_device->_dev, batch);
+                    nx_cmd_destroy(cb);
+                    if (r == 0)
+                        return;
+                    nx_oslog_msg("blt-copy fallback to CPU (%s)", berr);
+                } else {
+                    if (batch) nx_bo_free(_device->_dev, batch);
+                    if (cb) nx_cmd_destroy(cb);
+                }
+            }
+        }
         if (sourceSpan.tiled || destinationSpan.tiled) {
             if (sourceSpan.tiled && !destinationSpan.tiled) {
                 nx_tile4_copy_tiled_to_linear(dst, (uint32_t)destinationSpan.pitch,

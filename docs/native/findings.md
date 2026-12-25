@@ -635,6 +635,20 @@ id dev = [[NSClassFromString(@"NVMTLDevice") alloc] initWithAcceleratorPort:svc]
   - `backend/xnu-i915/src/nx_backend_xnu.cpp`：`d->next_va` 单调 bump allocator 替换为 `std::map<uint64_t, uint64_t> free_va` 双向合并回收 free-list（`1 MiB` 对齐，末尾相邻空闲段直接回退 `next_va`，`GEM_CLOSE` 成功后归还 VA）；`nx_device` 改用 `new`/`delete` 构造。
 - **`tests/m3_desktop.sh`**：已落地，支持即时检查与 `--duration 3600` 1 小时连续稳定性验收。
 
+### 21.7 P2 离线探针：`GEM_FLINK` 受限、`I915_EXEC_BLT` 真机像素精确（2026-12-25 19:47）
+
+- **能力探针（`renderD128`）**：
+  - 3 个引擎可用：`class=0`（RENDER）、`class=1`（COPY/BLT，`HAS_BLT=1`）、`class=4`（COMPUTE）；`HAS_EXEC_FENCE=1`；
+  - `DRM_IOCTL_GEM_FLINK` 返回 `EACCES`，`/dev/dri/card0` 亦为 `EACCES`。**结论**：纯用户态跨进程 `vram_tag` + `GEM_FLINK` 不可用，需内核侧开放或导出 `IOSurface -> GEM` 映射（不阻塞 M3）。
+- **`I915_EXEC_BLT`（`GFX125_XY_BLOCK_COPY_BLT`）真机基准与验收**：
+  - 必踩坑：`I915_EXEC_BLT` batch 长度**必须 8 字节对齐**，否则 `EXECBUFFER2` 返回 `-EINVAL`。
+  - 热态 `2880×1800` BGRA8（`20 MB`）：`LIN->LIN` `exec=50 µs, wait=1050 µs`（`bad=0`）；`LIN->Tile4` `exec=96 µs, wait=1115 µs`；`Tile4->LIN` `exec=29 µs, wait=1087 µs`；`Tile4->Tile4` `exec=35 µs, wait=1074 µs`；`LIN->Tile4` `10 MB`（`2880×900`）`exec=45 µs, wait=641 µs`。
+  - **对比**：`WindowServer` 当前 `copyPs`（`cp=4.0(9.9M)`）理论下界约 `4 × 641 µs ≈ 2.56 ms`，占 `wait=4.2–4.8 ms` 的一半以上。
+- **`native/xe-cmd/src/nx_state_blt.cpp` + `tests/m3_blt_copy.cpp`**：已实现 `nx_cmd_blt_copy` / `nx_cmd_blt_end` 并真机 **PASS**（`LIN->LIN`、`LIN->Tile4->LIN`、`Tile4->Tile4 777×555` 子矩形均 `bad=0`，越界与 `bpp=3` 拒绝）；已接入 `NXBlit.mm` 作为 `>= 64 KiB` 单级 2D Tile4 拷贝硬件加速路径（失败自动回退 CPU）。
+- **`MTLPixelFormatRGB10A2Unorm (90)` 补齐**：`Spotlight[13202]` 打开「应用程序」无图标的直接日志是 `newTextureWithDescriptor failed: fmt=90 258x258 usage=0x7 storage=1` + `compute encoder without dispatch`（此前只支持 `BGR10A2Unorm (94)`）；已在 `nx_cmd.h` / `nx_state_render.cpp` / `NXTexture.mm` 补齐 `NX_CMD_FMT_RGB10A2`（`ISL_FORMAT_R10G10B10A2_UNORM`），并先在 `/Library/GPUBundles/nvmtl-allow.txt` 临时排除 `-Spotlight` / `-iconservicesagent`。`out/m3-fix62` 离线构建与 `m3_onscreen_compat` / `m3_quartzcore` PASS（待 1 小时验收结束后装机复测）。
+
+
+
 
 
 

@@ -45,6 +45,7 @@ const NxFormatInfo *nx_texture_format_info(MTLPixelFormat fmt)
         { MTLPixelFormatBGRA8Unorm,     NX_CMD_RT_BGRA8,        4, true },
         { MTLPixelFormatRGBA8Unorm,     NX_CMD_RT_RGBA8,        4, true },
         { MTLPixelFormatBGR10A2Unorm,   NX_CMD_RT_BGR10A2,      4, true },
+        { MTLPixelFormatRGB10A2Unorm,   NX_CMD_FMT_RGB10A2,     4, true },
         { MTLPixelFormatR32Float,       NX_CMD_TEX_R32F,        4, true },
         { MTLPixelFormatBGRA8Unorm_sRGB, NX_CMD_FMT_BGRA8_SRGB, 4, true },
         { MTLPixelFormatRGBA8Unorm_sRGB, NX_CMD_FMT_RGBA8_SRGB, 4, true },

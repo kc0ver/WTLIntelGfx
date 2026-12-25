@@ -28,10 +28,11 @@
 
 | 文件 | 内容 |
 |---|---|
-| `include/nx_cmd.h` | `nx_cmd_buf` 的基础接口 + M2 的 `nx_cmd_state_mem` / `nx_cmd_render_target` / `nx_cmd_pipeline_3d` / `nx_cmd_draw_3d` / `nx_cmd_render_draw` / `nx_cmd_render_end`，M3 的 `nx_cmd_texture_layout` / `nx_cmd_texture_level`，以及单级 2D Tile4 的 `nx_cmd_tile4_layout` |
+| `include/nx_cmd.h` | `nx_cmd_buf` 的基础接口 + M2 的 `nx_cmd_state_mem` / `nx_cmd_render_target` / `nx_cmd_pipeline_3d` / `nx_cmd_draw_3d` / `nx_cmd_render_draw` / `nx_cmd_render_end`，M3 的 `nx_cmd_texture_layout` / `nx_cmd_texture_level` / `nx_cmd_tile4_layout`，以及 P2/M4 Copy 引擎的 `nx_cmd_blt_surface` / `nx_cmd_blt_copy_params` / `nx_cmd_blt_copy` / `nx_cmd_blt_end` |
 | `src/nx_cmd_buffer.cpp` | 动态数组 + `nx_cmd_reset` / `nx_cmd_noop` / `nx_cmd_batch_end`（**已实现**） |
 | `src/nx_state_compute.cpp` | M1：compute 状态包（`PIPE_CONTROL` → `STATE_BASE_ADDRESS` → `PIPELINE_SELECT(GPGPU)` → `CFE_STATE` → `COMPUTE_WALKER` → 尾部 flush） |
 | `src/nx_state_render.cpp` | M2：3D render pass 全量状态序列（见下） |
+| `src/nx_state_blt.cpp` | P2/M4：Copy/BLT 引擎（`I915_EXEC_BLT`、`GFX125_XY_BLOCK_COPY_BLT` + `MI_FLUSH_DW` + 8B 对齐结束，支持 linear ↔ Tile4 与子矩形拷贝；须 8B 对齐否则 i915 返回 `-EINVAL`） |
 | `CMakeLists.txt` | 占位构建（本模块目前不依赖 Mesa；实际由 `native/metal/build.sh` 编译） |
 
 ## M2 的 3D 状态序列（`nx_cmd_render_draw`）
@@ -65,7 +66,7 @@ ISL 返回的对齐和大小约束该视图。`nx_cmd_volume_layout` 返回单 m
 VS/FS 常量缓冲各用独立绑定表，`nx_cmd_constant_buffer.bti` 给出表项；命令层为每个常量缓冲生成
 ISL raw buffer surface state（VS 在 `0x1000`，PS 在 `0x1400`），着色器通过对应 BTI 读取。
 
-颜色/采样 surface：`nx_cmd_render_target` 增加 `dim_1d` / `array_len`，格式除 BGRA8/RGBA8 外还支持 `NX_CMD_RT_BGR10A2`（`ISL_FORMAT_B10G10R10A2_UNORM`）、`NX_CMD_TEX_R32F`、sRGB 变体与一组 R/RG/RGBA 的 8/16/32 位 unorm/float/uint 格式（整数格式不能做渲染目标）；1D array 走 ISL `ISL_SURF_DIM_1D`（行距由 ISL 计算，128B 对齐）。
+颜色/采样 surface：`nx_cmd_render_target` 增加 `dim_1d` / `array_len`，格式除 BGRA8/RGBA8 外还支持 `NX_CMD_RT_BGR10A2`（`ISL_FORMAT_B10G10R10A2_UNORM`）、`NX_CMD_FMT_RGB10A2`（`ISL_FORMAT_R10G10B10A2_UNORM`）、`NX_CMD_TEX_R32F`、sRGB 变体与一组 R/RG/RGBA 的 8/16/32 位 unorm/float/uint 格式（整数格式不能做渲染目标）；1D array 走 ISL `ISL_SURF_DIM_1D`（行距由 ISL 计算，128B 对齐）。
 采样纹理的 surface state 按使用顺序紧凑编号（不再用 Metal 槽号当偏移），绑定表项仍由 `texture_bti[slot]` 决定；状态内存从 16 KB 扩到 64 KB（`NX_CMD_STATE_MEM_SIZE`），绑定表项数仍受 `BindingTableEntryCount`（5 bit，最多 31 项）限制。`nx_cmd_draw_3d` 支持独立 scissor 矩形（`have_scissor`），未设置时 scissor 等于 viewport。
 
 Mipmap：`nx_cmd_render_target.levels` 给出底层线性 2D surface 的 mip 级数（0/1 = 单级）。

@@ -58,6 +58,7 @@ int nx_cmd_batch_end(nx_cmd_buf *c);             /* MI_BATCH_BUFFER_END = 0x0500
 #define NX_CMD_FMT_RGBA32_FLOAT 23u
 #define NX_CMD_FMT_A8_UNORM 24u        /* ISL_FORMAT_A8_UNORM（WindowServer 遮罩图） */
 #define NX_CMD_FMT_RGBA16_UNORM 25u    /* ISL_FORMAT_R16G16B16A16_UNORM（CA 模糊中间层） */
+#define NX_CMD_FMT_RGB10A2 26u         /* ISL_FORMAT_R10G10B10A2_UNORM（Spotlight/IconServices） */
 
 /* 图元拓扑（值与 Xe 3D_Prim_Topo_Type 对齐；0 表示默认三角形列表）。 */
 #define NX_CMD_TOPO_POINT_LIST 1u
@@ -395,6 +396,32 @@ int nx_cmd_render_barrier(nx_cmd_buf *c);
 /* 结束 render pass 的收尾刷新（当前 nx_cmd_render_draw 已在每次 draw 末尾发过，
  * 留作 M3 多 draw 后只发一次 flush 的入口）。 */
 int nx_cmd_render_end(nx_cmd_buf *c);
+
+/* ---- P2/M4：Copy/BLT 引擎（I915_EXEC_BLT / GFX125_XY_BLOCK_COPY_BLT）---- */
+
+typedef struct nx_cmd_blt_surface {
+    uint64_t addr;          /* GPU ppGTT 基址（Tile4 需 4KB 对齐） */
+    uint32_t width;         /* 逻辑像素宽 */
+    uint32_t height;        /* 逻辑像素高 */
+    uint32_t pitch;         /* 行跨度字节数（Tile4 需 128B 对齐） */
+    uint32_t tiled;         /* 0 = linear, 1 = Tile4 */
+} nx_cmd_blt_surface;
+
+typedef struct nx_cmd_blt_copy_params {
+    nx_cmd_blt_surface src;
+    nx_cmd_blt_surface dst;
+    uint32_t src_x, src_y;
+    uint32_t dst_x, dst_y;
+    uint32_t width, height;
+    uint32_t bpp;           /* 每像素字节数：1/2/4/8/16 */
+    uint32_t mocs;          /* 0 = 默认（3<<1） */
+} nx_cmd_blt_copy_params;
+
+/* 向 BLT 命令流发射一条 GFX125_XY_BLOCK_COPY_BLT（支持 linear <-> Tile4 与子矩形拷贝）。 */
+int nx_cmd_blt_copy(nx_cmd_buf *c, const nx_cmd_blt_copy_params *p);
+
+/* 发射 MI_FLUSH_DW + MI_BATCH_BUFFER_END 并按 8 字节对齐 batch。 */
+int nx_cmd_blt_end(nx_cmd_buf *c);
 
 #ifdef __cplusplus
 }
