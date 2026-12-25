@@ -1821,20 +1821,6 @@ int nx_render_batch_flush(nx_render_batch *b, NSError **err)
                             for (uint32_t ty = copyTiles[ci].ty0; ty <= copyTiles[ci].ty1; ty++)
                                 dirtyRow[ty] &= ~cm;
                         }
-                        {
-                            static uint64_t s_cw = 0;
-                            if ((++s_cw % 500ull) == 1ull) {
-                                const char *cpn = (job.ps && job.ps->_fragmentFunction && job.ps->_fragmentFunction->_name)
-                                    ? job.ps->_fragmentFunction->_name.UTF8String : "?";
-                                nx_oslog_msg("copy-who: n=%llu ps=%s j=%u/%u lazy=%d ds=%d nc=%u/%u cp=(%u,%u %ux%u) rt=%ux%u js=%d(%lu,%lu %lux%lu) vp=(%u,%u %ux%u)",
-                                             (unsigned long long)s_cw, cpn, j, njobs, (int)useLazySnap, (int)doScissor,
-                                             ci, nCopy, sx, sy, sw, sh, rt.width, rt.height,
-                                             (int)job.scissor_enable,
-                                             (unsigned long)job.scissor.x, (unsigned long)job.scissor.y,
-                                             (unsigned long)job.scissor.width, (unsigned long)job.scissor.height,
-                                             job.x, job.y, job.w, job.h);
-                            }
-                        }
                         batch->last_vs_urb_size = copy_vs_urb;
                         batch->urb_valid = true;
                         batch->sba_valid = true;

@@ -12,13 +12,16 @@
 - 提交路径唯一：i915 softpin（`EXEC_OBJECT_PINNED|SUPPORTS_48B_ADDRESS`）+ `I915_EXEC_NO_RELOC` + context；不编造 Mesa/genxml API。
 - 真机红线：保留 `/Library/XeGfx/autostart.disabled` 与 `org.nativexe.onscreenwatch`；NMXAccel 使用中绝不 `kmutil unload`；重启 WindowServer 前必须征得用户确认；**绝不在 `nvmtl-allow.txt` 放行 `SecurityAgent`**；仓库与提交中绝不写入 sudo 密码。
 
-## 2. 当前真机状态（`m4-fix66` 加速运行中，M4 进行中）
+## 2. 当前真机状态（软件安全模式——`21:10:23` 内核 panic 重启后）
 
-- 当前加速桌面：`WindowServer[3254]`（`stage=7`、`agdc=1`、`fb=1`、`zcflip=1`、`iop_ok=656`、`zc_flips=656`、`drop=0`、`fail=0`、`debug.nvaccel_surface_gpu_on=0`、`debug.xegfx_gt_min=800`）。
-- 已安装插件：`out/m4-fix66/metal/NXMTLDriver`（重签 `org.nativexe.NXMTLDriver`，sha256 `ac840895...`）。
+- 当前状态：**软件安全模式**（`/Library/XeGfx/autostart.disabled` 生效，内核未加载 `XeGfx`，`WindowServer[204]`，`onscreen-watch[306]`）。
+- 最近 panic：`Retired/Kernel-2026-12-25-211023.panic`（`Zone: maps` `use-after-free`，同 `204605.panic` `Zone: VM map nodes` `xg_vm_map_ranges` UAF；`m4-fix66` 的 `g_nx_vm_lock` 仅能防单进程竞态，无法防 `!*` 跨进程 `XeGfx 0.0.48` 内核 `vm_map` 损坏）。
+- 磁盘已安装插件：`out/m4-fix66/metal/NXMTLDriver`（重签 `org.nativexe.NXMTLDriver`，sha256 `ac840895...`）。
   - 回滚备份：`/Library/XeGfx/backup-m1-plugin-20261225-205532`（`m4-fix65`）、`/Library/XeGfx/backup-m1-plugin-20261225-204059`（`m4-fix64`）、`/Library/XeGfx/backup-m1-plugin-20261225-203632`（`m4-fix63`）。
-- `m4-fix66` 实机效果（默认 `gt_min=800`）：`vm-stat` `pool_hit=1454/1654`（**87.9%**，`munmap=0 remap=0 evict=0 held=17/5MB`），`exec` 从 `1150–1540 µs` 骤降至 **`446–564 µs`（-60%）**，桌面 `d=24.4–29.8` `avg=3046–4594 µs`。
-- 待排查视觉问题：用户确认 Dock 右键菜单透明无模糊在**此前版本即存在**（排除 `m4-fix65` 回归，归入 P3 排查）。
+- `m4-fix66` 实机已证实收益（`WindowServer[3254]`）：`vm-stat` `pool_hit=1454/1654`（**87.9%**，`munmap=0 remap=0 evict=0 held=17/5MB`），`exec` 从 `1150–1540 µs` 骤降至 **`390–585 µs`（-60%）**，叠加 `gt_min=2000` 桌面 `d=27.4–40.8` `avg=2.28–2.92 ms`。
+- 当前白名单 `/Library/GPUBundles/nvmtl-allow.txt`：已收紧回 **`!WindowServer` / `!Terminal` / `!System Information`**（原 `!*` 备份于 `/Library/XeGfx/nvmtl-allow.txt.bak-m4-allopen`）。
+- 离线构建产物：`out/m4-fix67/metal/NXMTLDriver`（P2.3 跳过批内不变 `3DSTATE_*` 与 `intel_get_urb_config` + 清理 `copy-who:`；软件模式下尚未安装与硬件回归）。
+- 待排查视觉问题：见 `docs/native/breakthrough-plan.md` §4（三色按钮、Safari 下载按钮、Dock 右键菜单无模糊、日历图标缺失等）。
 - 当前白名单 `/Library/GPUBundles/nvmtl-allow.txt`：
   - `-SecurityAgent`、`-iconservicesagent`、`!*`（`Spotlight` 已重新放行，用户确认「应用程序」图标已显示）。
   - 安全备份：`/Library/XeGfx/nvmtl-allow.txt.bak-allopen`（`!WindowServer`、`!Terminal`、`!System Information`）。

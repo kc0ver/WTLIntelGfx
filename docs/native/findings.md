@@ -745,6 +745,26 @@ id dev = [[NSClassFromString(@"NVMTLDevice") alloc] initWithAcceleratorPort:svc]
     - 桌面（`d=24.4–29.8`）：**`3046–4594 µs`**（`exec=446–501`；`20:57:57` 偶发 1 次 `1170 ms` 登录期尖峰后即回落至 `11–24 ms`）。
   - `rt-surf-stat: hits=479 misses=21 (95.8%)`、`shm-stat: hits=164(skip=0 recopy=164) miss=36 reuse=177 byp=0`、`r=200/0/0/0`、`zc_flips=589/589`、`timeouts=0`、`0 error / 0 draw-drop / 0 shm-bypass`。
 
+### 22.8 `Kernel-2026-12-25-211023.panic`——跨进程 `XeGfx 0.0.48` `VM map` UAF（2026-12-25 21:10）
+
+- **时间线**：`m4-fix66` 运行约 13 分钟后（`20:57:31 → 21:10:23`）发生 panic；`21:08:03` 刚放行 `com.apple.SafariPlatformSupport.Helper`，`21:08:22` 刚放行 `WeChatAppEx`。
+- **堆栈**：`kernel_task`（CPU 12）在 `_machine_switch_context + 0x16b` 触发 page fault；`Probabilistic GZAlloc Report`: **`Zone: maps` / `Submap: VM` / `use-after-free (medium confidence)`**。
+- **与 `204605.panic` 及历史 panic 的共性**：
+  - `204605.panic`：`Zone: VM map nodes` (`use-after-free`)，堆栈直指 `XeGfx 0.0.48` `xg_map_ioctl → xg_vm_map_ranges → IOMemoryDescriptor::createMappingInTask → _vm_map_reference`。
+  - `211023.panic`：`Zone: maps` (`use-after-free`)，同属 `VM` 子表损坏。
+  - `183949` / `162905` / `044156` / `210300` 均指向 `XeGfx 0.0.48` 的 `vm_map` / `vm.perma` / `pmap_recycle_page` / `xg_vm_x_alloc` 内存安全缺陷。
+- **结论**：`m4-fix66` 的 `g_nx_vm_lock` 仅能串行化**单进程内**（如 `WindowServer`）的 `MMAP`/`MUNMAP`，**无法阻止 `!*` 下多个进程同时进出 `XeGfx 0.0.48` `xg_vm_map_ranges` 引发跨进程 `vm_map` UAF**；当前最直接的稳定性止血是**收紧白名单**（不再用 `!*`），真正根治需匹配本机的 `XeGfx` 内核源码树。
+- 安全网正常工作：重启后保持软件安全模式（`/Library/XeGfx/autostart.disabled` 生效）。
+
+### 22.9 白名单收紧与 `m4-fix67` 离线构建（2026-12-25，待武装后回归）
+
+- **白名单止血**：原 `!*` 已备份至 `/Library/XeGfx/nvmtl-allow.txt.bak-m4-allopen`，`/Library/GPUBundles/nvmtl-allow.txt` 已恢复为最小白名单：`!WindowServer`、`!Terminal`、`!System Information`。
+- **`m4-fix67`（P2.3 第一刀，离线构建通过）**：
+  - `native/xe-cmd/src/nx_state_render.cpp`：批内非首笔（`NX_CMD_DRAW_NO_PIPELINE_SELECT`）跳过不变的 9 个固定功能包（`CONSTANT_ALL`（当 `rt.mocs==0`）、`MULTISAMPLE`、`SAMPLE_MASK`、`HS/TE/DS/STREAMOUT/GS`、`RASTER`）；且仅在同时带 `NO_PIPELINE_SELECT` 与 `SKIP_URB_ALLOC` 时跳过 `intel_get_urb_config`、`3DSTATE_URB_ALLOC_*` 与 `3DSTATE_SF`。
+  - `native/xe-cmd/README.md`：同步上述 `batch_flags` 语义说明。
+  - `native/metal/src/NXRender.mm`：移除临时 `copy-who:` 定位日志。
+- **验证状态**：`out/m4-fix67/metal/NXMTLDriver` 已在软件安全模式下编译通过；因保持软件模式未加载 `XeGfx`，**未安装、未跑 12/12 M3 硬件回归**。
+
 
 
 
