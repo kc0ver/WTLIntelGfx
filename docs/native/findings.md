@@ -502,4 +502,34 @@ id dev = [[NSClassFromString(@"NVMTLDevice") alloc] initWithAcceleratorPort:svc]
 4. **内核与只读边界确认**：
    - 本机无匹配 `XeGfx 0.0.48` / `XeGfxIntelFB 0.10.4` / `XeGfxAccel 0.9` 的内核源码树（`/Library/Developer/KDKs/` 为空）；鼠标指针切换破碎源于 `XeGfxIntelFB` 单缓冲 `fCurKva` 原地覆盖，暂不在 `native/` 范围内。
 
+## 20. 热关二分、`m3-fix47` → `m3-fix49` 三个桌面 bug 彻底修复与 `WeTypeSettings` 定位（2026-12-25 午后）
+
+1. **评估外部分析并实证 macOS 26.7.3 现状**：
+   - `CASetDebugOption` / `CAGetDebugOptionEnvVariableName` 存在，`CA_FORCE_TRIPLE_BUFFERED_LATENCY` 索引为 `191`；`CAWindowServerDisplay` 的 `beginExternalUpdate:usingSoftwareRenderer:` 与 `finishExternalUpdate:withFlags:debugInfo:` 存在。
+   - `Private` 离屏颜色 RT 默认开 Tile4 已在 `NXTexture.mm` 默认开启（`s_tile4=true`）；`_snapshotCache` 匹配键仅 `(fmt, w, h, levels)` 且 `levels==1` 统一建为 Tile4，并未发生“linear/Tile4 互相踢出”。
+   - `batch-stat` 中的 `q_us` 实测证实为串行 `_waitQueue` 等待上一批 `GEM_WAIT` 的阻塞时间：`wsmark=1` 时 `q=2807 + wait=4331 = 7138 µs`，`wsmark=0` 时 `q=49 + wait=7799 = 7848 µs`。
+2. **热关二分结果（干净开机 `WindowServer[3045]`, `starts=1`, `m3-fix45`）**：
+   - 依次热关 `noshmseed` → `noshmstage` → `nosurfpin` → `debug.nvaccel_surface_gpu_on=0`；
+   - 访达左上角白色 Liquid Glass 高光闪烁在 `noshmseed`、`noshmstage` 下依然存在（视频抽帧确认左侧竖线逐帧断裂/消失/出现），`nosurfpin` 下闪烁边框更长；
+   - 在 `noshmseed=1` + `noshmstage=1` + `wsmark=0` 全关时，最小化 Antigravity 仍出现严重锯齿阶梯状视觉暂留（排除 `shm` 与 `wsmark`）；
+   - 锁屏回车瞬间背景加深在 `noshmseed`/`noshmstage` 下暂时未现，但随后在 `m3-fix47` + `noshmstage=1` 下复现。
+3. **`m3-fix47`（单变量拆分 `PIPE_CONTROL` Flush/Invalidate）**：
+   - 仅修改 `native/xe-cmd/src/nx_state_render.cpp` 的 `nx_pipe_control()`：当同时含 Flush 与 Invalidate 位时，拆为两条 `PIPE_CONTROL`（`CS_STALL` + Flush + `DCFlushEnable` + `TileCacheFlushEnable` → 单独 Invalidate），不改 `PostSync` / `DepthStallEnable` / `state_bo` / `Scheduled`。
+   - 12/12 M3 离屏 PASS，`WindowServer[9246]`（`starts=2`）稳定运行 0 冻结（排除 `m3-fix46` 冻结源于拆分 2 步 `PIPE_CONTROL`），但三个桌面画面问题均未解决。
+4. **`m3-fix48`（真凶定位：移除 `NXRender.mm` 单 encoder 64-draw 静默丢弃）**：
+   - 排查发现 `NXRender.mm:335` 硬锁 `_numDraws >= 64` 并静默 `return nullptr` 丢弃第 65+ 笔 draw（`jobs[65]` 同步截断），而真机 `batch-stat` 均值已达 `d=55.0`。
+   - 放宽单 encoder 上限至 `2048`、`jobs` 超 64 走堆上 RAII 分配，并添加 `draw-gt64:` / `draw-drop:` 日志；12/12 M3 离屏 PASS。
+   - 实机铁证：`WindowServer[11153]` 1 分钟内命中 **`draw-gt64:` 16+ 次**（`label=com.apple.coreanimation.assembly-encoder`），`0` 条 `draw-drop:`、`0` 条 `NativeXe: error:`。
+   - 干净重启（`WindowServer[3650]`, `starts=1`, 默认开启 `shm` 缓存 + `wsmark=1`）下，**用户确认全部 3 个桌面画面 bug（上半屏视觉暂留、访达左上角高光闪烁、锁屏回车背景加深）均彻底恢复**，`timeouts=0`、`drop=0 fail=0`、`rt-surf-stat=98.4%`、`dt_us=16673`。
+   - **注**：`m3-fix48` 首次验证期（`noshmstage=1` 仍开启，导致客户端窗口全走 `GEM_USERPTR`）于 `15:46:45` 发生 `Kernel-2026-12-25-154645.panic`（`WeTypeInstaller` `execve` → `vm_map_create_with_page_shift` → `Metadata` zone page fault）；恢复默认 `shm` 缓存后待 ≥ 1 小时稳定性验证。
+5. **`WeTypeSettings` 空白定位与 `m3-fix49`**：
+   - 微信输入法设置进程 `WeTypeSettings` 基于 `FlutterMacOS`，原报错 `not allow-listed` → `Could not acquire Metal device`；
+   - 在 `/Library/GPUBundles/nvmtl-allow.txt` 放行 `!WeTypeSettings` 后成功建纹理，唯一报错为 `unsupported vertex format 13 (MTLVertexFormatUShort2)`（缺失文字 UV 属性，导致界面有背景/按钮/红点但无文字）；
+   - `m3-fix49` 在 `nx_cmd.h` / `nx_state_render.cpp` / `NXDevice.mm` 新增 `NX_VERTEX_USHORT2`（`ISL_FORMAT_R16G16_UINT` + `VFCOMP_STORE_1_INT`），12/12 M3 离屏 PASS，重开 `WeTypeSettings[7515]` 后 `0` 条 `NativeXe: error:`。
+6. **后续止血与 `m3-fix50` / `m3-fix51` 实测**：
+   - `m3-fix50` 将 `_shmSlowSids` / `_shmSlowStrikes` 从 16 槽扩至 128 槽（`NXMetal.h` / `NXTexture.mm`），12/12 M3 离屏 PASS；
+   - `m3-fix51` 新增 `native/metal/src/NXCaPacing.mm`（仅 `WindowServer` 生效），通过 `CASetDebugOption` 开启 `CA_FORCE_TRIPLE_BUFFERED_LATENCY`（`idx=191`，支持 `/Library/XeGfx/notriplebuf` 1 秒热关）并挂载 `CAWindowServerDisplay` 更新统计（不加 `dispatch_sync(_execQueue)`）。12/12 M3 离屏 PASS，实机 `WindowServer[9665]`（`starts=2`）日志确认 `idx=191 -> ON`、`drop=0 fail=0`、`0` 条 `NativeXe: error:`、`rt-surf-stat=98.5%`、`dt_us=16680`；用户确认流畅度**有一定改善**，且 3 个桌面画面 bug 均保持正常。
+   - **反汇编确认 `SkyLight` 的 `"Intel"` 检测**：`SLSGetCAMetalDevice()` 要求 `hw.optional.avx2_0 == 1`、`MTLCopyAllDevices().count == 1` 且 **`device.name` 包含 `"Intel"`**（绝不能删除 `"Intel"`）；`CompositorMetal::new_compositor` 用 `rangeOfString:@"Intel"` 置内部标志 `this+0xb0`（`@"NVIDIA"` → `this+0xb1`）。
+   - 待办：进一步追查 `this+0xb0` 分支、「终端」正文与「系统信息」左侧栏缺失文字、`m3_desktop` 与 ≥ 1 小时稳定性验收。
+
 

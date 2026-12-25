@@ -220,6 +220,7 @@ typedef enum nx_cmd_vertex_format {
     NX_VERTEX_FLOAT3,
     NX_VERTEX_FLOAT4,
     NX_VERTEX_UCHAR4_NORMALIZED,
+    NX_VERTEX_USHORT2,
 } nx_cmd_vertex_format;
 
 typedef struct nx_cmd_vertex_attribute {

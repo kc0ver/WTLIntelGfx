@@ -52,11 +52,11 @@ SF_CLIP_VIEWPORT `0x180`、采样纹理 surface state 32×64B `0x200`、sampler 
 border color state 16×64B `0xc00`、VS 常量 surface state 16×64B `0x1000`、PS 常量 surface state 16×64B `0x1400`、PS 绑定表 `0x1800`、VS 绑定表 `0x1900`。RT surface state 由 ISL `isl_surf_fill_state_s` 生成
 （`isl_view.swizzle = ISL_SWIZZLE_IDENTITY`）。
 
-M3 离屏绘制可通过 `nx_cmd_draw_3d` 提供一块顶点缓冲、按 VS 输入顺序排列的 Float 或 UChar4Normalized 属性、
+M3 离屏绘制可通过 `nx_cmd_draw_3d` 提供一块顶点缓冲、按 VS 输入顺序排列的 Float、UChar4Normalized 或 UShort2 属性、
 最多 16 张 FS 采样纹理（每个槽带 BTI）、最多 16 个 sampler（含 min/mag/mip 过滤、各轴地址模式、
 border color、anisotropy、LOD 钳制与 bias）、深度/模板附件与动态状态。
 VF 发出缓冲与元素状态。`nx_cmd_vertex_attribute.format` 描述属性格式，UChar4Normalized 使用
-`ISL_FORMAT_R8G8B8A8_UNORM`。SBE 按 VS VUE 槽重排 FS 输入，并为 point coordinate 设置硬件生成位。
+`ISL_FORMAT_R8G8B8A8_UNORM`，UShort2 使用 `ISL_FORMAT_R16G16_UINT`（缺失分量填 `VFCOMP_STORE_1_INT`）。SBE 按 VS VUE 槽重排 FS 输入，并为 point coordinate 设置硬件生成位。
 缓冲区纹理视图在 `nx_cmd_render_target` 中保留 BO 基址、视图偏移与 BO 大小，surface state 以
 ISL 返回的对齐和大小约束该视图。`nx_cmd_volume_layout` 返回单 mip 3D 线性纹理的行距和切片间距。
 采样纹理 surface state 从 `0x200` 起按使用顺序紧凑排列，绑定表项由 `texture_bti[slot]` 决定。

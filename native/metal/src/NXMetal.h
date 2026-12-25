@@ -108,8 +108,8 @@ BOOL nx_mtl_format_renderable(MTLPixelFormat fmt);
     uint32_t _shmLastW;
     uint32_t _shmLastH;
     uint32_t _shmLastFmt;
-    uint32_t _shmSlowSids[16];
-    uint8_t _shmSlowStrikes[16];
+    uint32_t _shmSlowSids[128];
+    uint8_t _shmSlowStrikes[128];
     uint32_t _shmSlowNext;
     uint64_t _shmBypassHits;
 }

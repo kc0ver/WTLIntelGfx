@@ -182,11 +182,15 @@ QuartzCore 180 个着色器中 150 个可编译，剩 16 个 imageblock 内核�
 - **M3 当前状态（2026-12-25 13:05，`m3-fix45` 基线）**：
   - 已完成并真机验证：`m3-fix36`/`37` 修复地图 `compute_average_luma` 崩溃与 `newTextureView` 缺失（Dock/地图恢复正常）；`m3-fix40`/`41` 修复 `shm` staging 递归锁并接入 SSE2 `movntdq` + `shm-bypass`；`m3-fix43` 补齐硬件纹理 `swizzle`；`m3-fix45` 回退有回归的多级 mip / 局部 dirty-rect `copyPs`，放宽 `shm` 缓存至 `< 24 MiB`（`recopy >= 4 ms` 单次旁路），12/12 M3 离屏 PASS 且实机稳定运行 34 分钟 0 panic（`upF=0.5 / 8.7 MB`、`rt-surf-stat` 命中率 `99.6%`、`drop=0 fail=0`）。
   - `m3-fix46`（2 步 `PIPE_CONTROL` + `Scheduled` 延后）离线 12/12 PASS 但重启 `WindowServer` 后冻结（`Retired/Kernel-2026-12-25-125113.panic`），系统插件与仓库源码均已回退至 `m3-fix45`。
-  - **M3 尚未正式完成（剩余 3 项硬指标）**：
-    1. 画面正确性：上半屏视觉暂留、访达左上角高光闪烁、锁屏回车背景加深（待 `noshmstage` 热关二分与单变量屏障排查）；「终端」与「系统信息」左侧栏文字缺失；鼠标指针切换破碎（内核 `XeGfxIntelFB 0.10.4` 缺源码）；
+  - **M3 最新进展（2026-12-25 午后，`m3-fix47` → `m3-fix49`）**：
+    - `m3-fix47` 单变量拆分 `PIPE_CONTROL`（Flush + `DC`/`TileCache` → 单独 Invalidate），12/12 PASS 且运行稳定（排除 `m3-fix46` 冻结原因），但未解决 3 个画面 bug；
+    - **`m3-fix48` 找到并修复真凶**：移除 `NXRender.mm:335` 单 encoder 64-draw 静默丢弃（放宽至 `2048` 并加 `draw-gt64:` 日志，实机 1 分钟命中 `com.apple.coreanimation.assembly-encoder` 16+ 次），**默认配置下（`shm` 缓存开启 + `wsmark=1`）全部 3 个桌面画面 bug（上半屏视觉暂留、访达左上角高光闪烁、锁屏回车背景加深）彻底恢复**；
+    - `m3-fix49` 补齐 `NX_VERTEX_USHORT2`（`MTLVertexFormatUShort2`），放行 `!WeTypeSettings` 后 `0` 条 `NativeXe: error:`；`_shmSlowSids` 已扩至 128 槽。
+  - **M3 尚未正式完成（剩余硬指标）**：
+    1. 「终端」与「系统信息」左侧栏文字缺失；鼠标指针切换破碎（内核 `XeGfxIntelFB 0.10.4` 缺源码）；
     2. `m3_desktop` 正式验收用例；
     3. 连续 ≥ 1 小时无 panic / 无 WindowServer 崩溃稳定性验收。
-  详见 [findings.md](findings.md) §16–§19 与 [HANDOFF.md](../../HANDOFF.md)。
+  详见 [findings.md](findings.md) §16–§20 与 [HANDOFF.md](../../HANDOFF.md)。
 
 **风险**：Metal 的隐藏状态（`MTLDeviceSPI`、WindowServer 专用 SPI）；IOSurface 的 tiling/layout；
 崩溃循环会触发内核 panic（`org.nativexe.onscreenwatch` 现在只写 allow-list `-WindowServer`，不再 `kmutil unload`；

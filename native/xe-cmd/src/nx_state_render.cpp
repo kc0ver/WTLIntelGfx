@@ -204,6 +204,32 @@ int nx_pipe_control(nx_cmd_buf *c, bool cs_stall, bool hdc, bool rt, bool depth,
                     bool untyped, bool state_inv, bool const_inv, bool tex_inv,
                     bool inst_inv)
 {
+    const bool any_flush = hdc || rt || depth || untyped;
+    const bool any_inv = state_inv || const_inv || tex_inv || inst_inv;
+    if (any_flush && any_inv) {
+        /* Intel PRM / Mesa ANV: flush 是流水化的，invalidate 立刻在 Top-of-Pipe 生效；
+         * 两者放在同一条 PIPE_CONTROL 里会提前失效 texture/state cache。先发 CS stall +
+         * 写缓存 flush（含 Tile/DC），再单独发 invalidate。不改动 PostSync/DepthStall。 */
+        struct GFX125_PIPE_CONTROL fl = { GFX125_PIPE_CONTROL_header };
+        fl.CommandStreamerStallEnable = true;
+        fl.HDCPipelineFlushEnable = hdc;
+        fl.RenderTargetCacheFlushEnable = rt;
+        fl.DepthCacheFlushEnable = depth;
+        fl.UntypedDataPortCacheFlushEnable = untyped;
+        fl.DCFlushEnable = true;
+        fl.TileCacheFlushEnable = (rt || depth);
+        fl.PostSyncOperation = NoWrite;
+        int ret = nx_pack_emit(c, GFX125_PIPE_CONTROL_length, fl, GFX125_PIPE_CONTROL_pack);
+        if (ret) return ret;
+
+        struct GFX125_PIPE_CONTROL inv = { GFX125_PIPE_CONTROL_header };
+        inv.StateCacheInvalidationEnable = state_inv;
+        inv.ConstantCacheInvalidationEnable = const_inv;
+        inv.TextureCacheInvalidationEnable = tex_inv;
+        inv.InstructionCacheInvalidateEnable = inst_inv;
+        inv.PostSyncOperation = NoWrite;
+        return nx_pack_emit(c, GFX125_PIPE_CONTROL_length, inv, GFX125_PIPE_CONTROL_pack);
+    }
     struct GFX125_PIPE_CONTROL pc = { GFX125_PIPE_CONTROL_header };
     pc.CommandStreamerStallEnable = cs_stall;
     pc.HDCPipelineFlushEnable = hdc;
@@ -603,12 +629,13 @@ int nx_emit_vertex_elements(nx_cmd_buf *c, const nx_cmd_draw_3d *draw, uint32_t 
     struct GFX125_3DSTATE_VERTEX_ELEMENTS ve = { GFX125_3DSTATE_VERTEX_ELEMENTS_header };
     ve.DWordLength = 2 * elements - 1;
     GFX125_3DSTATE_VERTEX_ELEMENTS_pack(nullptr, ve_dw, &ve);
-    constexpr struct { enum isl_format format; unsigned size, components; } formats[] = {
-        { ISL_FORMAT_R32_FLOAT, 4, 1 },
-        { ISL_FORMAT_R32G32_FLOAT, 8, 2 },
-        { ISL_FORMAT_R32G32B32_FLOAT, 12, 3 },
-        { ISL_FORMAT_R32G32B32A32_FLOAT, 16, 4 },
-        { ISL_FORMAT_R8G8B8A8_UNORM, 4, 4 },
+    constexpr struct { enum isl_format format; unsigned size, components; bool is_int; } formats[] = {
+        { ISL_FORMAT_R32_FLOAT, 4, 1, false },
+        { ISL_FORMAT_R32G32_FLOAT, 8, 2, false },
+        { ISL_FORMAT_R32G32B32_FLOAT, 12, 3, false },
+        { ISL_FORMAT_R32G32B32A32_FLOAT, 16, 4, false },
+        { ISL_FORMAT_R8G8B8A8_UNORM, 4, 4, false },
+        { ISL_FORMAT_R16G16_UINT, 4, 2, true },
     };
     for (unsigned i = 0; i < elements; i++) {
         struct GFX125_VERTEX_ELEMENT_STATE elem{};
@@ -620,7 +647,7 @@ int nx_emit_vertex_elements(nx_cmd_buf *c, const nx_cmd_draw_3d *draw, uint32_t 
         elem.Component3Control = VFCOMP_STORE_0;
         if (i < count) {
             const nx_cmd_vertex_attribute &attr = draw->attributes[i];
-            if (attr.format < NX_VERTEX_FLOAT1 || attr.format > NX_VERTEX_UCHAR4_NORMALIZED)
+            if (attr.format < NX_VERTEX_FLOAT1 || attr.format > NX_VERTEX_USHORT2)
                 return -EINVAL;
             const auto &format = formats[attr.format - NX_VERTEX_FLOAT1];
             const uint64_t end = (uint64_t)attr.offset + format.size;
@@ -635,7 +662,8 @@ int nx_emit_vertex_elements(nx_cmd_buf *c, const nx_cmd_draw_3d *draw, uint32_t 
             elem.Component0Control = VFCOMP_STORE_SRC;
             elem.Component1Control = format.components >= 2 ? VFCOMP_STORE_SRC : VFCOMP_STORE_0;
             elem.Component2Control = format.components >= 3 ? VFCOMP_STORE_SRC : VFCOMP_STORE_0;
-            elem.Component3Control = format.components >= 4 ? VFCOMP_STORE_SRC : VFCOMP_STORE_1_FP;
+            elem.Component3Control = format.components >= 4 ? VFCOMP_STORE_SRC
+                                   : (format.is_int ? VFCOMP_STORE_1_INT : VFCOMP_STORE_1_FP);
         } else if (sgvs) {
             elem.VertexBufferIndex = 31;
             elem.SourceElementFormat = ISL_FORMAT_R32G32_UINT;

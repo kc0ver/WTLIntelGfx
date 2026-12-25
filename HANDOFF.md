@@ -1,7 +1,7 @@
-# HANDOFF — NativeXe M3 桌面加速（当前基线：`m3-fix45`）
+# HANDOFF — NativeXe M3 桌面加速（当前基线：`m3-fix51`）
 
-更新时间：2026-12-25 13:05（`m3-fix46` 冻结后已完整回退至 `m3-fix45` 并准备整理推送/关机）。工作区：`/Users/xiake/Desktop/nativexe`。
-接手前先读本文件，再读 `AGENTS.md`、`docs/native/findings.md`（尤其 §15–§19）、`docs/native/architecture.md`、`docs/native/milestones.md`、`docs/native/m3-handoff.md`。
+更新时间：2026-12-25 16:25（`m3-fix48` 彻底修复 3 个长期桌面画面 bug，`m3-fix49` 补齐 `NX_VERTEX_USHORT2`，`m3-fix50` 扩 `_shmSlowSids` 至 128 槽，`m3-fix51` 开启 `CA_FORCE_TRIPLE_BUFFERED_LATENCY` 并已装机验证）。工作区：`/Users/xiake/Desktop/nativexe`。
+接手前先读本文件，再读 `AGENTS.md`、`docs/native/findings.md`（尤其 §15–§20）、`docs/native/architecture.md`、`docs/native/milestones.md`、`docs/native/m3-handoff.md`。
 
 ## 1. 当前目标与硬约束
 
@@ -35,17 +35,17 @@
 - **`m3-fix44` / `m3-fix45`**：`m3-fix44` 增量 dirty-rect `copyPs` 虽将 `wait-top` 降 20%，但无法消除残影/闪烁；`m3-fix45` 回退多级 mip GPU `copyPs` 与局部 dirty-rect `copyPs`，将 `wantShmStage` 上限放宽至 `< 24 MiB` 并改为 `recopy >= 4 ms` 1 次即旁路（12/12 M3 离屏 PASS，34 min 真机稳定）。
 - **`m3-fix46`（已完整回退）**：2 步 `PIPE_CONTROL`（`WriteImmediateData` 写 `state_bo + 0x1A00` + `DepthStallEnable`）+ `Scheduled` 延后至提交后 + `_shmSlowSids[64]`，离线 12/12 PASS 但重启 `WindowServer[29128]` 约 12s 后冻结（`Retired/Kernel-2026-12-25-125113.panic`，`mp_kdp_enter()` NMI pending cpus 0 1）。已回退系统插件与仓库源码。
 
-## 4. 关键未决问题（下次恢复优先排查）
+## 4. 关键已解决与未决问题
 
-1. **三个桌面画面 bug（在 `m3-fix45` 上仍存在，优先做热关二分）**：
-   - 上半屏视觉暂留（水平截断残影）；
-   - 访达左上角 Liquid Glass 高光闪烁；
-   - 锁屏回车瞬间右上角与时间背景加深。
-   - **下次第一步**：干净开机后武装 GPU（`starts=1`），先用 **`/Library/XeGfx/noshmstage`** 热关 `shm` 缓存（1 秒生效，无需重启 WS）二分排查；再在干净重启下**单变量**验证 2 步 `PIPE_CONTROL`（使用独立 4 KB scratch BO，不碰 `state_bo` 可写位、不改 `Scheduled` 时机）。
-2. **「终端」正文与「系统信息」左侧栏文字缺失**（已排除 `A8Unorm` 格式不支持、自定义 `swizzle`、`replaceRegion` 丢弃）。
-3. **M3 正式闭环门槛**：`m3_desktop` 验收用例与连续 ≥ 1 小时无 panic / 无 WS 崩溃稳定性跑测；`backend/xnu-i915` `d->next_va` 仍为只增不回收。
-4. **内核边界问题（缺源码，暂缓）**：鼠标指针切换破碎（`XeGfxIntelFB 0.10.4` 单缓冲光标）；`pmap_recycle_page` / `mp_kdp_enter` 重启竞态。
-5. **M4 性能优化方向**：`_shmSlowSids` 扩容至 64（Electron 轮转 > 25 个 `17.4 MB` surface）；拆开 `_snapshotCache` 按 `(fmt, w, h, levels, tiled)` 缓存，解决 linear swapchain 与 Tile4 离屏层互相踢出导致 ~4 次全屏 `copyPs`（15.4–30.7 Mpix）。
+- **已彻底解决（`m3-fix48`，默认开启 `shm` 缓存 + `wsmark=1` 验证通过）**：
+  - 上半屏视觉暂留（锯齿阶梯残影）、访达左上角 Liquid Glass 高光闪烁、锁屏回车背景加深。
+  - **真凶**：`NXRender.mm:335` 单 encoder 64-draw 硬上限静默丢弃（`draw-gt64:` 实测 1 分钟命中 `com.apple.coreanimation.assembly-encoder` 16+ 次）。
+- **未决问题**：
+  1. **「终端」正文与「系统信息」左侧栏文字缺失**（已排除 `A8Unorm` 格式不支持、自定义 `swizzle`、`replaceRegion` 丢弃）。
+  2. **M3 正式闭环门槛**：`m3_desktop` 验收用例与连续 ≥ 1 小时无 panic / 无 WS 崩溃稳定性跑测；`backend/xnu-i915` `d->next_va` 仍为只增不回收。
+  3. **内核边界问题（缺源码，暂缓）**：鼠标指针切换破碎（`XeGfxIntelFB 0.10.4` 单缓冲光标）；`pmap_recycle_page` / `Metadata` zone page fault（`Kernel-2026-12-25-154645.panic` 发生于 `noshmstage=1` 期）。
+  4. **M4 性能优化方向**：`_shmSlowSids` 已在 `m3-fix50` 扩至 128；独立验证 `CA_FORCE_TRIPLE_BUFFERED_LATENCY`（`idx=191`）；基于 RT 绑定脏区的增量 `copyPs`；`std::map` 双向合并 VA 分配器；独立 `sync_bo`（`WriteImmediateData`）+ 带 `seqno` 保护的通用 BO 池；带完整 cache key 的原子磁盘着色器缓存。
+  5. **已知纠正**：`Private` 离屏颜色 RT 默认开 Tile4 已实现（`NXTexture.mm` `s_tile4=true`）；`_snapshotCache` 键无 `tiled` 且 `levels==1` 统一建为 Tile4，并非 linear/Tile4 互相踢出。
 
 ## 5. 工作区说明
 

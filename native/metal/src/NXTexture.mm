@@ -343,7 +343,7 @@ static bool nx_shm_sid_bypassed(NXDevice *dev, uint32_t sid)
 {
     bool bypassed = false;
     os_unfair_lock_lock(&dev->_shmSurfCacheLock);
-    for (int k = 0; k < 16; k++) {
+    for (int k = 0; k < 128; k++) {
         if (dev->_shmSlowSids[k] == sid && dev->_shmSlowStrikes[k] >= 2) {
             dev->_shmBypassHits++;
             bypassed = true;
@@ -364,11 +364,11 @@ static void nx_shm_note_copy_time(NXDevice *dev, uint32_t sid, uint32_t w, uint3
     bool tripped = false;
     os_unfair_lock_lock(&dev->_shmSurfCacheLock);
     int idx = -1;
-    for (int k = 0; k < 16; k++) {
+    for (int k = 0; k < 128; k++) {
         if (dev->_shmSlowSids[k] == sid) { idx = k; break; }
     }
     if (idx < 0) {
-        idx = (int)(dev->_shmSlowNext++ & 15u);
+        idx = (int)(dev->_shmSlowNext++ & 127u);
         dev->_shmSlowSids[idx] = sid;
         dev->_shmSlowStrikes[idx] = 0;
     }

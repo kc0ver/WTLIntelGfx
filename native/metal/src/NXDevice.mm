@@ -956,6 +956,7 @@ static bool nx_blend_attachment(MTLRenderPipelineColorAttachmentDescriptor *ca, 
             MTLVertexAttributeDescriptor *attr = vertex.attributes[loc];
             nx_cmd_vertex_format format;
             NSUInteger size;
+            NSUInteger align = sizeof(float);
             if (attr.format >= MTLVertexFormatFloat && attr.format <= MTLVertexFormatFloat4) {
                 const NSUInteger components = attr.format - MTLVertexFormatFloat + 1;
                 format = (nx_cmd_vertex_format)(NX_VERTEX_FLOAT1 + components - 1);
@@ -963,13 +964,17 @@ static bool nx_blend_attachment(MTLRenderPipelineColorAttachmentDescriptor *ca, 
             } else if (attr.format == MTLVertexFormatUChar4Normalized) {
                 format = NX_VERTEX_UCHAR4_NORMALIZED;
                 size = 4;
+            } else if (attr.format == MTLVertexFormatUShort2) {
+                format = NX_VERTEX_USHORT2;
+                size = 4;
+                align = 2;
             } else {
                 return nx_fail(err, [NSString stringWithFormat:
                     @"NativeXe: unsupported vertex format %lu at attribute %u",
                     (unsigned long)attr.format, loc]);
             }
             if (attr.bufferIndex != bufferIndex || attr.offset > 2047 ||
-                attr.offset % sizeof(float) != 0 || attr.offset + size > layout.stride)
+                attr.offset % align != 0 || attr.offset + size > layout.stride)
                 return nx_fail(err, @"NativeXe: unsupported vertex attribute layout or format");
             ps->_vertexAttributes[loc] = { (uint32_t)attr.offset, format };
         }

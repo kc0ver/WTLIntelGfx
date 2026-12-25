@@ -332,10 +332,26 @@ nx_cmd_sampler nx_cmd_sampler_from_mtl(NXSamplerState *s)
 - (nx_mtl_draw *)nx_addDraw:(MTLPrimitiveType)primitiveType
                       count:(NSUInteger)vertexCount instances:(NSUInteger)instanceCount
 {
-    if (_ended || _numDraws >= 64 || vertexCount == 0 || instanceCount == 0)
+    if (_ended || vertexCount == 0 || instanceCount == 0)
         return nullptr;
+    if (_numDraws >= 2048) {
+        static unsigned s_drop = 0;
+        if (s_drop < 16) {
+            s_drop++;
+            nx_oslog_msg("draw-drop: encoder exceeded 2048 draws (dropped #%u)", s_drop);
+        }
+        return nullptr;
+    }
+    if (_numDraws == 64) {
+        static uint64_t s_gt64 = 0;
+        s_gt64++;
+        if (s_gt64 <= 16 || (s_gt64 % 100) == 0) {
+            nx_oslog_msg("draw-gt64: encoder reached >64 draws (count=%llu label=%s)",
+                         (unsigned long long)s_gt64, _label.UTF8String ?: "?");
+        }
+    }
     if (_numDraws == _drawsCap) {
-        const unsigned newCap = _drawsCap ? std::min(_drawsCap * 2u, 64u) : 4u;
+        const unsigned newCap = _drawsCap ? std::min(_drawsCap * 2u, 2048u) : 16u;
         auto *buf = static_cast<nx_mtl_draw *>(malloc((size_t)newCap * sizeof(nx_mtl_draw)));
         if (!buf)
             return nullptr;
@@ -1070,7 +1086,20 @@ int nx_render_batch_flush(nx_render_batch *b, NSError **err)
         uint8_t clear_stencil;
         BOOL barrier_before;
     };
-    Job jobs[65];
+    Job stackJobs[65];
+    struct HeapJobsGuard {
+        Job *ptr = nullptr;
+        ~HeapJobsGuard() { free(ptr); }
+    } heapJobsGuard;
+    Job *jobs = stackJobs;
+    if (_numDraws > 64) {
+        heapJobsGuard.ptr = static_cast<Job *>(calloc((size_t)_numDraws + 1u, sizeof(Job)));
+        if (!heapJobsGuard.ptr) {
+            nx_fail(err, @"NativeXe: out of memory for render jobs");
+            return -ENOMEM;
+        }
+        jobs = heapJobsGuard.ptr;
+    }
     unsigned njobs = 0;
     NXTexture *targetSnapshot = nil;
 

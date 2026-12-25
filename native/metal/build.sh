@@ -39,7 +39,7 @@ MESA_INC="-I$MS/include -I$MS/src -I$MS/src/compiler -I$MS/src/compiler/nir -I$M
   -I$MB/src/intel/genxml"
 
 OBJS=""
-for f in NXDevice NXCommandQueue NXCommandBuffer NXTexture NXRender NXBlit NXProtocolStub; do
+for f in NXDevice NXCommandQueue NXCommandBuffer NXTexture NXRender NXBlit NXProtocolStub NXCaPacing; do
   $CXX $OBJC $NX_INC -c "$R/native/metal/src/$f.mm" -o "$O/obj/$f.o"
   OBJS="$OBJS $O/obj/$f.o"
 done
