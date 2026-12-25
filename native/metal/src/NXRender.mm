@@ -1437,16 +1437,32 @@ int nx_render_batch_flush(nx_render_batch *b, NSError **err)
     }
     const uint8_t color_up_kind = _colorTexture->_surface
         ? (_colorTexture->_surfaceBO ? (_colorTexture->_surfaceBO->_isShmem ? 0u : 2u) : 1u) : 0u;
+    if (_colorTexture->_buffer && _colorTexture->_buffer->_hostPtr)
+        [_colorTexture->_buffer nx_syncFromHost:"rt"];
     add_batch_bo(_colorTexture->_bo, true, false, color_sid, color_up_kind);
+
+    auto dirty_copy_enabled = []() -> bool {
+        static uint64_t s_last = 0;
+        static bool s_on = true;
+        const uint64_t now = clock_gettime_nsec_np(CLOCK_UPTIME_RAW);
+        if (now - s_last > 1000000000ull) {
+            s_last = now;
+            s_on = (access("/Library/XeGfx/nodirtycopy", F_OK) != 0);
+        }
+        return s_on;
+    };
+    const bool useDirtyCopy = dirty_copy_enabled();
+    bool snapValid = false;
+    bool dirtyEmpty = true;
+    uint32_t dirtyX0 = 0, dirtyY0 = 0, dirtyX1 = 0, dirtyY1 = 0;
 
     for (unsigned j = 0; j < njobs && ret == 0; j++) {
         const Job &job = jobs[j];
         if (job.reads_target) {
             const NSUInteger mipLevels = _colorTexture.mipmapLevelCount;
-            /* 仅单级 RT 走 GPU 内批整幅 copyPs；多级 mip 保持 CPU 精确拷贝（m3-fix43 证实
-             * 多级 mip GPU copyPs 会引起访达 Liquid Glass 高光闪烁与锁屏背景加深，且常规
-             * 桌面 r[3]=0 几乎不触发）。同时关闭 m3-fix44 的局部 dirty scissor 增量拷贝以
-             * 排除上半屏视觉暂留回归。 */
+            /* 仅单级 RT 走 GPU 内批 copyPs；多级 mip 保持 CPU 精确拷贝。
+             * 回归增量 dirty-rect copyPs（m3-fix48 已证明旧残影/闪烁/加深源于 64-draw 静默截断，
+             * 非 dirty-rect）；可通过 /Library/XeGfx/nodirtycopy 1 秒热关退回全屏拷贝。 */
             const bool canGpuCopy = targetSnapshot &&
                 mipLevels == 1 &&
                 targetSnapshot.mipmapLevelCount == 1 &&
@@ -1454,83 +1470,108 @@ int nx_render_batch_flush(nx_render_batch *b, NSError **err)
                 colorFmt != MTLPixelFormatRG16Uint;
             NXRenderPipelineState *copyPs = canGpuCopy ? [dev nx_copyPipelineWithError:NULL] : nil;
             if (copyPs) {
-                /* GPU 内批拷贝 _colorTexture -> targetSnapshot，避免 mid-pass flush + CPU memcpy。 */
-                size_t extra = 0;
-                nx_bo *copy_bos[4] = { _colorTexture->_bo, targetSnapshot->_bo, copyPs->_vs_bo, copyPs->_fs_bo };
-                for (int k = 0; k < 4; k++) {
-                    if (std::find(batch->bos, batch->bos + batch->n_bos, copy_bos[k]) == batch->bos + batch->n_bos)
-                        extra++;
+                if (useDirtyCopy && snapValid && dirtyEmpty) {
+                    batch->copy_skips++;
+                } else {
+                    const bool doScissor = useDirtyCopy && snapValid && !dirtyEmpty;
+                    uint32_t sx = 0, sy = 0, sw = rt.width, sh = rt.height;
+                    if (doScissor) {
+                        sx = dirtyX0 > 2u ? (dirtyX0 - 2u) : 0u;
+                        sy = dirtyY0 > 2u ? (dirtyY0 - 2u) : 0u;
+                        const uint32_t ex = std::min<uint32_t>(rt.width, dirtyX1 + 2u);
+                        const uint32_t ey = std::min<uint32_t>(rt.height, dirtyY1 + 2u);
+                        sw = ex > sx ? (ex - sx) : 0u;
+                        sh = ey > sy ? (ey - sy) : 0u;
+                    }
+                    if (!doScissor || (sw > 0 && sh > 0)) {
+                        /* GPU 内批拷贝 _colorTexture -> targetSnapshot，避免 mid-pass flush + CPU memcpy。 */
+                        size_t extra = 0;
+                        nx_bo *copy_bos[4] = { _colorTexture->_bo, targetSnapshot->_bo, copyPs->_vs_bo, copyPs->_fs_bo };
+                        for (int k = 0; k < 4; k++) {
+                            if (std::find(batch->bos, batch->bos + batch->n_bos, copy_bos[k]) == batch->bos + batch->n_bos)
+                                extra++;
+                        }
+                        if (batch->pending &&
+                            (batch->slice >= NX_RENDER_STATE_SLICES ||
+                             batch->n_bos + extra >= NX_RENDER_BATCH_MAX_BOS - 1)) {
+                            ret = flush_batch(batch->slice >= NX_RENDER_STATE_SLICES ? 2u : 1u);
+                            if (ret != 0)
+                                break;
+                        }
+                        add_batch_bo(_colorTexture->_bo, true, false, color_sid, color_up_kind);
+                        add_batch_bo(targetSnapshot->_bo, true);
+                        add_batch_bo(copyPs->_vs_bo, false);
+                        add_batch_bo(copyPs->_fs_bo, false);
+                        uint32_t copyFmt = rt.format;
+                        if (copyFmt == NX_CMD_FMT_BGRA8_SRGB) copyFmt = NX_CMD_RT_BGRA8;
+                        else if (copyFmt == NX_CMD_FMT_RGBA8_SRGB) copyFmt = NX_CMD_RT_RGBA8;
+                        const uint64_t cvs = nx_bo_gpu_addr(copyPs->_vs_bo);
+                        const uint64_t cps_a = nx_bo_gpu_addr(copyPs->_fs_bo);
+                        ensure_instr_range(j, cvs, copyPs->_vs_bin.size, cps_a, copyPs->_fs_bin.size);
+                        const uint32_t copy_vs_urb = copyPs->_vs_bin.vs.urb_entry_size ? copyPs->_vs_bin.vs.urb_entry_size : 1u;
+                        const uint32_t sliceOff = (uint32_t)batch->slice * NX_CMD_RENDER_SLICE_STRIDE;
+                        nx_cmd_state_mem cstate = {
+                            state_base_map + sliceOff,
+                            state_base_addr + sliceOff,
+                            pci_device, urb_size_kb,
+                            state_base_addr, kPoolSize, sliceOff,
+                            batch->instr_base, batch->instr_pages
+                        };
+                        nx_cmd_draw_3d cd = {};
+                        cd.state = &cstate;
+                        cd.rt.addr = nx_bo_gpu_addr(targetSnapshot->_bo);
+                        cd.rt.width = rt.width;
+                        cd.rt.height = rt.height;
+                        cd.rt.pitch = (uint32_t)targetSnapshot->_bytesPerRow;
+                        cd.rt.format = copyFmt;
+                        cd.rt.levels = 1;
+                        cd.rt.tiled = targetSnapshot->_tiled ? 1u : 0u;
+                        nx_cmd_render_target &st = cd.sampled_textures[0];
+                        st = rt;
+                        st.format = copyFmt;
+                        st.levels = 1;
+                        cd.width = rt.width;
+                        cd.height = rt.height;
+                        if (doScissor) {
+                            cd.have_scissor = 1;
+                            cd.scissor_x = sx;
+                            cd.scissor_y = sy;
+                            cd.scissor_width = sw;
+                            cd.scissor_height = sh;
+                        }
+                        cd.pipe.vs_addr = cvs;
+                        cd.pipe.vs_size = copyPs->_vs_bin.size;
+                        cd.pipe.vs = copyPs->_vs_bin.vs;
+                        cd.pipe.ps_addr = cps_a;
+                        cd.pipe.ps_size = copyPs->_fs_bin.size;
+                        cd.pipe.ps = copyPs->_fs_bin.ps;
+                        cd.vertex_count = 3;
+                        cd.instance_count = 1;
+                        cd.flip_y = 1;
+                        const bool copy_skip_urb = batch->urb_valid && batch->last_vs_urb_size == copy_vs_urb;
+                        cd.batch_flags = NX_CMD_DRAW_NO_FABRIC_FLUSH |
+                            (batch->pending ? NX_CMD_DRAW_NO_PIPELINE_SELECT : 0u) |
+                            (batch->sba_valid ? NX_CMD_DRAW_SKIP_SBA_BTPA : 0u) |
+                            (copy_skip_urb ? NX_CMD_DRAW_SKIP_URB_ALLOC : 0u);
+                        cd.texture_bti[0] = copyPs->_fs_bin.texture_bti[0];
+                        ret = nx_cmd_render_draw(cb, &cd);
+                        if (ret != 0) {
+                            nx_fail(err, [NSString stringWithFormat:@"NativeXe: snapshot GPU copy emit failed (%d)", ret]);
+                            break;
+                        }
+                        const uint32_t ckpix = (uint32_t)(((uint64_t)sw * (uint64_t)sh + 512ull) >> 10);
+                        if (cd.rt.tiled) batch->tile_kpix += ckpix; else batch->lin_kpix += ckpix;
+                        batch->copy_draws++;
+                        batch->copy_kpix += ckpix;
+                        batch->last_vs_urb_size = copy_vs_urb;
+                        batch->urb_valid = true;
+                        batch->sba_valid = true;
+                        batch->pending++;
+                        batch->slice++;
+                    }
+                    snapValid = true;
+                    dirtyEmpty = true;
                 }
-                if (batch->pending &&
-                    (batch->slice >= NX_RENDER_STATE_SLICES ||
-                     batch->n_bos + extra >= NX_RENDER_BATCH_MAX_BOS - 1)) {
-                    ret = flush_batch(batch->slice >= NX_RENDER_STATE_SLICES ? 2u : 1u);
-                    if (ret != 0)
-                        break;
-                }
-                add_batch_bo(_colorTexture->_bo, true, false, color_sid, color_up_kind);
-                add_batch_bo(targetSnapshot->_bo, true);
-                add_batch_bo(copyPs->_vs_bo, false);
-                add_batch_bo(copyPs->_fs_bo, false);
-                uint32_t copyFmt = rt.format;
-                if (copyFmt == NX_CMD_FMT_BGRA8_SRGB) copyFmt = NX_CMD_RT_BGRA8;
-                else if (copyFmt == NX_CMD_FMT_RGBA8_SRGB) copyFmt = NX_CMD_RT_RGBA8;
-                const uint64_t cvs = nx_bo_gpu_addr(copyPs->_vs_bo);
-                const uint64_t cps_a = nx_bo_gpu_addr(copyPs->_fs_bo);
-                ensure_instr_range(j, cvs, copyPs->_vs_bin.size, cps_a, copyPs->_fs_bin.size);
-                const uint32_t copy_vs_urb = copyPs->_vs_bin.vs.urb_entry_size ? copyPs->_vs_bin.vs.urb_entry_size : 1u;
-                const uint32_t sliceOff = (uint32_t)batch->slice * NX_CMD_RENDER_SLICE_STRIDE;
-                nx_cmd_state_mem cstate = {
-                    state_base_map + sliceOff,
-                    state_base_addr + sliceOff,
-                    pci_device, urb_size_kb,
-                    state_base_addr, kPoolSize, sliceOff,
-                    batch->instr_base, batch->instr_pages
-                };
-                nx_cmd_draw_3d cd = {};
-                cd.state = &cstate;
-                cd.rt.addr = nx_bo_gpu_addr(targetSnapshot->_bo);
-                cd.rt.width = rt.width;
-                cd.rt.height = rt.height;
-                cd.rt.pitch = (uint32_t)targetSnapshot->_bytesPerRow;
-                cd.rt.format = copyFmt;
-                cd.rt.levels = 1;
-                cd.rt.tiled = targetSnapshot->_tiled ? 1u : 0u;
-                nx_cmd_render_target &st = cd.sampled_textures[0];
-                st = rt;
-                st.format = copyFmt;
-                st.levels = 1;
-                cd.width = rt.width;
-                cd.height = rt.height;
-                cd.pipe.vs_addr = cvs;
-                cd.pipe.vs_size = copyPs->_vs_bin.size;
-                cd.pipe.vs = copyPs->_vs_bin.vs;
-                cd.pipe.ps_addr = cps_a;
-                cd.pipe.ps_size = copyPs->_fs_bin.size;
-                cd.pipe.ps = copyPs->_fs_bin.ps;
-                cd.vertex_count = 3;
-                cd.instance_count = 1;
-                cd.flip_y = 1;
-                const bool copy_skip_urb = batch->urb_valid && batch->last_vs_urb_size == copy_vs_urb;
-                cd.batch_flags = NX_CMD_DRAW_NO_FABRIC_FLUSH |
-                    (batch->pending ? NX_CMD_DRAW_NO_PIPELINE_SELECT : 0u) |
-                    (batch->sba_valid ? NX_CMD_DRAW_SKIP_SBA_BTPA : 0u) |
-                    (copy_skip_urb ? NX_CMD_DRAW_SKIP_URB_ALLOC : 0u);
-                cd.texture_bti[0] = copyPs->_fs_bin.texture_bti[0];
-                ret = nx_cmd_render_draw(cb, &cd);
-                if (ret != 0) {
-                    nx_fail(err, [NSString stringWithFormat:@"NativeXe: snapshot GPU copy emit failed (%d)", ret]);
-                    break;
-                }
-                const uint32_t ckpix = (uint32_t)(((uint64_t)cd.width * (uint64_t)cd.height + 512ull) >> 10);
-                if (cd.rt.tiled) batch->tile_kpix += ckpix; else batch->lin_kpix += ckpix;
-                batch->copy_draws++;
-                batch->copy_kpix += ckpix;
-                batch->last_vs_urb_size = copy_vs_urb;
-                batch->urb_valid = true;
-                batch->sba_valid = true;
-                batch->pending++;
-                batch->slice++;
             } else {
                 static uint64_t s_snap_seen[8];
                 static unsigned s_snap_n = 0;
@@ -1603,6 +1644,8 @@ int nx_render_batch_flush(nx_render_batch *b, NSError **err)
                         memcpy(dst + y * targetSnapshot->_bytesPerRow,
                                src + y * rt.pitch, rowBytes);
                 }
+                snapValid = true;
+                dirtyEmpty = true;
             }
         }
         if (batch->pending && (batch->slice >= NX_RENDER_STATE_SLICES || batch->n_bos >= NX_RENDER_BATCH_MAX_BOS - 6)) {
@@ -1743,6 +1786,8 @@ int nx_render_batch_flush(nx_render_batch *b, NSError **err)
                 nx_add_render_bo(job_bos, &job_nbos, stencilBo);
         }
         if (job.vertex_buffer) {
+            if (job.vertex_buffer->_hostPtr)
+                [job.vertex_buffer nx_syncFromHost:"vb"];
             d.vertex_buffer = {nx_bo_gpu_addr(job.vertex_buffer->_bo) + job.vertex_offset,
                                (uint32_t)(job.vertex_buffer->_length - job.vertex_offset),
                                job.ps->_vertexStride};
@@ -1756,6 +1801,8 @@ int nx_render_batch_flush(nx_render_batch *b, NSError **err)
                 if (!bti)
                     continue;
                 NXTexture *tex = job.textures[slot];
+                if (tex->_buffer && tex->_buffer->_hostPtr)
+                    [tex->_buffer nx_syncFromHost:"tex"];
                 nx_cmd_render_target &st = d.sampled_textures[slot];
                 st.addr = nx_bo_gpu_addr(tex->_bo);
                 st.width = (uint32_t)tex->_width;
@@ -1793,12 +1840,20 @@ int nx_render_batch_flush(nx_render_batch *b, NSError **err)
             d.base_instance = (uint32_t)job.draw->baseInstance;
             if (job.draw->indexed) {
                 const nx_mtl_draw &draw = *job.draw;
+                if (draw.indexBuffer && draw.indexBuffer->_hostPtr)
+                    [draw.indexBuffer nx_syncFromHost:"ib"];
                 nx_bo *indices = draw.indexBuffer->_bo;
                 d.indices = {nx_bo_gpu_addr(indices) + draw.indexOffset,
                              (uint32_t)(draw.vertexCount * draw.indexSize),
                              (uint32_t)draw.indexSize,
                              (int32_t)draw.baseVertex};
                 nx_add_render_bo(job_bos, &job_nbos, indices);
+            }
+            for (unsigned s = 0; s < NX_MAX_RENDER_BUFFERS; s++) {
+                if (job.draw->vertexBuffers[s].buffer && job.draw->vertexBuffers[s].buffer->_hostPtr)
+                    [job.draw->vertexBuffers[s].buffer nx_syncFromHost:"vcb"];
+                if (job.draw->fragmentBuffers[s].buffer && job.draw->fragmentBuffers[s].buffer->_hostPtr)
+                    [job.draw->fragmentBuffers[s].buffer nx_syncFromHost:"fcb"];
             }
             nx_bind_render_constants(job.ps->_vs_bin, job.draw->vertexBuffers, d.vs_constants,
                                      job_bos, &job_nbos);
@@ -1877,11 +1932,80 @@ int nx_render_batch_flush(nx_render_batch *b, NSError **err)
             }
             const uint32_t rw = rx1 > rx0 ? (rx1 - rx0) : 0u;
             const uint32_t rh = ry1 > ry0 ? (ry1 - ry0) : 0u;
+            if (rw > 0 && rh > 0) {
+                if (dirtyEmpty) {
+                    dirtyX0 = rx0; dirtyY0 = ry0; dirtyX1 = rx1; dirtyY1 = ry1;
+                    dirtyEmpty = false;
+                } else {
+                    if (rx0 < dirtyX0) dirtyX0 = rx0;
+                    if (ry0 < dirtyY0) dirtyY0 = ry0;
+                    if (rx1 > dirtyX1) dirtyX1 = rx1;
+                    if (ry1 > dirtyY1) dirtyY1 = ry1;
+                }
+            }
             const uint32_t dkpix = (uint32_t)(((uint64_t)rw * (uint64_t)rh + 512ull) >> 10);
             if (rt.tiled) batch->tile_kpix += dkpix; else batch->lin_kpix += dkpix;
             const char *pname = (job.ps->_fragmentFunction && job.ps->_fragmentFunction->_name)
                 ? job.ps->_fragmentFunction->_name.UTF8String
                 : (job.ps->_label ? job.ps->_label.UTF8String : "clear");
+            if (job.draw && pname) {
+                static os_unfair_lock s_ps_lock = OS_UNFAIR_LOCK_INIT;
+                static uint64_t s_ps_keys[192];
+                static unsigned s_ps_n = 0;
+                const char *spec = (job.ps->_fragmentFunction && job.ps->_fragmentFunction->_specializedName)
+                    ? job.ps->_fragmentFunction->_specializedName.UTF8String : "-";
+                int tslot = -1;
+                NSUInteger tfmt = MTLPixelFormatInvalid;
+                uint32_t tcnt = 0;
+                for (unsigned s = 0; s < NX_MAX_RENDER_TEXTURES; s++) {
+                    if (job.ps->_fs_bin.texture_bti[s] && job.textures[s]) {
+                        if (tslot < 0) {
+                            tslot = (int)s;
+                            tfmt = job.textures[s]->_pixelFormat;
+                        }
+                        tcnt++;
+                    }
+                }
+                uint64_t h = 14695981039346656037ull;
+                for (const unsigned char *p = (const unsigned char *)pname; *p; p++)
+                    h = (h ^ *p) * 1099511628211ull;
+                for (const unsigned char *p = (const unsigned char *)spec; *p; p++)
+                    h = (h ^ *p) * 1099511628211ull;
+                h ^= ((uint64_t)d.blend.enabled << 40) |
+                     ((uint64_t)d.blend.disable_mask << 32) |
+                     ((uint64_t)(d.blend.rgb_op & 7) << 28) |
+                     ((uint64_t)(d.blend.alpha_op & 7) << 24) |
+                     ((uint64_t)(d.blend.src_rgb & 15) << 20) |
+                     ((uint64_t)(d.blend.dst_rgb & 15) << 16) |
+                     ((uint64_t)(d.blend.src_alpha & 15) << 12) |
+                     ((uint64_t)(d.blend.dst_alpha & 15) << 8) |
+                     ((uint64_t)(tcnt & 15) << 4) |
+                     ((uint64_t)(job.reads_target ? 1u : 0u));
+                h = (h * 1099511628211ull) ^ (uint64_t)colorFmt;
+                h = (h * 1099511628211ull) ^ (uint64_t)tfmt;
+                bool logPs = false;
+                os_unfair_lock_lock(&s_ps_lock);
+                bool seen = false;
+                for (unsigned k = 0; k < s_ps_n; k++) {
+                    if (s_ps_keys[k] == h) { seen = true; break; }
+                }
+                if (!seen && s_ps_n < 192) {
+                    s_ps_keys[s_ps_n++] = h;
+                    logPs = true;
+                }
+                os_unfair_lock_unlock(&s_ps_lock);
+                if (logPs) {
+                    nx_oslog_msg("pipe-stat: ps=%s spec=%s bl=%u op=%u/%u rgb=%u,%u a=%u,%u mask=0x%x "
+                                 "cfmt=%lu rt_t=%d t%d=%lu tn=%u rd=%d",
+                                 pname, spec, (unsigned)d.blend.enabled,
+                                 (unsigned)d.blend.rgb_op, (unsigned)d.blend.alpha_op,
+                                 (unsigned)d.blend.src_rgb, (unsigned)d.blend.dst_rgb,
+                                 (unsigned)d.blend.src_alpha, (unsigned)d.blend.dst_alpha,
+                                 (unsigned)d.blend.disable_mask, (unsigned long)colorFmt,
+                                 (int)rt.tiled, tslot, (unsigned long)tfmt, tcnt,
+                                 (int)job.reads_target);
+                }
+            }
             if (pname) {
                 unsigned pi = batch->ps_n;
                 for (unsigned k = 0; k < batch->ps_n; k++) {

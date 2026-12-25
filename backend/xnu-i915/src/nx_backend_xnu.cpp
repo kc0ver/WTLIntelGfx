@@ -284,7 +284,7 @@ extern "C" void nx_bo_free(nx_device *d, nx_bo *bo)
     free(bo);
 }
 
-extern "C" void *nx_bo_map(nx_bo *bo)
+static void *nx_bo_map_flag(nx_bo *bo, uint64_t mmap_flag)
 {
     if (!bo || !bo->dev)
         return NULL;
@@ -297,7 +297,7 @@ extern "C" void *nx_bo_map(nx_bo *bo)
 
     drm_i915_gem_mmap_offset mo{};
     mo.handle = bo->handle;
-    mo.flags = I915_MMAP_OFFSET_WC;
+    mo.flags = mmap_flag;
     if (nx_xnu_ioctl(bo->dev->fd, DRM_IOCTL_I915_GEM_MMAP_OFFSET, &mo) != 0) {
         nx_dev_unlock(bo->dev);
         return NULL;
@@ -317,6 +317,16 @@ extern "C" void *nx_bo_map(nx_bo *bo)
     void *m = bo->map;
     nx_dev_unlock(bo->dev);
     return m;
+}
+
+extern "C" void *nx_bo_map(nx_bo *bo)
+{
+    return nx_bo_map_flag(bo, I915_MMAP_OFFSET_WC);
+}
+
+extern "C" void *nx_bo_map_wb(nx_bo *bo)
+{
+    return nx_bo_map_flag(bo, I915_MMAP_OFFSET_WB);
 }
 
 extern "C" uint64_t nx_bo_gpu_addr(const nx_bo *bo)

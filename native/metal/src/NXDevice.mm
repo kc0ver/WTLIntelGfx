@@ -446,11 +446,23 @@ static bool nx_process_allowed(const char *me)
                                   options:(MTLResourceOptions)options
                               deallocator:(void (^)(void *, NSUInteger))deallocator
 {
-    // M1 先拷贝一份（不共享调用方页）；deallocator 暂不调用。
-    // 不要用 GEM_USERPTR 直接 pin 调用方页：XNU i915 shim 的 userptr 释放路径会留下
-    // pmap 页引用，进程退出后页面被复用时触发 pmap_recycle_page panic。
-    (void)deallocator;
-    return [self newBufferWithBytes:pointer length:length options:options];
+    // 不要用 GEM_USERPTR 直接 pin 调用方页（XNU i915 shim 释放路径有 pmap_recycle_page /
+    // VM map copies zone panic 风险）。改为持有自有 GEM BO + 记录 _hostPtr/_hostDealloc，
+    // 每次提交前将调用方原内存的最新字节回灌到 _bo，并在 dealloc 时调用 _hostDealloc。
+    static unsigned s_nc_log = 0;
+    if (s_nc_log < 12) {
+        s_nc_log++;
+        nx_oslog_msg("nocopy-buf: len=%lu ptr=%p dealloc=%d opt=0x%lx",
+                     (unsigned long)length, pointer, deallocator != nil, (unsigned long)options);
+    }
+    NXBuffer *b = (NXBuffer *)[self newBufferWithBytes:pointer length:length options:options];
+    if (b && pointer && length > 0) {
+        b->_hostPtr = pointer;
+        b->_hostLen = length;
+        if (deallocator)
+            b->_hostDealloc = [deallocator copy];
+    }
+    return b;
 }
 
 - (id<MTLLibrary>)nx_newLibraryWithData:(NSData *)bytes error:(NSError **)err
@@ -1424,11 +1436,16 @@ static int nx_function_set_constants(NXFunction *fn, MTLFunctionConstantValues *
                  specialized.UTF8String ?: "-", cv != nil);
     if (![name isKindOfClass:[NSString class]] || !name.length)
         return nx_fail(err, @"NativeXe: function descriptor has no name");
+    id<MTLFunction> fn = nil;
     if (cv)
-        return [self newFunctionWithName:name constantValues:(MTLFunctionConstantValues *)cv error:err];
-    id<MTLFunction> fn = [self newFunctionWithName:name];
-    if (!fn)
-        return nx_fail(err, [NSString stringWithFormat:@"function not found: %@", name]);
+        fn = [self newFunctionWithName:name constantValues:(MTLFunctionConstantValues *)cv error:err];
+    else {
+        fn = [self newFunctionWithName:name];
+        if (!fn)
+            return nx_fail(err, [NSString stringWithFormat:@"function not found: %@", name]);
+    }
+    if (fn && [specialized isKindOfClass:[NSString class]] && specialized.length)
+        ((NXFunction *)fn)->_specializedName = [specialized copy];
     return fn;
 }
 

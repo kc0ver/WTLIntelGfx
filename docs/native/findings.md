@@ -529,7 +529,31 @@ id dev = [[NSClassFromString(@"NVMTLDevice") alloc] initWithAcceleratorPort:svc]
 6. **后续止血与 `m3-fix50` / `m3-fix51` 实测**：
    - `m3-fix50` 将 `_shmSlowSids` / `_shmSlowStrikes` 从 16 槽扩至 128 槽（`NXMetal.h` / `NXTexture.mm`），12/12 M3 离屏 PASS；
    - `m3-fix51` 新增 `native/metal/src/NXCaPacing.mm`（仅 `WindowServer` 生效），通过 `CASetDebugOption` 开启 `CA_FORCE_TRIPLE_BUFFERED_LATENCY`（`idx=191`，支持 `/Library/XeGfx/notriplebuf` 1 秒热关）并挂载 `CAWindowServerDisplay` 更新统计（不加 `dispatch_sync(_execQueue)`）。12/12 M3 离屏 PASS，实机 `WindowServer[9665]`（`starts=2`）日志确认 `idx=191 -> ON`、`drop=0 fail=0`、`0` 条 `NativeXe: error:`、`rt-surf-stat=98.5%`、`dt_us=16680`；用户确认流畅度**有一定改善**，且 3 个桌面画面 bug 均保持正常。
-   - **反汇编确认 `SkyLight` 的 `"Intel"` 检测**：`SLSGetCAMetalDevice()` 要求 `hw.optional.avx2_0 == 1`、`MTLCopyAllDevices().count == 1` 且 **`device.name` 包含 `"Intel"`**（绝不能删除 `"Intel"`）；`CompositorMetal::new_compositor` 用 `rangeOfString:@"Intel"` 置内部标志 `this+0xb0`（`@"NVIDIA"` → `this+0xb1`）。
-   - 待办：进一步追查 `this+0xb0` 分支、「终端」正文与「系统信息」左侧栏缺失文字、`m3_desktop` 与 ≥ 1 小时稳定性验收。
+   - **反汇编确认 `SkyLight` 的 `"Intel"` 检测**：`SLSGetCAMetalDevice()` 要求 `hw.optional.avx2_0 == 1`、`MTLCopyAllDevices().count == 1` 且 **`device.name` 包含 `"Intel"`**（绝不能删除 `"Intel"`）；`CompositorMetal::new_compositor` 用 `rangeOfString:@"Intel"` 置内部标志 `this+0xb0`（`@"NVIDIA"` → `this+0xb1`），仅在 `surface_is_detachable`、`MetalCompositeDetachedIOSurface`（`0xb0`）与 `MetalTiledBacking::PrepareForUse`（`0xb1`）三处使用。
+7. **`Kernel-2026-12-25-162905.panic` 根因与 `shm` 拷贝基线**：
+   - `Retired/Kernel-2026-12-25-162905.panic`（`WindowServer[9665]`，`m3-fix51`，约 10 分钟）：`zone_require failed: invalid zone index 966 (expected: VM map copies) @zalloc.c:1420`，调用栈为 `i915_gem_execbuffer2_ioctl -> eb_lookup_vmas -> i915_gem_object_userptr_submit_init -> i915_gem_userptr_get_pages -> linux_alloc_kmem -> xg_bsd_kmem_alloc_contig -> xg_vm_run_alloc -> xg_vm_x_alloc -> IOBufferMemoryDescriptor::inTaskWithPhysicalMask -> IOGeneralMemoryDescriptor::prepare -> wireVirtual -> mach_memory_entry_map_size -> vm_named_entry_to_vm_object`。
+   - 根因：`XeGfx 0.0.48` 每次 `GEM_USERPTR` 未缓存/失效页提交均经 `IOBufferMemoryDescriptor` 触发重型内核页表/内存区操作；`shm-bypass` 把 12+ 张 `2880×1580`（`17.4 MB`）客户端 `IOSurface` 旁路回 `GEM_USERPTR` 是直接诱因。
+   - **CPU RAM 基线实测**（Ultra 5 225H，`17.36 MiB`）：`memcpy` **`0.749 ms` (22.6 GB/s)**、`avx2_nt` `0.973 ms`、`sse2_nt` `1.022 ms`、`avx2_wb` `1.444 ms`、`rep_movsb` `2.092 ms`。
+   - **真机 `XeGfx 0.0.48` `WC` vs `WB` BO 实测（`arm-gpu.sh --no-ws`，`17.36 MiB` = `2880×1580×4`）**：
+     - **`XeGfx` 原生支持 `I915_MMAP_OFFSET_WB`（`flag=2`）**；**无 `clflush` GPU 读取一致性实测 PASS**（`MI_COPY_MEM_MEM` 读回 `WB + CPU store` 与 `WB + SSE2 NT` 均精确匹配）。
+     - **热态（已 fault）拷入吞吐**：`IOSurf -> WC` `sse2_nt` `1.301 ms`（13.0 GB/s）、`IOSurf -> WB` `sse2_nt` `1.332 ms`（12.7 GB/s）；`WC`/`WB` 读回（stride 64B）均为 `0.85–0.87 ms`（19.5–19.9 GB/s，说明两者在 XNU 实际读带宽接近）。
+     - **冷态（新建 BO 首次 `GEM_CREATE` + `NX_DRM_IOCTL_MMAP` + 首次写 fault）才是 `shm-stat` `9–41 ms` 真凶**：
+       - `WC sse2_nt`：`alloc=0.02–33.3 ms`、`map=112.2–203.2 ms`、`1st=11.3–26.9 ms`、`2nd=1.41–5.78 ms`；
+       - `WB sse2_nt`：`alloc=24.8–38.0 ms`、`map=52.1–71.4 ms`（**快 ~2×**）、`1st=10.9–12.5 ms`、`2nd=1.17–1.48 ms`（**稳定 12–14 GB/s**）。
+     - 连锁因果：`_shmFreeBOs` 仅 16 槽 / `64 MiB`（最多容纳 3 张 `17.4 MiB` BO），Electron 轮转大窗口时持续淘汰并冷建/冷映射 BO，导致 `1st` fault 达 `11–38 ms`，进而触发 `shm-bypass` 把大窗口踢回 `GEM_USERPTR`，最终撞上 `Kernel-2026-12-25-162905.panic`。
+   - **`m3-fix52` & `m3-fix53` 实机验证（`WindowServer[5830]`, `starts=1`, `iop_ok=4832`）**：
+     - 12/12 M3 离屏回归全 PASS (`TOTAL_FAIL=0`)；`0` 条 `NativeXe: error:`、`0` 条 `draw-drop:`、`wsmark: disabled`（`debug.nvaccel_surface_gpu_on=0`）。
+     - `newTiledTextureWithDescriptor:offset:bytesPerRow:` 不再走 catch-all stub，且 `0` 条 rejected/refused（零拷贝线性视图生效）。
+     - `m3-fix53`（`nx_bo_map_wb` + `_shmFreeBOs` 64 槽 / `384 MiB` + 仅 `reused` 计入 `shm-bypass`）：`shm` 生效期 `upF` 降至 **`0.0–0.2 MB`**、`exec` 降至 **`1.2–1.6 ms`**（`q=31–98 µs`）；但 Electron `2880×1580`/`2880×1690`（`17.4–18.6 MB`）真实客户端 `IOSurface` 即使在热态 `WB` BO 上且 `lock=4–7 µs`/`ul=3–7 µs`，拷贝本身仍耗 **`cp=7.1–15.5 ms`（尖峰 `54–59 ms`）**（远慢于自建 CPU `IOSurface` 的 `1.33 ms`），触发 `shm-bypass -> USERPTR` 后 `upF` 回到 `0.5 (8.7 MB)`、`exec` 回到 `3.2–4.2 ms`。
+     - 移除 64-draw 上限后重负载批达 `d=91–121`（触发 256 slice 切批 `r=160/0/40/0`），`cp=10.7–26.5`（`50–87 Mpix`）驱动 `wait=10.8–11.8 ms`、`enc=5.3–7.1 ms`。
+     - **文字缺失排查**：截图确认「系统信息」右侧正文正常、仅左侧栏缺字（蓝条和滚动条正常）；「终端」标题栏正常、透明客户区可见模糊后的背景但无文字。已通过 GPU 独立探针 `test_a8_blend` **排除** `A8Unorm` 采样（`0x80000000` 精确）与 `ONE,ONE`/`ONE,1-SA`/`0,SA`/`0,1-SA` 混合（6/6 精确），通过 `test_rg8_tile4_fb` **排除** `RG8Unorm` `t3` 采样（`0xff408000` 精确）；`Finder` 同样 `not allow-listed` 但左侧栏正常。
+   - **`m3-fix54` 实机验证（`WindowServer[9394]`, `starts=2`, `iop_ok=25018`, 12/12 M3 PASS）**：
+     - 回归**增量 dirty-rect `copyPs`**（带 `/Library/XeGfx/nodirtycopy` 1 秒热关）：同场景（`px=35.3M`）`copy_kpix` 从 **`15.4M → 7.4M`（-52%）**、`lin_kpix` 从 **`16.3M → 8.2M`（-50%）**、`cp` 从 `4.0 → 2.5`、`wait` 从 `6.4–7.6 ms → 5.0–5.8 ms`；轻负载（`d=17.6`）降至 `avg=2.15 ms / wait=0.92 ms / cp=0.6 (0.6M)`。未见残影/闪烁回归。
+     - `shm-bypass:` 确认 Electron `2880×1580` `IOSurface` **`bpr=11520`（exact `2880×4`）、`sa=0`、`da=0`**（完全 64B 对齐，排除对齐惩罚）。
+     - `pipe-stat:`（带 `spec=`）捕获打开「终端」/「系统信息」时的新增变体：`BsltXc`、`Tc33Xc_Isrc`、`Tc33Xc_IsrcCcl`、`TimgXcn_IsrcFbx`、`TmuaXcn_IsrcFbx_Isqr`、`TimgXc_IsrgN1Oc3mtc3nlnlnl`、`TmuaXc_IsrgN1Oc3mtc3nlnlnl_Isqr`、`TcimXc_Ialp`；并确认 `fixed_frag_lpf_cpf` 60 个函数常量全部为标量 `bool`/`uchar` 及 `uchar4`（59/60）、`uchar2`（61/62）。
+   - **`m3-fix55` 实机验证（`WindowServer[13660]`, `starts=3`, 12/12 M3 PASS）**：
+     - 修复 `-[NXDevice newBufferWithBytesNoCopy:length:options:deallocator:]` 仅做一次性拷贝且丢弃 `deallocator` 的真实 bug：在 `NXBuffer` 保存 `_hostPtr` / `_hostLen` / `_hostDealloc`，`-contents` 返回 `_hostPtr`，并在 `didModifyRange:` 与渲染前通过 `nx_syncFromHost:` 回灌变更字节（零 `GEM_USERPTR`）。
+     - **实机铁证**：上线即命中 `nocopy-resync(tex)` **16+ 次**（`8 KB–368 KB` 原地改写），`enc` 仅增 `+50–80 µs`（`216–301 → 317–367 µs`），`0` 条 `NativeXe: error:`。但「终端」客户区与「系统信息」左侧栏文字**仍未恢复**（保留该修复防过期纹理/泄漏）。
+   - 待办：进一步离线排查「终端」客户区与「系统信息」左侧栏缺失文字（需定位具体渲染层/变体，如 `CoreAnimation` 文本/vibrancy 通道或 `didModifyData` 等私有 SPI）；针对真实 Electron `IOSurface` 读取慢（`2.4 GB/s` vs 自建 `12.7 GB/s`）做 `shmmemcpy` / 读端缓存调查以减少 `shm-bypass -> GEM_USERPTR`；`m3_desktop` 与 ≥ 1 小时稳定性验收。
 
 

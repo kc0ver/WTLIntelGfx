@@ -151,9 +151,36 @@ void nx_ws_mark_ready(NXCommandBuffer *cb)
     if (_bo && _device && _device->_dev)
         nx_bo_free(_device->_dev, _bo);
     _bo = NULL;
+    if (_hostDealloc) {
+        void (^d)(void *, NSUInteger) = _hostDealloc;
+        _hostDealloc = nil;
+        void *p = _hostPtr;
+        NSUInteger l = _hostLen;
+        _hostPtr = NULL;
+        _hostLen = 0;
+        d(p, l);
+    }
 }
 
-- (void *)contents { return _bo ? nx_bo_map(_bo) : NULL; }
+- (void)nx_syncFromHost:(const char *)reason
+{
+    if (!_hostPtr || !_hostLen || !_bo)
+        return;
+    void *m = nx_bo_map(_bo);
+    if (!m)
+        return;
+    if (memcmp(m, _hostPtr, _hostLen) != 0) {
+        static unsigned s_rs = 0;
+        if (s_rs < 16) {
+            s_rs++;
+            nx_oslog_msg("nocopy-resync(%s): len=%lu ptr=%p",
+                         reason ?: "?", (unsigned long)_hostLen, _hostPtr);
+        }
+        memcpy(m, _hostPtr, _hostLen);
+    }
+}
+
+- (void *)contents { return _hostPtr ? _hostPtr : (_bo ? nx_bo_map(_bo) : NULL); }
 - (NSUInteger)length { return _length; }
 - (id<MTLDevice>)device { return _device; }
 - (NSString *)label { return _label; }
@@ -170,10 +197,72 @@ void nx_ws_mark_ready(NXCommandBuffer *cb)
 }
 - (NSUInteger)allocatedSize { return _bo ? nx_bo_size(_bo) : 0; }
 - (NSUInteger)heapOffset { return 0; }
-- (void)didModifyRange:(NSRange)range { (void)range; }
+- (void)didModifyRange:(NSRange)range
+{
+    (void)range;
+    if (_hostPtr)
+        [self nx_syncFromHost:"didModify"];
+}
 - (void)makeAliasable {}
 - (BOOL)isAliasable { return NO; }
 - (MTLPurgeableState)setPurgeableState:(MTLPurgeableState)state { (void)state; return MTLPurgeableStateNonVolatile; }
+- (id<MTLTexture>)newTiledTextureWithDescriptor:(MTLTextureDescriptor *)descriptor
+                                           offset:(NSUInteger)offset
+                                      bytesPerRow:(NSUInteger)bytesPerRow
+{
+    id<MTLTexture> t = [self newTextureWithDescriptor:descriptor offset:offset bytesPerRow:bytesPerRow];
+    if (t || !descriptor)
+        return t;
+    void *base = [self contents];
+    const NSUInteger bpp = nx_mtl_format_bpp(descriptor.pixelFormat);
+    NSUInteger rowBytes = 0, lastRow = 0, imageBytes = 0;
+    const bool boundsOk = base &&
+                          descriptor.textureType == MTLTextureType2D &&
+                          descriptor.width > 0 && descriptor.height > 0 &&
+                          bpp > 0 &&
+                          !__builtin_mul_overflow(descriptor.width, bpp, &rowBytes) &&
+                          bytesPerRow >= rowBytes &&
+                          !__builtin_mul_overflow(descriptor.height - 1, bytesPerRow, &lastRow) &&
+                          !__builtin_add_overflow(lastRow, rowBytes, &imageBytes) &&
+                          offset <= _length && imageBytes <= _length - offset;
+    if (!boundsOk) {
+        static unsigned s_reject = 0;
+        if (s_reject < 4) {
+            s_reject++;
+            nx_oslog_msg("newTiledTextureWithDescriptor: rejected (fmt=%lu %lux%lu bpr=%lu off=%lu len=%lu "
+                         "type=%lu mips=%lu usage=0x%lx) -> nil",
+                         (unsigned long)descriptor.pixelFormat,
+                         (unsigned long)descriptor.width, (unsigned long)descriptor.height,
+                         (unsigned long)bytesPerRow, (unsigned long)offset, (unsigned long)_length,
+                         (unsigned long)descriptor.textureType,
+                         (unsigned long)descriptor.mipmapLevelCount,
+                         (unsigned long)descriptor.usage);
+        }
+        return nil;
+    }
+    MTLTextureDescriptor *cd = [descriptor copy];
+    cd.storageMode = MTLStorageModeShared;
+    id<MTLTexture> copy = [[self device] newTextureWithDescriptor:cd];
+    if (copy) {
+        [copy replaceRegion:MTLRegionMake2D(0, 0, descriptor.width, descriptor.height)
+                mipmapLevel:0
+                  withBytes:(uint8_t *)base + offset
+                bytesPerRow:bytesPerRow];
+    }
+    static unsigned s_fb = 0;
+    if (s_fb < 4) {
+        s_fb++;
+        nx_oslog_msg("newTiledTextureWithDescriptor: linear view refused (fmt=%lu %lux%lu bpr=%lu off=%lu "
+                     "len=%lu mips=%lu usage=0x%lx) -> %s",
+                     (unsigned long)descriptor.pixelFormat,
+                     (unsigned long)descriptor.width, (unsigned long)descriptor.height,
+                     (unsigned long)bytesPerRow, (unsigned long)offset, (unsigned long)_length,
+                     (unsigned long)descriptor.mipmapLevelCount, (unsigned long)descriptor.usage,
+                     copy ? "copied shared texture" : "nil");
+    }
+    return copy;
+}
+
 - (id<MTLTexture>)newTextureWithDescriptor:(MTLTextureDescriptor *)descriptor offset:(NSUInteger)offset
                               bytesPerRow:(NSUInteger)bytesPerRow
 {

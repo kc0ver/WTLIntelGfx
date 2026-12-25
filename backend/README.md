@@ -10,7 +10,7 @@
 ## 接口约定（v1，同步）
 
 - `nx_device_open(node, err, errlen)`：`node` 为 `NULL` 时用 `/dev/dri/renderD128`。
-- `nx_bo_alloc(d, size, err, errlen)` / `nx_bo_free(d, bo)` / `nx_bo_map(bo)` / `nx_bo_gpu_addr(bo)` / `nx_bo_size(bo)`。
+- `nx_bo_alloc(d, size, err, errlen)` / `nx_bo_free(d, bo)` / `nx_bo_map(bo)` / `nx_bo_map_wb(bo)` / `nx_bo_gpu_addr(bo)` / `nx_bo_size(bo)`。
 - `nx_bo_import_host(d, addr, size, err, errlen)`（M2）：把调用进程一段**页对齐、页大小整数倍**的用户内存直接包成 BO
   （`I915_GEM_USERPTR`，`flags=0`；XNU shim 上 `I915_USERPTR_UNSYNCHRONIZED` 返回 `ENOTSUPP`）。
   典型用法是 IOSurface 的页：GPU 写入后 CPU / WindowServer 直接可见，释放时不会 munmap 调用方的页。

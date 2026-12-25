@@ -91,7 +91,7 @@ BOOL nx_mtl_format_renderable(MTLPixelFormat fmt);
     os_unfair_lock _shmSurfCacheLock;            /* WindowServer 只读 ShaderRead IOSurface 的 shmem staging 缓存（零 GEM_USERPTR） */
     NSMutableArray *_shmSurfCache;
     size_t _shmSurfCacheBytes;
-    nx_bo *_shmFreeBOs[16];
+    nx_bo *_shmFreeBOs[64];
     size_t _shmFreeCount;
     size_t _shmFreeBytes;
     uint64_t _shmHits;
@@ -136,7 +136,7 @@ BOOL nx_mtl_format_renderable(MTLPixelFormat fmt);
                                                      error:(NSError **)err;
 @end
 
-// Metal buffer：一块 GEM BO + WC CPU 映射。
+// Metal buffer：一块 GEM BO + WC CPU 映射（newBufferWithBytesNoCopy 另记 hostPtr 并按需回灌）。
 @interface NXBuffer : NSObject <MTLBuffer> {
 @public
     NXDevice *_device;
@@ -144,9 +144,13 @@ BOOL nx_mtl_format_renderable(MTLPixelFormat fmt);
     NSUInteger _length;
     MTLResourceOptions _options;
     NSString *_label;
+    void *_hostPtr;
+    NSUInteger _hostLen;
+    void (^_hostDealloc)(void *, NSUInteger);
 }
 - (instancetype)initWithDevice:(NXDevice *)dev length:(NSUInteger)length
                        options:(MTLResourceOptions)options;
+- (void)nx_syncFromHost:(const char *)reason;
 @end
 
 // .metallib 库：持有一个 nx_air_module（含字节副本）。
@@ -165,6 +169,7 @@ BOOL nx_mtl_format_renderable(MTLPixelFormat fmt);
     NXLibrary *_library;
     NSUInteger _index;
     NSString *_name;
+    NSString *_specializedName;
     MTLFunctionType _type;
     NSData *_funcConstants;       /* nx_air_func_constant[] */
     uint32_t _funcConstantCount;

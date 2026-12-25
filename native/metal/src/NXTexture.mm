@@ -355,7 +355,8 @@ static bool nx_shm_sid_bypassed(NXDevice *dev, uint32_t sid)
 }
 
 static void nx_shm_note_copy_time(NXDevice *dev, uint32_t sid, uint32_t w, uint32_t h,
-                                  size_t bytes, uint64_t lockUs, uint64_t cpUs, uint64_t ulUs,
+                                  size_t bytes, size_t bpr, uintptr_t srcAlign, uintptr_t dstAlign,
+                                  bool usedMemcpy, uint64_t lockUs, uint64_t cpUs, uint64_t ulUs,
                                   bool isRecopy)
 {
     const uint64_t totalUs = lockUs + cpUs + ulUs;
@@ -384,8 +385,10 @@ static void nx_shm_note_copy_time(NXDevice *dev, uint32_t sid, uint32_t w, uint3
     }
     os_unfair_lock_unlock(&dev->_shmSurfCacheLock);
     if (tripped) {
-        nx_oslog_msg("shm-bypass: sid=%u %ux%u %.1fMB lock=%lluus cp=%lluus ul=%lluus -> USERPTR",
-                     sid, w, h, (double)bytes / 1048576.0,
+        nx_oslog_msg("shm-bypass: sid=%u %ux%u %.1fMB bpr=%zu sa=%lu da=%lu fn=%s lock=%lluus cp=%lluus ul=%lluus -> USERPTR",
+                     sid, w, h, (double)bytes / 1048576.0, bpr,
+                     (unsigned long)srcAlign, (unsigned long)dstAlign,
+                     usedMemcpy ? "memcpy" : "sse2_nt",
                      (unsigned long long)lockUs, (unsigned long long)cpUs, (unsigned long long)ulUs);
     }
 }
@@ -426,8 +429,8 @@ static nx_bo *nx_shm_alloc_bo(NXDevice *dev, size_t size, bool *reused, char *er
             bool recycled = false;
             os_unfair_lock_lock(&_device->_shmSurfCacheLock);
             if (_device->_shmSurfCache != nil &&
-                _device->_shmFreeCount < 16 &&
-                _device->_shmFreeBytes + bsz <= (64u << 20)) {
+                _device->_shmFreeCount < 64 &&
+                _device->_shmFreeBytes + bsz <= (384u << 20)) {
                 _device->_shmFreeBOs[_device->_shmFreeCount++] = _bo;
                 _device->_shmFreeBytes += bsz;
                 recycled = true;
@@ -814,13 +817,27 @@ static nx_bo *nx_shm_alloc_bo(NXDevice *dev, size_t size, bool *reused, char *er
             char serr[256] = {};
             bool reused = false;
             nx_bo *sbo = nx_shm_alloc_bo(dev, stageSize, &reused, serr, sizeof(serr));
-            void *smap = sbo ? nx_bo_map(sbo) : NULL;
+            void *smap = sbo ? nx_bo_map_wb(sbo) : NULL;
+            if (sbo && !smap)
+                smap = nx_bo_map(sbo);
             if (sbo && smap) {
                 const uint64_t tc0 = clock_gettime_nsec_np(CLOCK_UPTIME_RAW);
                 const bool locked = (IOSurfaceLock(surface, kIOSurfaceLockReadOnly, NULL) == kIOReturnSuccess);
                 const uint64_t tc1 = clock_gettime_nsec_np(CLOCK_UPTIME_RAW);
-                void *src = locked ? IOSurfaceGetBaseAddressOfPlane(surface, plane) : base;
-                nx_stream_copy_wc(smap, src ?: base, copyBytes);
+                static std::atomic<uint64_t> s_mc_chk{0};
+                static std::atomic<int> s_use_mc{0};
+                const uint64_t nowChk = tc0;
+                uint64_t prevChk = s_mc_chk.load(std::memory_order_relaxed);
+                if (nowChk - prevChk > 1000000000ull &&
+                    s_mc_chk.compare_exchange_strong(prevChk, nowChk, std::memory_order_relaxed)) {
+                    s_use_mc.store(access("/Library/XeGfx/shmmemcpy", F_OK) == 0 ? 1 : 0, std::memory_order_relaxed);
+                }
+                const bool useMemcpy = s_use_mc.load(std::memory_order_relaxed) != 0;
+                void *srcPtr = (locked ? IOSurfaceGetBaseAddressOfPlane(surface, plane) : base) ?: base;
+                if (useMemcpy)
+                    memcpy(smap, srcPtr, copyBytes);
+                else
+                    nx_stream_copy_wc(smap, srcPtr, copyBytes);
                 const uint64_t tc2 = clock_gettime_nsec_np(CLOCK_UPTIME_RAW);
                 if (locked)
                     IOSurfaceUnlock(surface, kIOSurfaceLockReadOnly, NULL);
@@ -828,8 +845,12 @@ static nx_bo *nx_shm_alloc_bo(NXDevice *dev, size_t size, bool *reused, char *er
                 const uint64_t lockUs = (tc1 - tc0) / 1000ull;
                 const uint64_t cpUs = (tc2 - tc1) / 1000ull;
                 const uint64_t ulUs = (tc3 - tc2) / 1000ull;
-                nx_shm_note_copy_time(dev, sid, (uint32_t)desc.width, (uint32_t)desc.height,
-                                      copyBytes, lockUs, cpUs, ulUs, needRecopy);
+                /* 仅对已 fault 的热态复用 BO 计入 shm-bypass，避免冷建 BO 的 1st fault (11–38 ms) 误将大窗口踢回 GEM_USERPTR。 */
+                if (reused) {
+                    nx_shm_note_copy_time(dev, sid, (uint32_t)desc.width, (uint32_t)desc.height,
+                                          copyBytes, bpr, ((uintptr_t)srcPtr & 63u), ((uintptr_t)smap & 63u),
+                                          useMemcpy, lockUs, cpUs, ulUs, needRecopy);
+                }
 
                 hit = [NXSurfaceBO new];
                 if (hit) {

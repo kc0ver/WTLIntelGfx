@@ -31,6 +31,9 @@ nx_bo *nx_bo_import_host(nx_device *d, void *addr, size_t size, char *err, size_
 void nx_bo_free(nx_device *d, nx_bo *bo);
 /* CPU 映射；失败 NULL。i915 后端用 GEM_MMAP_OFFSET(WC) + mmap（XNU 上是 'N' 0x40）。 */
 void *nx_bo_map(nx_bo *bo);
+/* CPU 写回缓存映射（I915_MMAP_OFFSET_WB）；用于仅 CPU 写入、GPU 只读的 shmem staging BO。
+ * 失败返回 NULL。若 BO 已以其它模式映射，则返回既有映射。 */
+void *nx_bo_map_wb(nx_bo *bo);
 /* 分配时固定的 48-bit ppGTT 地址（softpin）：此后不变。
  * 提交时对象带 EXEC_OBJECT_PINNED | EXEC_OBJECT_SUPPORTS_48B_ADDRESS 与 I915_EXEC_NO_RELOC。 */
 uint64_t nx_bo_gpu_addr(const nx_bo *bo);

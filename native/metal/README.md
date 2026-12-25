@@ -83,7 +83,7 @@
   （`NX_TEST_PLUGIN` 进程内加载时放行）。`tests/m3_onscreen_compat.m` 覆盖前三项。
 - 设备初始化调用继承的 `MTLIOAccelDevice initLimits`，使系统 Metal 纹理描述符校验使用已初始化的尺寸上限。
   `tests/m3_onscreen_compat.m` 检查 QuartzCore 创建 128×128 纹理所需的 2D 尺寸上限。
-- `NXBuffer` 的公开缓冲区纹理方法与 QuartzCore 的线性纹理 SPI 共用原 BO。视图保留其偏移和行距。
+- `NXBuffer` 的公开缓冲区纹理方法（含 `newTiledTextureWithDescriptor:offset:bytesPerRow:`：优先零拷贝线性视图，被拒时回退为 `MTLStorageModeShared` 拷贝纹理并记录一次诊断）与 QuartzCore 的线性纹理 SPI 共用原 BO。视图保留其偏移和行距。
   绘制若采样同一颜色附件，则在每次绘制前从已完成的附件生成快照。
 - 支持单 mip 3D 纹理的 CPU 分片读写和片段采样。AIR 内联采样器按其反射参数生成采样状态。
 - 纹理槽空间 256（QuartzCore 会用到 192/194 号槽），sampler 受硬件 16 项限制；采样操作支持
@@ -116,7 +116,7 @@
 - `NXDevice` 持有设备级串行提交队列 `_execQueue` 与完成队列 `_waitQueue`，以及 3 槽复用渲染状态/命令缓冲池。`commit` 异步派发到 `_execQueue`；纯渲染末尾批次经 `nx_submit_async` 提交后移交 `_waitQueue` 串行执行 `GEM_WAIT`、释放槽位并触发 `Completed` 与完成回调（遇到 blit/compute/event 前先排空 `_waitQueue`）。
 - CoreDisplay 的私有 SPI `commitAndWaitUntilSubmitted` 调用 `commit`：非 WindowServer 进程或内核 `debug.nvaccel_surface_gpu_on=0` 时等待 `Completed`；WindowServer 且内核开启 `debug.nvaccel_surface_gpu_on=1` 时，`commit` 先通过 `'XGDR'` selector 1（`nx_ws_surface_mark`）将写入的 `IOSurface` 标为 pending，`_waitQueue` 完成 `GEM_WAIT` 后再标为 ready，`commitAndWaitUntilSubmitted` 仅等待 `Scheduled`，由 `XeGfxAccel` 异步翻页线程等待完成标记实现 CPU/GPU 流水线重叠。
 - WindowServer 的 `MTLTextureUsageRenderTarget` `IOSurface` 走定向 LRU 缓存（最多 32 项 / 192 MiB，绝不缓存仅 `ShaderRead` 的客户端窗口 surface，支持 `/Library/XeGfx/nosurfpin` 1 秒热关），避免每帧在 `EXECBUFFER2` 中重复 wire 20 MB 显示目标页。
-- WindowServer 只读 `ShaderRead` 客户端 `IOSurface` 走 `GEM_CREATE` `shmem` staging 缓存（最多 32 项 / 192 MiB、`< 24 MiB`，`IOSurfaceGetSeed` 脏检查跳过未变化窗口拷贝，变更时换用空闲池 BO 写入 WC 映射避免竞态；支持 SSE2 `movntdq` 拷贝、`recopy >= 4 ms` 1 次即旁路到 `USERPTR`（128 槽 `_shmSlowSids`），零客户端页 pin；支持 `/Library/XeGfx/noshmstage` 与 `/Library/XeGfx/noshmseed` 热关）。
+- WindowServer 只读 `ShaderRead` 客户端 `IOSurface` 走 `GEM_CREATE` `shmem` staging 缓存（最多 32 项 / 192 MiB、`< 24 MiB`，空闲热态 BO 池 64 槽 / 384 MiB、`I915_MMAP_OFFSET_WB` 映射避免冷 `alloc+map+fault`；`IOSurfaceGetSeed` 脏检查跳过未变化窗口拷贝，变更时换用空闲池 BO 写入避免竞态；仅热态复用 BO 触发 `recopy >= 4 ms` 旁路到 `USERPTR`（128 槽 `_shmSlowSids`）；支持 `/Library/XeGfx/noshmstage` 与 `/Library/XeGfx/noshmseed` 热关）。
 - `NXCaPacing.mm` 仅在 `WindowServer` 内通过 `CASetDebugOption` 开启 `CA_FORCE_TRIPLE_BUFFERED_LATENCY`（支持 `/Library/XeGfx/notriplebuf` 1 秒热关），并轻量打点 `CAWindowServerDisplay` 外部更新耗时。
 - `NXTexture` 支持存储/视图纹理 `swizzle`（`newTextureViewWithPixelFormat:textureType:levels:slices:swizzle:`），`nx_cmd_render_target` 透传 `has_swizzle` / `swizzle[4]` 到 `isl_view.swizzle`。
 - `NXDevice` 补齐 `newComputePipelineStateWithDescriptor:error:` 与 `newComputePipelineStateWithDescriptor:completionHandler:`（`CA::OGL::MetalContext::get_compute_pipeline` 的 `compute_average_luma` 等调用路径）。

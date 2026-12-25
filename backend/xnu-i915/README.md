@@ -70,7 +70,7 @@ XNU（IOKit / Mach / BSD KPI）
 实现要点：
 
 - `nx_device_open`：`GETPARAM(CHIPSET_ID/HAS_EXEC_SOFTPIN)` 后建一次 context；VA 池从 `0x200000` 起、1 MiB 对齐、只增不复用，分配后 `nx_bo_gpu_addr()` 固定（Tile4 深度/模板 surface 的 ISL 基址对齐要求 1 MiB）。
-- `nx_bo_map`：`GEM_MMAP_OFFSET(I915_MMAP_OFFSET_WC)` → 对同一 fd 发 `'N' 0x40`；`nx_bo_free` 发 `'N' 0x41` 再 `GEM_CLOSE`。
+- `nx_bo_map`：`GEM_MMAP_OFFSET(I915_MMAP_OFFSET_WC)` → 对同一 fd 发 `'N' 0x40`；`nx_bo_map_wb`：`I915_MMAP_OFFSET_WB`（`shm` staging BO 专用，冷映射快 ~2×、无 `clflush` GPU 读取一致）；`nx_bo_free` 发 `'N' 0x41` 再 `GEM_CLOSE`。
 - `nx_submit_exec`：`bos[]` 最后一项是 batch；命令从 `s->cmd` 拷进 batch BO，`EXECBUFFER2` 的 `flags = engine | I915_EXEC_NO_RELOC`、`rsvd1 = ctx_id`，随后 `GEM_WAIT`（5 s）。
 - 线程安全（2026-12-25 更新）：`nx_device` 的递归 `pthread_mutex_t` 仅保护 `next_va` 分配、`bo->map` 惰性映射与 `EXECBUFFER2` 提交串行化；`GEM_CREATE` / `GEM_USERPTR` / `GEM_CLOSE` / `MUNMAP` / `GEM_WAIT` 均在锁外执行，避免 GPU 等待阻塞 WindowServer 主线程的资源分配与导入。
 - WindowServer 完成标记：`nx_xnu_ws_surface_mark` / `nx_ws_surface_mark` 复用 `'XGDR'` 连接的 selector 1（`in[2] = { surface_id, pending }`），与 `XeGfxAccel` 的 `debug.nvaccel_surface_gpu_on` 配合。
