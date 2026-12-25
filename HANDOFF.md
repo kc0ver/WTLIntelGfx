@@ -12,11 +12,14 @@
 - 提交路径唯一：i915 softpin（`EXEC_OBJECT_PINNED|SUPPORTS_48B_ADDRESS`）+ `I915_EXEC_NO_RELOC` + context；不编造 Mesa/genxml API。
 - 真机红线：保留 `/Library/XeGfx/autostart.disabled` 与 `org.nativexe.onscreenwatch`；NMXAccel 使用中绝不 `kmutil unload`；重启 WindowServer 前必须征得用户确认；**绝不在 `nvmtl-allow.txt` 放行 `SecurityAgent`**；仓库与提交中绝不写入 sudo 密码。
 
-## 2. 当前真机状态（`m4-fix65` 加速运行中，M4 进行中）
+## 2. 当前真机状态（软件安全模式——`20:46:05` 内核 panic 重启后）
 
-- 当前加速桌面：`WindowServer[28123]`（`stage=7`、`agdc=1`、`fb=1`、`zcflip=1`、`iop_ok=103199`、`zc_flips=103199`、`drop=0`、`fail=0`、`debug.nvaccel_surface_gpu_on=0`、`debug.xegfx_gt_min=2000`）。
-- 已安装插件：`out/m4-fix65/metal/NXMTLDriver`（重签 `org.nativexe.NXMTLDriver`，sha256 `c04bd109...`）。
+- 当前状态：**软件安全模式**（`/Library/XeGfx/autostart.disabled` 生效，内核未加载 `XeGfx` 加速，`WindowServer[204]`，`onscreen-watch[310]`）。
+- 最近 panic：`Kernel-2026-12-25-204605.panic`（`WindowServer[28123]`，`XeGfx 0.0.48` `xg_map_ioctl → xg_vm_map_ranges → IOMemoryDescriptor::createMappingInTask` 触发 `VM map nodes` use-after-free，与 `201200` CPU diag 的 `nx_bo_map_flag` 热点同源）。
+- 磁盘上已安装的插件：`out/m4-fix65/metal/NXMTLDriver`（重签 `org.nativexe.NXMTLDriver`，sha256 `c04bd109...`）。
   - 回滚备份：`/Library/XeGfx/backup-m1-plugin-20261225-204059`（`m4-fix64`）、`/Library/XeGfx/backup-m1-plugin-20261225-203632`（`m4-fix63`）、`/Library/XeGfx/backup-m1-plugin-20261225-201457`（`m3-fix62`）。
+- 待确认视觉问题：用户已确认 Dock 右键菜单透明无模糊在**此前版本即存在**（排除 `m4-fix65` 回归，归入后续 P3 排查）。
+- 最新离线构建：`out/m4-fix66/metal/NXMTLDriver`（修复 `nx_bo_free` 未加锁 `MUNMAP` 竞态 + `g_nx_vm_lock` + 后端 `WC` BO 池 + `vm-stat:` + `NXDevice.mm:213` `freeBOs[16]` 栈溢出；软件模式下未跑硬件回归，待用户决定武装后验证）。
 - 当前白名单 `/Library/GPUBundles/nvmtl-allow.txt`：
   - `-SecurityAgent`、`-iconservicesagent`、`!*`（`Spotlight` 已重新放行，用户确认「应用程序」图标已显示）。
   - 安全备份：`/Library/XeGfx/nvmtl-allow.txt.bak-allopen`（`!WindowServer`、`!Terminal`、`!System Information`）。

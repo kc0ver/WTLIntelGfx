@@ -707,6 +707,32 @@ id dev = [[NSClassFromString(@"NVMTLDevice") alloc] initWithAcceleratorPort:svc]
   - **`copy-who:` 实测缩减**：`js=(22,84 32x32)` → `128×192`（-211×）；`js=(68,84 32x32)` → `128×64`（-633×）；`js=(41,973 255x48)` → `384×192`（-72.5×）；`js=(0,40 50x50)` → `128×192`（-22.5×）。
   - 其余大头：主窗口 `Antigravity`（`2880×1578`）自身 `reads_target` 触发合法的 `2880×1664–1728` 拷贝；以及重负载 `d=63–70` 下 `Tile4` 绘制自身占 `58–66M` 像素（`copyPs` 仅 `5.2–6.6M`）。
 
+### 22.5 `Kernel-2026-12-25-204605.panic` 与 Dock 菜单无模糊反馈（2026-12-25 20:46）
+
+- **用户现象**：
+  1. `m4-fix65` 体感有提升，但在交互动画（Dock 菜单等）下仍达不到稳定 60 Hz；`wait-top:` 在 `20:44:17–34` 录得 `px=546–649M` 线性像素 + `cp=28–37(37–42M)`，`avg_wait=26–35 ms`（`28–38 Hz`），`20:44:39` 出现 `max=320 ms` 尖峰。
+  2. 截图反馈：Dock 右键菜单（`选项 / 显示最近使用的项目 / 打开`）呈透明玻璃但**背景岩石清晰无模糊**（`Dock` 进程无 `NativeXe` 报错；因随即发生 panic，尚未用 `nolazysnap` 对比确认是否与 `kSnapPad=64` 有关）。
+- **Panic 根因（`Kernel-2026-12-25-204605.panic`）**：
+  - `WindowServer[28123]` 在内核态触发 `page fault`（`Probabilistic GZAlloc: VM map nodes use-after-free`）：
+    `xg_fd_remote_ioctl → xg_fd_dev_ioctl → xg_map_ioctl → xg_vm_x_map_user → xg_vm_map_ranges → IOMemoryDescriptor::createMappingInTask → _vm_map_reference → _vm_fault → _vm_map_maybe_serial_id`。
+  - 与 `WindowServer_2026-12-25-201200_xiakes-MacBook-Pro.cpu_resource.diag` 抓到的 **`nx_bo_map_flag` (`NX_DRM_IOCTL_MMAP`) 占 `NXMTLDriver` 77% CPU 采样**是同一条 `XeGfx 0.0.48` 内核映射路径。
+  - 安全网正常生效：重启后保持软件模式（`/Library/XeGfx/autostart.disabled` 完好）。
+- **后续方向**：
+  - **用户态缓解 `xg_map_ioctl` panic**：在 `native/metal` / `backend` 增加已映射 BO 复用池（保留 `bo->map` 少做或不做热路径 `NX_DRM_IOCTL_MMAP` / `MUNMAP`），并在重载测试下验证 `mmap`/`munmap` 次数骤降；
+  - 排查 Dock 菜单无模糊（用户已确认此前版本就存在，非 `m4-fix65` `kSnapPad=64` 引入）；
+  - 排查 `20:44:17–34` 交互动画下 `fixed_frag_lpf_cpf` 暴涨至 `546–668M` 像素。
+
+### 22.6 `m4-fix66`：修复 `nx_bo_free` 未加锁 `MUNMAP` 竞态 + 后端 `WC` BO 池 + `freeBOs[16]` 栈溢出（2026-12-25，软件模式已离线构建，待武装后回归）
+
+- **查获 2 个真实并发/内存 Bug**：
+  1. `backend/xnu-i915/src/nx_backend_xnu.cpp`：`nx_bo_free` 在释放 `d->lock` 后**无锁调用 `NX_DRM_IOCTL_MUNMAP`**，与主线程持 `d->lock` 调用的 `NX_DRM_IOCTL_MMAP` 并发修改 `WindowServer` 的 `vm_map`，直接命中 `XeGfx 0.0.48` `xg_vm_map_ranges` 的 `VM map nodes` UAF。
+  2. `native/metal/src/NXDevice.mm:213`：`dealloc` 局部数组仍为 `nx_bo *freeBOs[16]`，而 `_shmFreeCount` 上限已扩到 `64`，存在栈溢出隐患。
+- **修复**：
+  1. `nx_backend_xnu.cpp`：新增进程级 `g_nx_vm_lock`（严格位于 `d->lock` 内层），串行化 `MMAP`/`MUNMAP`/`MMAP_OFFSET`/`GEM_CREATE`/`GEM_USERPTR`/`GEM_CLOSE`。
+  2. `nx_backend_xnu.cpp` + `backend/xnu-i915/README.md`：新增已映射 `WC` BO 复用池（`128` 项 / `192 MiB` / 单项 `<= 16 MiB`，`<= 64 KiB` 按 2 的幂分桶，跟踪 `bo->map_flag` 杜绝 `WC/WB` 错配，并输出限频 `vm-stat:` 日志）。
+  3. `NXMetal.h` / `NXDevice.mm` / `NXTexture.mm`：统一定义 `NX_SHM_FREE_MAX = 128` 并加越界夹紧，修复栈溢出并扩大 `shm` `WB` 复用槽位（仍受 `384 MiB` 上限约束）。
+- **验证状态**：已在软件安全模式下离线编译通过（`out/m4-fix66/metal/NXMTLDriver`）；因当前 `XeGfx` 未加载，12/12 M3 硬件回归与 `vm-stat:` 实测待下次武装后执行。
+
 
 
 

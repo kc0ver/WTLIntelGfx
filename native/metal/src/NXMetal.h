@@ -66,6 +66,7 @@ BOOL nx_mtl_format_renderable(MTLPixelFormat fmt);
 // Metal 设备。一个进程一个实例；持有 backend（xnu-i915）的 nx_device。
 #define NX_RENDER_STATE_SLICES 512
 #define NX_RENDER_SCRATCH_SLOTS 3
+#define NX_SHM_FREE_MAX 128
 @interface NXDevice : MTLIOAccelDevice <MTLDevice, MTLDeviceSPI> {
 @public
     nx_device *_dev;
@@ -91,7 +92,7 @@ BOOL nx_mtl_format_renderable(MTLPixelFormat fmt);
     os_unfair_lock _shmSurfCacheLock;            /* WindowServer 只读 ShaderRead IOSurface 的 shmem staging 缓存（零 GEM_USERPTR） */
     NSMutableArray *_shmSurfCache;
     size_t _shmSurfCacheBytes;
-    nx_bo *_shmFreeBOs[64];
+    nx_bo *_shmFreeBOs[NX_SHM_FREE_MAX];
     size_t _shmFreeCount;
     size_t _shmFreeBytes;
     uint64_t _shmHits;

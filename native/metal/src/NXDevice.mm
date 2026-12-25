@@ -210,13 +210,13 @@ static bool nx_process_allowed(const char *me)
     os_unfair_lock_unlock(&_rtSurfCacheLock);
     oldSurf = nil;
     NSMutableArray *oldShm = nil;
-    nx_bo *freeBOs[16] = {};
+    nx_bo *freeBOs[NX_SHM_FREE_MAX] = {};
     size_t nFree = 0;
     os_unfair_lock_lock(&_shmSurfCacheLock);
     oldShm = _shmSurfCache;
     _shmSurfCache = nil;
     _shmSurfCacheBytes = 0;
-    nFree = _shmFreeCount;
+    nFree = _shmFreeCount <= NX_SHM_FREE_MAX ? _shmFreeCount : NX_SHM_FREE_MAX;
     for (size_t i = 0; i < nFree; i++) {
         freeBOs[i] = _shmFreeBOs[i];
         _shmFreeBOs[i] = NULL;

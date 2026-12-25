@@ -494,7 +494,7 @@ static nx_bo *nx_shm_alloc_bo(NXDevice *dev, size_t size, bool *reused, char *er
                     const size_t bsz = nx_bo_size(raw);
                     os_unfair_lock_lock(&dev->_shmSurfCacheLock);
                     if (dev->_shmSurfCache != nil &&
-                        dev->_shmFreeCount < 64 &&
+                        dev->_shmFreeCount < NX_SHM_FREE_MAX &&
                         dev->_shmFreeBytes + bsz <= (384u << 20)) {
                         dev->_shmFreeBOs[dev->_shmFreeCount++] = raw;
                         dev->_shmFreeBytes += bsz;

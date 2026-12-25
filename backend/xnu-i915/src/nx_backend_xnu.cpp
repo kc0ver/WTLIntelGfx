@@ -16,6 +16,7 @@
 #include <fcntl.h>
 #include <map>
 #include <new>
+#include <os/log.h>
 #include <pthread.h>
 #include <stdint.h>
 #include <stdio.h>
@@ -24,6 +25,7 @@
 #include <string.h>
 #include <time.h>
 #include <unistd.h>
+#include <vector>
 
 namespace {
 
@@ -31,6 +33,14 @@ constexpr uint64_t kNxVaStart = 0x200000ull;      // 2 MiB（1 MiB 对齐）
 constexpr uint64_t kNxVaAlign = 0x100000ull;      // 1 MiB（Tile4 深度/模板 surface 要求 1 MiB 对齐）
 constexpr uint64_t kNxVaLimit = 1ull << 48;       // 48-bit ppGTT
 constexpr int64_t kNxWaitTimeoutNs = 5'000'000'000ll;
+constexpr size_t kNxBoPoolMaxCount = 128;
+constexpr size_t kNxBoPoolMaxBytes = 192ull << 20;
+constexpr size_t kNxBoPoolMaxItem = 16ull << 20;
+
+/* 进程级 vm_map 变更锁：严格位于 d->lock 内层（绝不在持 g_nx_vm_lock 时拿 d->lock）。
+ * 防止 XeGfx 0.0.48 的 xg_map_ioctl / xg_vm_map_ranges 与并发 MUNMAP / GEM_CLOSE
+ * 竞争触发 Kernel-2026-12-25-204605.panic (VM map nodes use-after-free)。 */
+pthread_mutex_t g_nx_vm_lock = PTHREAD_MUTEX_INITIALIZER;
 
 uint64_t nx_align_up(uint64_t v, uint64_t a)
 {
@@ -56,6 +66,7 @@ struct nx_bo {
     uint64_t va_size;   // 1 MiB 对齐后的 ppGTT VA 跨度，释放时归还 free_va
     size_t size;        // 页对齐后的实际大小
     void *map;          // nx_bo_map 成功后保持到 nx_bo_free
+    uint64_t map_flag;  // I915_MMAP_OFFSET_WC / I915_MMAP_OFFSET_WB（0 = 未映射）
     bool userptr;       // GEM_USERPTR：map 是调用方的页，不能 munmap
 };
 
@@ -64,9 +75,18 @@ struct nx_device {
     uint32_t ctx_id;
     uint64_t next_va;
     std::map<uint64_t, uint64_t> free_va; // [start -> len]，双向合并的空闲 ppGTT VA 段
+    std::vector<nx_bo *> bo_pool;         // 复用已映射 WC BO，减少 MMAP/MUNMAP 抖动
+    size_t bo_pool_bytes;
+    uint64_t stat_pool_hit;
+    uint64_t stat_pool_miss;
+    uint64_t stat_mmap;
+    uint64_t stat_munmap;
+    uint64_t stat_remap;
+    uint64_t stat_evict;
+    bool closing;
     uint32_t chipset;
-    /* 保护 d->next_va / d->free_va、bo->map 惰性映射与 EXECBUFFER2 提交串行化；
-     * GEM_CREATE / GEM_USERPTR / GEM_CLOSE / GEM_WAIT 均在锁外执行，避免阻塞主线程。 */
+    /* 保护 d->next_va / d->free_va / d->bo_pool、bo->map 惰性映射与 EXECBUFFER2 提交串行化；
+     * 锁顺序严格为 d->lock -> g_nx_vm_lock。 */
     pthread_mutex_t lock;
 };
 
@@ -225,6 +245,14 @@ extern "C" void nx_device_close(nx_device *d)
 {
     if (!d)
         return;
+    std::vector<nx_bo *> drain;
+    nx_dev_lock(d);
+    d->closing = true;
+    drain.swap(d->bo_pool);
+    d->bo_pool_bytes = 0;
+    nx_dev_unlock(d);
+    for (nx_bo *bo : drain)
+        nx_bo_free(d, bo);
     if (d->fd >= 0) {
         drm_i915_gem_context_destroy cd{};
         cd.ctx_id = d->ctx_id;
@@ -241,12 +269,54 @@ extern "C" nx_bo *nx_bo_alloc(nx_device *d, size_t size, char *err, size_t errle
         nx_err(err, errlen, "nx_bo_alloc: bad argument");
         return NULL;
     }
-    const size_t alloc_size = (size_t)nx_align_up(size, 4096ull);
+    size_t alloc_size = (size_t)nx_align_up(size, 4096ull);
+    if (alloc_size <= (64u << 10)) {
+        size_t pow2 = 4096u;
+        while (pow2 < alloc_size)
+            pow2 <<= 1;
+        alloc_size = pow2;
+    }
+    const size_t max_ok = alloc_size <= (64u << 10)
+        ? (alloc_size * 2u)
+        : (alloc_size + (alloc_size >> 2) + (256u << 10));
+
+    nx_bo *reused = NULL;
+    nx_dev_lock(d);
+    if (!d->closing && !d->bo_pool.empty()) {
+        size_t best_idx = d->bo_pool.size();
+        size_t best_sz = SIZE_MAX;
+        for (size_t i = 0; i < d->bo_pool.size(); i++) {
+            nx_bo *cand = d->bo_pool[i];
+            if (cand && cand->size >= alloc_size && cand->size <= max_ok && cand->size < best_sz) {
+                best_sz = cand->size;
+                best_idx = i;
+                if (cand->size == alloc_size)
+                    break;
+            }
+        }
+        if (best_idx < d->bo_pool.size()) {
+            reused = d->bo_pool[best_idx];
+            d->bo_pool.erase(d->bo_pool.begin() + (ptrdiff_t)best_idx);
+            d->bo_pool_bytes -= reused->size;
+            d->stat_pool_hit++;
+        } else {
+            d->stat_pool_miss++;
+        }
+    } else if (!d->closing) {
+        d->stat_pool_miss++;
+    }
+    nx_dev_unlock(d);
+    if (reused)
+        return reused;
 
     drm_i915_gem_create create{};
     create.size = alloc_size;
-    if (nx_xnu_ioctl(d->fd, DRM_IOCTL_I915_GEM_CREATE, &create) != 0) {
-        nx_err(err, errlen, "nx_bo_alloc: GEM_CREATE(%zu): %s", alloc_size, strerror(errno));
+    pthread_mutex_lock(&g_nx_vm_lock);
+    const int create_ret = nx_xnu_ioctl(d->fd, DRM_IOCTL_I915_GEM_CREATE, &create);
+    const int create_err = create_ret != 0 ? errno : 0;
+    pthread_mutex_unlock(&g_nx_vm_lock);
+    if (create_ret != 0) {
+        nx_err(err, errlen, "nx_bo_alloc: GEM_CREATE(%zu): %s", alloc_size, strerror(create_err));
         return NULL;
     }
 
@@ -254,7 +324,9 @@ extern "C" nx_bo *nx_bo_alloc(nx_device *d, size_t size, char *err, size_t errle
     if (!bo) {
         drm_gem_close cls{};
         cls.handle = create.handle;
+        pthread_mutex_lock(&g_nx_vm_lock);
         (void)nx_xnu_ioctl(d->fd, DRM_IOCTL_GEM_CLOSE, &cls);
+        pthread_mutex_unlock(&g_nx_vm_lock);
         nx_err(err, errlen, "nx_bo_alloc: out of memory");
         return NULL;
     }
@@ -265,7 +337,9 @@ extern "C" nx_bo *nx_bo_alloc(nx_device *d, size_t size, char *err, size_t errle
     if (!va) {
         drm_gem_close cls{};
         cls.handle = create.handle;
+        pthread_mutex_lock(&g_nx_vm_lock);
         (void)nx_xnu_ioctl(d->fd, DRM_IOCTL_GEM_CLOSE, &cls);
+        pthread_mutex_unlock(&g_nx_vm_lock);
         free(bo);
         nx_err(err, errlen, "nx_bo_alloc: ppGTT VA space exhausted");
         return NULL;
@@ -289,15 +363,21 @@ extern "C" nx_bo *nx_bo_import_host(nx_device *d, void *addr, size_t size, char 
     up.user_ptr = (uint64_t)(uintptr_t)addr;
     up.user_size = size;
     up.flags = 0;   /* 同步 userptr；XNU shim 只支持 flags=0（UNSYNCHRONIZED 返回 ENOTSUPP） */
-    if (nx_xnu_ioctl(d->fd, DRM_IOCTL_I915_GEM_USERPTR, &up) != 0) {
-        nx_err(err, errlen, "nx_bo_import_host: GEM_USERPTR(%zu): %s", size, strerror(errno));
+    pthread_mutex_lock(&g_nx_vm_lock);
+    const int up_ret = nx_xnu_ioctl(d->fd, DRM_IOCTL_I915_GEM_USERPTR, &up);
+    const int up_err = up_ret != 0 ? errno : 0;
+    pthread_mutex_unlock(&g_nx_vm_lock);
+    if (up_ret != 0) {
+        nx_err(err, errlen, "nx_bo_import_host: GEM_USERPTR(%zu): %s", size, strerror(up_err));
         return NULL;
     }
     nx_bo *bo = static_cast<nx_bo *>(calloc(1, sizeof(*bo)));
     if (!bo) {
         drm_gem_close cls{};
         cls.handle = up.handle;
+        pthread_mutex_lock(&g_nx_vm_lock);
         (void)nx_xnu_ioctl(d->fd, DRM_IOCTL_GEM_CLOSE, &cls);
+        pthread_mutex_unlock(&g_nx_vm_lock);
         nx_err(err, errlen, "nx_bo_import_host: out of memory");
         return NULL;
     }
@@ -308,7 +388,9 @@ extern "C" nx_bo *nx_bo_import_host(nx_device *d, void *addr, size_t size, char 
     if (!va) {
         drm_gem_close cls{};
         cls.handle = up.handle;
+        pthread_mutex_lock(&g_nx_vm_lock);
         (void)nx_xnu_ioctl(d->fd, DRM_IOCTL_GEM_CLOSE, &cls);
+        pthread_mutex_unlock(&g_nx_vm_lock);
         free(bo);
         nx_err(err, errlen, "nx_bo_import_host: ppGTT VA space exhausted");
         return NULL;
@@ -323,41 +405,73 @@ extern "C" nx_bo *nx_bo_import_host(nx_device *d, void *addr, size_t size, char 
     return bo;
 }
 
-extern "C" void nx_bo_free(nx_device *d, nx_bo *bo)
+static void nx_bo_destroy_real(nx_device *d, nx_bo *bo)
 {
-    if (!bo)
-        return;
-    void *map = NULL;
-    bool userptr = bo->userptr;
-    size_t size = bo->size;
-    uint32_t handle = bo->handle;
-    uint64_t gpu_va = bo->gpu_va;
-    uint64_t va_size = bo->va_size;
-    int fd = d ? d->fd : -1;
-    if (d) {
-        nx_dev_lock(d);
-        map = bo->map;
-        bo->map = NULL;
-        nx_dev_unlock(d);
-    }
+    void *map = bo->map;
+    const bool userptr = bo->userptr;
+    const size_t size = bo->size;
+    const uint32_t handle = bo->handle;
+    const uint64_t gpu_va = bo->gpu_va;
+    const uint64_t va_size = bo->va_size;
+    const int fd = d ? d->fd : -1;
+    bo->map = NULL;
+    bo->map_flag = 0;
+
+    int close_ret = -1;
+    bool did_munmap = false;
+    pthread_mutex_lock(&g_nx_vm_lock);
     if (map && !userptr && fd >= 0) {
         nx_drm_munmap mun{};
         mun.addr = (uint64_t)(uintptr_t)map;
         mun.size = size;
         (void)nx_xnu_ioctl(fd, NX_DRM_IOCTL_MUNMAP, &mun);
+        did_munmap = true;
     }
-    int close_ret = -1;
     if (fd >= 0) {
         drm_gem_close cls{};
         cls.handle = handle;
         close_ret = nx_xnu_ioctl(fd, DRM_IOCTL_GEM_CLOSE, &cls);
     }
-    if (d && close_ret == 0 && gpu_va && va_size) {
+    pthread_mutex_unlock(&g_nx_vm_lock);
+
+    if (d) {
         nx_dev_lock(d);
-        nx_va_free_locked(d, gpu_va, va_size);
+        if (did_munmap)
+            d->stat_munmap++;
+        if (close_ret == 0 && gpu_va && va_size)
+            nx_va_free_locked(d, gpu_va, va_size);
         nx_dev_unlock(d);
     }
     free(bo);
+}
+
+extern "C" void nx_bo_free(nx_device *d, nx_bo *bo)
+{
+    if (!bo)
+        return;
+    std::vector<nx_bo *> evicted;
+    bool pooled = false;
+    if (d && !bo->userptr && bo->map && bo->map_flag == I915_MMAP_OFFSET_WC &&
+        bo->size <= kNxBoPoolMaxItem) {
+        nx_dev_lock(d);
+        if (!d->closing) {
+            d->bo_pool.push_back(bo);
+            d->bo_pool_bytes += bo->size;
+            pooled = true;
+            while (d->bo_pool.size() > kNxBoPoolMaxCount || d->bo_pool_bytes > kNxBoPoolMaxBytes) {
+                nx_bo *old = d->bo_pool.front();
+                d->bo_pool.erase(d->bo_pool.begin());
+                d->bo_pool_bytes -= old->size;
+                d->stat_evict++;
+                evicted.push_back(old);
+            }
+        }
+        nx_dev_unlock(d);
+    }
+    for (nx_bo *old : evicted)
+        nx_bo_destroy_real(d, old);
+    if (!pooled)
+        nx_bo_destroy_real(d, bo);
 }
 
 static void *nx_bo_map_flag(nx_bo *bo, uint64_t mmap_flag)
@@ -365,31 +479,80 @@ static void *nx_bo_map_flag(nx_bo *bo, uint64_t mmap_flag)
     if (!bo || !bo->dev)
         return NULL;
     nx_dev_lock(bo->dev);
-    if (bo->map) {
+    if (bo->map && (bo->userptr || bo->map_flag == mmap_flag)) {
         void *m = bo->map;
         nx_dev_unlock(bo->dev);
         return m;
     }
 
+    const int fd = bo->dev->fd;
+    void *old_map = bo->map;
+    const size_t size = bo->size;
+    const uint32_t handle = bo->handle;
+    bool remapped = false;
+    bool did_munmap = false;
+
+    pthread_mutex_lock(&g_nx_vm_lock);
+    if (old_map && !bo->userptr) {
+        nx_drm_munmap mun{};
+        mun.addr = (uint64_t)(uintptr_t)old_map;
+        mun.size = size;
+        (void)nx_xnu_ioctl(fd, NX_DRM_IOCTL_MUNMAP, &mun);
+        did_munmap = true;
+        remapped = true;
+        bo->map = NULL;
+        bo->map_flag = 0;
+    }
+
     drm_i915_gem_mmap_offset mo{};
-    mo.handle = bo->handle;
+    mo.handle = handle;
     mo.flags = mmap_flag;
-    if (nx_xnu_ioctl(bo->dev->fd, DRM_IOCTL_I915_GEM_MMAP_OFFSET, &mo) != 0) {
+    if (nx_xnu_ioctl(fd, DRM_IOCTL_I915_GEM_MMAP_OFFSET, &mo) != 0) {
+        pthread_mutex_unlock(&g_nx_vm_lock);
+        if (did_munmap) {
+            bo->dev->stat_munmap++;
+            bo->dev->stat_remap++;
+        }
         nx_dev_unlock(bo->dev);
         return NULL;
     }
 
     nx_drm_mmap mm{};
     mm.offset = mo.offset;
-    mm.size = bo->size;
+    mm.size = size;
     mm.prot = 0x1u | 0x2u;   // PROT_READ | PROT_WRITE
     mm.flags = 0;
     mm.addr = 0;
-    if (nx_xnu_ioctl(bo->dev->fd, NX_DRM_IOCTL_MMAP, &mm) != 0) {
+    if (nx_xnu_ioctl(fd, NX_DRM_IOCTL_MMAP, &mm) != 0) {
+        pthread_mutex_unlock(&g_nx_vm_lock);
+        if (did_munmap) {
+            bo->dev->stat_munmap++;
+            bo->dev->stat_remap++;
+        }
         nx_dev_unlock(bo->dev);
         return NULL;
     }
+    pthread_mutex_unlock(&g_nx_vm_lock);
+
     bo->map = (void *)(uintptr_t)mm.addr;
+    bo->map_flag = mmap_flag;
+    bo->dev->stat_mmap++;
+    if (did_munmap)
+        bo->dev->stat_munmap++;
+    if (remapped)
+        bo->dev->stat_remap++;
+    if (bo->dev->stat_mmap == 50 || bo->dev->stat_mmap == 200 || (bo->dev->stat_mmap % 500 == 0)) {
+        os_log(OS_LOG_DEFAULT,
+               "NativeXe: vm-stat: mmap=%llu munmap=%llu remap=%llu pool_hit=%llu pool_miss=%llu evict=%llu held=%zu bytes=%zuMB",
+               (unsigned long long)bo->dev->stat_mmap,
+               (unsigned long long)bo->dev->stat_munmap,
+               (unsigned long long)bo->dev->stat_remap,
+               (unsigned long long)bo->dev->stat_pool_hit,
+               (unsigned long long)bo->dev->stat_pool_miss,
+               (unsigned long long)bo->dev->stat_evict,
+               bo->dev->bo_pool.size(),
+               bo->dev->bo_pool_bytes >> 20);
+    }
     void *m = bo->map;
     nx_dev_unlock(bo->dev);
     return m;
