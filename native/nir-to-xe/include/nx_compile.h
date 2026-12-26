@@ -29,7 +29,7 @@ typedef struct nx_devinfo {
  * 全部由 nx_compile 从 Mesa brw_vs_prog_data / brw_fs_prog_data 抄出。 */
 #define NX_MAX_VARYING_SOURCES 16
 #define NX_MAX_USER_VARYINGS 32
-#define NX_MAX_RENDER_BUFFERS 16
+#define NX_MAX_RENDER_BUFFERS 31 /* Metal buffer slot space 0..30 (ANGLE/Metal uses 16..30) */
 #define NX_MAX_RENDER_TEXTURES 256 /* Metal 纹理槽空间（QuartzCore 用到 192+） */
 #define NX_MAX_RENDER_SAMPLERS 16  /* 硬件 sampler 表上限 */
 #define NX_RENDER_CONSTANT_MAX_SIZE 65536u

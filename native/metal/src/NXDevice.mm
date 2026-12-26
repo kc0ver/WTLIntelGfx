@@ -476,6 +476,9 @@ static bool nx_process_allowed(const char *me)
 - (BOOL)isDepth24Stencil8PixelFormatSupported { return YES; }
 - (BOOL)isRemovable { return NO; }
 
+- (BOOL)supportsTextureSampleCount:(NSUInteger)sampleCount { return sampleCount == 1; }
+- (BOOL)supportsSampleCount:(NSUInteger)sampleCount { return sampleCount == 1; }
+
 - (BOOL)supportsFamily:(MTLGPUFamily)gpuFamily
 {
     switch (gpuFamily) {

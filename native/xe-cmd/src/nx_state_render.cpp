@@ -70,7 +70,7 @@ static_assert(kOffSamplers % 32 == 0, "sampler state table not 32B aligned");
 static_assert(kOffBorderColors % 64 == 0, "border color table not 64B aligned");
 static_assert(kOffBindTable == NX_CMD_OFF_BIND_TABLE, "bind table offset mismatch");
 static_assert(kOffBindTable % 32 == 0 && kOffVSBindTable % 32 == 0, "binding table misaligned");
-static_assert(kOffPSConstants + 64 * NX_MAX_RENDER_BUFFERS <= NX_CMD_STATE_MEM_SIZE,
+static_assert(kOffPSConstants + 64 * 16 <= NX_CMD_STATE_MEM_SIZE,
               "state layout overflow");
 static_assert(kOffSurface1 + 64 <= NX_CMD_RENDER_SLICE_STRIDE,
               "RT1 surface state overflows render slice stride");
@@ -482,15 +482,17 @@ int nx_fill_constant_surfaces(const NxRenderDev &dev, uint8_t *state, uint32_t s
                               uint32_t surface_offset, unsigned *entries)
 {
     uint32_t *table = reinterpret_cast<uint32_t *>(state + table_offset);
+    unsigned packed = 0;
     for (unsigned slot = 0; slot < NX_MAX_RENDER_BUFFERS; slot++) {
         const nx_cmd_constant_buffer &buffer = buffers[slot];
         if (!buffer.addr)
             continue;
-        if ((buffer.addr & 3u) || !buffer.size || buffer.size > NX_RENDER_CONSTANT_MAX_SIZE ||
+        if (packed >= 16 || (buffer.addr & 3u) || !buffer.size ||
+            buffer.size > NX_RENDER_CONSTANT_MAX_SIZE ||
             buffer.bti >= 31 || table[buffer.bti] != 0 ||
             (table_offset == kOffBindTable && buffer.bti == 0))
             return -EINVAL;
-        const uint32_t surface = surface_offset + 64 * slot;
+        const uint32_t surface = surface_offset + 64 * packed++;
         table[buffer.bti] = slice_off + surface;
         struct isl_buffer_fill_state_info info{};
         info.address = buffer.addr;

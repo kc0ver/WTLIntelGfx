@@ -184,8 +184,15 @@ int nx_lower_render_resources(nir_shader *nir, nx_shader_bin *out, char *err, si
             nir_src_as_uint(index) >= NX_MAX_RENDER_BUFFERS ||
             offset.ssa->bit_size != 32 || required < access_size ||
             required > NX_RENDER_CONSTANT_MAX_SIZE) {
-            if (err && errlen)
-                snprintf(err, errlen, "nx_compile: unsupported render buffer access");
+            if (err && errlen) {
+                const unsigned slot_dbg = (nir_src_is_const(index) && index.ssa->bit_size <= 64)
+                    ? (unsigned)nir_src_as_uint(index) : 999u;
+                snprintf(err, errlen,
+                         "nx_compile: unsupported render buffer access (ubo=%d const=%d idx_bits=%u slot=%u off_bits=%u req=%llu)",
+                         is_ubo ? 1 : 0, nir_src_is_const(index) ? 1 : 0,
+                         index.ssa->bit_size, slot_dbg, offset.ssa->bit_size,
+                         (unsigned long long)required);
+            }
             return false;
         }
         const unsigned slot = nir_src_as_uint(index);
@@ -1086,7 +1093,7 @@ bool nx_cache_compute_key(nx_air_stage stage, const nx_devinfo *dev, const nir_s
         return false;
     }
 
-    static const char kTag[] = "NXSC-v3|mesa-26.2.5";
+    static const char kTag[] = "NXSC-v4|mesa-26.2.5";
     const uint32_t meta[6] = {
         (uint32_t)sizeof(nx_shader_bin),
         (uint32_t)stage,
