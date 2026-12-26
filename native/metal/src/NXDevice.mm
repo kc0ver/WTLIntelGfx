@@ -172,6 +172,7 @@ static bool nx_process_allowed(const char *me)
     _dev = nx_device_open(NULL, err, sizeof(err));
     if (!_dev) {
         nx_log_msg("initWithAcceleratorPort: backend open failed: %s", err);
+        nx_oslog_msg("backend open failed for %s: %s", getprogname() ?: "?", err);
         return nil;
     }
     _urbSizeKb = nx_device_urb_size_kb(_dev);

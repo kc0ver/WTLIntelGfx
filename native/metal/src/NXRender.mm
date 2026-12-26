@@ -417,8 +417,12 @@ nx_cmd_sampler nx_cmd_sampler_from_mtl(NXSamplerState *s)
     }
     for (unsigned i = 0; i < NX_MAX_RENDER_TEXTURES; i++)
         d.fragmentTextures[i] = _fragmentTextures[i];
-    for (unsigned i = 0; i < NX_MAX_RENDER_SAMPLERS; i++)
+    for (unsigned i = 0; i < NX_MAX_RENDER_SAMPLERS; i++) {
         d.fragmentSamplers[i] = _fragmentSamplers[i];
+        d.haveSamplerLod[i] = _haveSamplerLod[i];
+        d.samplerLodMin[i] = _samplerLodMin[i];
+        d.samplerLodMax[i] = _samplerLodMax[i];
+    }
     d.depthState = _depthStencilState;
     d.stencilRefFront = _stencilRefFront;
     d.stencilRefBack = _stencilRefBack;
@@ -614,9 +618,24 @@ nx_cmd_sampler nx_cmd_sampler_from_mtl(NXSamplerState *s)
 }
 - (void)setFragmentSamplerState:(id<MTLSamplerState>)sampler atIndex:(NSUInteger)index
 {
-    if (index < NX_MAX_RENDER_SAMPLERS)
+    if (index < NX_MAX_RENDER_SAMPLERS) {
         _fragmentSamplers[index] = [sampler isKindOfClass:[NXSamplerState class]] &&
             sampler.device == _device ? (NXSamplerState *)sampler : nil;
+        _haveSamplerLod[index] = false;
+    }
+}
+- (void)setFragmentSamplerState:(id<MTLSamplerState>)sampler
+                    lodMinClamp:(float)lodMinClamp
+                    lodMaxClamp:(float)lodMaxClamp
+                        atIndex:(NSUInteger)index
+{
+    if (index < NX_MAX_RENDER_SAMPLERS) {
+        _fragmentSamplers[index] = [sampler isKindOfClass:[NXSamplerState class]] &&
+            sampler.device == _device ? (NXSamplerState *)sampler : nil;
+        _haveSamplerLod[index] = true;
+        _samplerLodMin[index] = lodMinClamp;
+        _samplerLodMax[index] = lodMaxClamp;
+    }
 }
 - (void)setVertexSamplerState:(id<MTLSamplerState>)sampler atIndex:(NSUInteger)index
 {
@@ -2309,8 +2328,22 @@ int nx_render_batch_flush(nx_render_batch *b, NSError **err)
             for (unsigned slot = 0; slot < NX_MAX_RENDER_SAMPLERS; slot++) {
                 if (!(job.ps->_fs_bin.sampler_used_mask & (1u << slot)))
                     continue;
-                d.samplers[slot] = job.ps->_inlineSamplers[slot].present
-                    ? job.ps->_inlineSamplers[slot] : nx_cmd_sampler_from_mtl(job.samplers[slot]);
+                if (job.ps->_inlineSamplers[slot].present) {
+                    d.samplers[slot] = job.ps->_inlineSamplers[slot];
+                } else {
+                    nx_cmd_sampler s = nx_cmd_sampler_from_mtl(job.samplers[slot]);
+                    if (job.draw && job.draw->haveSamplerLod[slot]) {
+                        float lo = isfinite(job.draw->samplerLodMin[slot]) ? job.draw->samplerLodMin[slot] : 0.0f;
+                        float hi = isfinite(job.draw->samplerLodMax[slot]) ? job.draw->samplerLodMax[slot] : 14.0f;
+                        if (lo < 0.0f) lo = 0.0f;
+                        if (lo > 14.0f) lo = 14.0f;
+                        if (hi < lo) hi = lo;
+                        if (hi > 14.0f) hi = 14.0f;
+                        s.lod_min = lo;
+                        s.lod_max = hi;
+                    }
+                    d.samplers[slot] = s;
+                }
             }
             memcpy(d.blend_color, job.draw->blendColor, sizeof(d.blend_color));
             d.base_instance = (uint32_t)job.draw->baseInstance;

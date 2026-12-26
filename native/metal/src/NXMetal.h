@@ -390,6 +390,9 @@ typedef struct nx_mtl_draw {
     nx_mtl_buffer_binding fragmentBuffers[NX_MAX_RENDER_BUFFERS];
     NXTexture *fragmentTextures[NX_MAX_RENDER_TEXTURES];
     NXSamplerState *fragmentSamplers[NX_MAX_RENDER_SAMPLERS];
+    bool haveSamplerLod[NX_MAX_RENDER_SAMPLERS];
+    float samplerLodMin[NX_MAX_RENDER_SAMPLERS];
+    float samplerLodMax[NX_MAX_RENDER_SAMPLERS];
     NXDepthStencilState *depthState;
     MTLViewport viewport;
     BOOL haveViewport;
@@ -419,6 +422,9 @@ typedef struct nx_mtl_draw {
     nx_mtl_buffer_binding _fragmentBuffers[NX_MAX_RENDER_BUFFERS];
     NXTexture *_fragmentTextures[NX_MAX_RENDER_TEXTURES];
     NXSamplerState *_fragmentSamplers[NX_MAX_RENDER_SAMPLERS];
+    bool _haveSamplerLod[NX_MAX_RENDER_SAMPLERS];
+    float _samplerLodMin[NX_MAX_RENDER_SAMPLERS];
+    float _samplerLodMax[NX_MAX_RENDER_SAMPLERS];
     NXDepthStencilState *_depthStencilState;
     MTLLoadAction _loadAction;
     MTLStoreAction _storeAction;

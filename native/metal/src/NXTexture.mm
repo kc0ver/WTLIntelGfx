@@ -1306,6 +1306,8 @@ static nx_bo *nx_shm_alloc_bo(NXDevice *dev, size_t size, bool *reused, char *er
 - (NSUInteger)resourceOptions { return _storageMode; }
 - (NSUInteger)allocatedSize { return _allocSize; }
 - (NSUInteger)heapOffset { return 0; }
+- (NSUInteger)parentRelativeLevel { return 0; }
+- (NSUInteger)parentRelativeSlice { return 0; }
 - (BOOL)isFramebufferOnly { return NO; }
 - (BOOL)allowGPUOptimizedContents { return NO; }
 - (BOOL)isSparse { return NO; }

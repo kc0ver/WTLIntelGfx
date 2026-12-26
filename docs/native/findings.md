@@ -909,6 +909,23 @@ id dev = [[NSClassFromString(@"NVMTLDevice") alloc] initWithAcceleratorPort:svc]
     - `WindowServer[3217]` `shm-stat:` **`flink` 零拷贝由 `47/46` 升至 `81/68`**（+34 次零拷贝提交，0 error / 0 draw-drop）。
   - 白名单 `/Library/GPUBundles/nvmtl-allow.txt` 已恢复 6 项基线（`SecurityAgent` 排除）。
 
+### 22.18 阶段 A 黑名单模式、`--disable-skia-graphite` 与 `m4-fix93`（2026-12-26 18:36）
+
+- **黑名单模式**：`/Library/GPUBundles/nvmtl-allow.txt` 切换为 `-SecurityAgent` / `Antigravity Helper` / `!*`（备份 `/Library/XeGfx/nvmtl-allow.txt.bak-pre-blacklist`）；`18:30:35` `onscreen-watch.sh` 因 120s 内两次主动重启触发一次误熔断（0 `.ips` 崩溃），已恢复黑名单并重载看护 daemon。
+- **消除 `Antigravity` 启动期 3 次 Skia Graphite 崩溃**：
+  - 在 `Electron Framework` 二进制字符串中发现独立开关 **`--disable-skia-graphite`**（Electron 主进程会重写子进程 `--disable-features`，但保留 `--disable-skia-graphite`）；
+  - 隔离实测（`--no-sandbox --use-gl=angle --use-angle=metal --ignore-gpu-blocklist --disable-skia-graphite`）：**0 次 Graphite/Dawn 启动崩溃、0 `.ips`、0 `NativeXe: error`、0 `GL error`**；
+  - 去掉 `--no-sandbox` 实测确认：`allow-listed: device for Antigravity Helper` 通过，但 Seatbelt 拦截 `nx_device_open` 导致 `GLDisplayEGL::Initialize failed`，回落软件 SwiftShader（`99.1%` CPU / `382 MB` RSS）。
+- **`m4-fix93` 改动（零警告构建，13/13 GPU 回归 `TOTAL_FAIL=0`，装机备份 `/Library/XeGfx/backup-m1-plugin-20261226-183620`）**：
+  1. `native/metal/src/NXMetal.h` / `NXRender.mm`：实现 `-[NXRenderCommandEncoder setFragmentSamplerState:lodMinClamp:lodMaxClamp:atIndex:]`（按 draw 覆写并钳制 `lod_min`/`lod_max` 至 `[0, 14]`）；
+  2. `native/metal/src/NXTexture.mm`：实现 `-[NXTexture parentRelativeLevel]` 与 `-[NXTexture parentRelativeSlice]`（返回 `0`）；
+  3. `native/metal/src/NXDevice.mm`：`initWithAcceleratorPort:` 后端打开失败同步写 `os_log` 便于排查沙箱拒绝。
+- **复测结果（`Antigravity Helper[6108]`，`m4-fix93`）**：
+  - **0 `protocol stub`、0 `NativeXe: error`、0 `GL error`、0 崩溃**；
+  - `batch-stat:` `n=200 avg=3868–4417 µs(enc=82–121 exec=353–489 q=14–29 wait=2097–4020) max=16429–29091 px=17.0–32.1/0.0M upF=3.1–5.9(11.2–22.4MB) r=200/0/0/0`。
+  - 后续性能优化线索：`Antigravity Helper` 当前 `upF=5.9(22.4MB)` + `vm-stat` `mmap=500 pool_miss=500`，可继续排查 ANGLE 上传缓冲/纹理复用以进一步降低 GPU Helper CPU。
+
+
 
 
 
