@@ -830,6 +830,13 @@ void nx_render_batch_reset(nx_render_batch *b)
     b->state_win = 0;
     b->urb_valid = false;
     b->sba_valid = false;
+    b->snap_valid = false;
+    b->snap_color_bo = NULL;
+    b->snap_color_sid = 0;
+    b->snap_color_level = 0;
+    b->snap_tex_bo = NULL;
+    b->snap_w = 0;
+    b->snap_h = 0;
 }
 
 void nx_render_batch_end(nx_render_batch *b)
@@ -1601,6 +1608,16 @@ int nx_render_batch_flush(nx_render_batch *b, NSError **err)
         }
         return s_on;
     };
+    auto batch_snap_enabled = []() -> bool {
+        static uint64_t s_last = 0;
+        static bool s_on = true;
+        const uint64_t now = clock_gettime_nsec_np(CLOCK_UPTIME_RAW);
+        if (now - s_last > 1000000000ull) {
+            s_last = now;
+            s_on = (access("/Library/XeGfx/nobatchsnap", F_OK) != 0);
+        }
+        return s_on;
+    };
     const bool useDirtyCopy = dirty_copy_enabled();
     const bool useDirtyList = useDirtyCopy && dirty_list_enabled();
     constexpr uint32_t kSnapTileShift = 6u; /* 64x64 像素瓦片 */
@@ -1608,18 +1625,34 @@ int nx_render_batch_flush(nx_render_batch *b, NSError **err)
     const bool useLazySnap = useDirtyCopy && rt.width > 0 && rt.height > 0 &&
                              rt.width <= 4096u && rt.height <= 4096u &&
                              lazy_snap_enabled();
+    const bool useBatchSnap = useLazySnap && batch_snap_enabled();
     const uint32_t snapTilesX = useLazySnap ? ((rt.width + (1u << kSnapTileShift) - 1u) >> kSnapTileShift) : 0u;
     const uint32_t snapTilesY = useLazySnap ? ((rt.height + (1u << kSnapTileShift) - 1u) >> kSnapTileShift) : 0u;
     auto tile_mask = [](uint32_t tx0, uint32_t tx1) -> uint64_t {
         const uint32_t n = tx1 - tx0 + 1u;
         return (n >= 64u ? ~0ull : ((1ull << n) - 1ull)) << tx0;
     };
+    const bool batchSnapHit = useBatchSnap && batch->snap_valid &&
+                              batch->snap_color_bo == _colorTexture->_bo &&
+                              batch->snap_color_sid == color_sid &&
+                              batch->snap_color_level == _colorLevel &&
+                              batch->snap_w == rt.width && batch->snap_h == rt.height &&
+                              (!targetSnapshot || batch->snap_tex_bo == targetSnapshot->_bo);
     uint64_t dirtyRow[64]{};
     if (useLazySnap) {
-        const uint64_t fullRow = tile_mask(0, snapTilesX - 1u);
-        for (uint32_t ty = 0; ty < snapTilesY; ty++)
-            dirtyRow[ty] = fullRow;
+        if (batchSnapHit) {
+            memcpy(dirtyRow, batch->snap_dirty, sizeof(dirtyRow));
+        } else {
+            const uint64_t fullRow = tile_mask(0, snapTilesX - 1u);
+            for (uint32_t ty = 0; ty < snapTilesY; ty++)
+                dirtyRow[ty] = fullRow;
+        }
     }
+    bool snapGpuSynced = false;
+    bool snapCpuFallback = false;
+    const unsigned initialFlushes = batch->pending;
+    (void)initialFlushes;
+    nx_bo *lastSnapTexBo = batchSnapHit ? batch->snap_tex_bo : NULL;
     bool snapValid = false;
     struct NxDirtyRect { uint32_t x0, y0, x1, y1; };
     struct NxTileRect { uint32_t tx0, ty0, tx1, ty1; };
@@ -1933,7 +1966,8 @@ int nx_render_batch_flush(nx_render_batch *b, NSError **err)
                         cd.batch_flags = NX_CMD_DRAW_NO_FABRIC_FLUSH |
                             (batch->pending ? NX_CMD_DRAW_NO_PIPELINE_SELECT : 0u) |
                             (batch->sba_valid ? NX_CMD_DRAW_SKIP_SBA_BTPA : 0u) |
-                            (copy_skip_urb ? NX_CMD_DRAW_SKIP_URB_ALLOC : 0u);
+                            (copy_skip_urb ? NX_CMD_DRAW_SKIP_URB_ALLOC : 0u) |
+                            ((ci + 1u < nCopy) ? NX_CMD_DRAW_NO_END_STALL : 0u);
                         cd.texture_bti[0] = copyPs->_fs_bin.texture_bti[0];
                         ret = nx_cmd_render_draw(cb, &cd);
                         if (ret != 0) {
@@ -1957,6 +1991,13 @@ int nx_render_batch_flush(nx_render_batch *b, NSError **err)
                     }
                     snapValid = true;
                     nDirty = 0;
+                    if (useBatchSnap && targetSnapshot) {
+                        snapGpuSynced = true;
+                        lastSnapTexBo = targetSnapshot->_bo;
+                    }
+                } else if (useBatchSnap && targetSnapshot && nCopy == 0 && batchSnapHit) {
+                    snapGpuSynced = true;
+                    lastSnapTexBo = targetSnapshot->_bo;
                 }
             } else {
                 static uint64_t s_snap_seen[8];
@@ -2032,6 +2073,7 @@ int nx_render_batch_flush(nx_render_batch *b, NSError **err)
                 }
                 snapValid = true;
                 nDirty = 0;
+                snapCpuFallback = true;
                 if (useLazySnap)
                     memset(dirtyRow, 0, sizeof(dirtyRow));
             }
@@ -2428,6 +2470,16 @@ int nx_render_batch_flush(nx_render_batch *b, NSError **err)
         batch->slice++;
     }
 
+    if (ret == 0 && useBatchSnap && !snapCpuFallback && (snapGpuSynced || batchSnapHit) && lastSnapTexBo) {
+        batch->snap_valid = true;
+        batch->snap_color_bo = _colorTexture->_bo;
+        batch->snap_color_sid = color_sid;
+        batch->snap_color_level = _colorLevel;
+        batch->snap_tex_bo = lastSnapTexBo;
+        batch->snap_w = rt.width;
+        batch->snap_h = rt.height;
+        memcpy(batch->snap_dirty, dirtyRow, sizeof(dirtyRow));
+    }
     batch->enc_ns += (clock_gettime_nsec_np(CLOCK_UPTIME_RAW) - t_enc0);
     return ret;
 }

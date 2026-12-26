@@ -515,6 +515,15 @@ struct nx_render_batch {
     uint32_t state_win;
     bool urb_valid;
     bool sba_valid;
+    /* P2.2b: 批内跨 encoder 复用 targetSnapshot 脏瓦片位图（避免每个 encoder 重置全屏 dirtyRow）。 */
+    bool snap_valid;
+    nx_bo *snap_color_bo;
+    uint32_t snap_color_sid;
+    NSUInteger snap_color_level;
+    nx_bo *snap_tex_bo;
+    uint32_t snap_w;
+    uint32_t snap_h;
+    uint64_t snap_dirty[64];
 };
 int nx_render_batch_begin(NXDevice *dev, nx_render_batch *b, NSError **err);
 void nx_render_batch_reset(nx_render_batch *b);
