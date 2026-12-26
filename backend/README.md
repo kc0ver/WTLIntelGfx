@@ -15,6 +15,7 @@
   （`I915_GEM_USERPTR`，`flags=0`；XNU shim 上 `I915_USERPTR_UNSYNCHRONIZED` 返回 `ENOTSUPP`）。
   典型用法是 IOSurface 的页：GPU 写入后 CPU / WindowServer 直接可见，释放时不会 munmap 调用方的页。
 - `nx_bo_flink(d, bo, &name, err, errlen)` / `nx_bo_open_flink(d, name, min_size, err, errlen)`（M4）：XNU 上经 `'N' 0x44/0x45` 跨进程零拷贝共享 GEM BO；外来 BO 释放时仅 `GEM_CLOSE` 并回收 ppGTT VA（不 munmap、不入复用池）。
+- `nx_device_has_timeline(d)` / `nx_timeline_create` / `nx_timeline_destroy` / `nx_timeline_wait` / `nx_timeline_query`（M4 P2.4）：XNU 上基于 `DRM_IOCTL_SYNCOBJ_*` 与 `DRM_I915_GEM_EXECBUFFER_EXT_TIMELINE_FENCES`，支持跨引擎（`RENDER → BLT`）GPU 依赖链与无 `GEM_WAIT` 完成等待。
 - `nx_submit_exec(d, &nx_submit{ cmd, cmd_dwords, bos, n_bos, ring }, err, errlen)`：**提交并等待完成**（第一版同步；`GEM_WAIT` 期间不持设备锁，可选 `exec_us`/`wait_us` 输出耗时）；`nx_submit_async` + `nx_wait_handle` 将 `EXECBUFFER2` 提交与 `GEM_WAIT` 拆分，供 Metal 侧双队列（`_execQueue`/`_waitQueue`）与多槽状态池异步流水线复用。
 - `nx_ws_surface_mark(surface_id, pending)`：XNU 上通过 `'XGDR'` selector 1 向 `XeGfxAccel` 报告 WindowServer 对某 `IOSurface` 的写入开始/完成（`surface_id=0` 为探测，受 `debug.nvaccel_surface_gpu_on` 控制）。
 - 错误：返回 `0` 或负 `-errno`。

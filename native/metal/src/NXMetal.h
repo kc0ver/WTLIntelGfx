@@ -82,6 +82,16 @@ BOOL nx_mtl_format_renderable(MTLPixelFormat fmt);
     nx_cmd_buf *_renderCmdBuf[NX_RENDER_SCRATCH_SLOTS];
     dispatch_semaphore_t _renderSlotFree[NX_RENDER_SCRATCH_SLOTS];
     uint32_t _renderNextSlot;
+    nx_timeline *_renderTimeline;                /* P2.4: 异步 render batch timeline syncobj（不支持时为 NULL） */
+    uint64_t _renderTimelineSeq;
+    nx_bo *_computeStateBO;                      /* 复用的 compute 64 KiB 状态池（_execQueue 串行） */
+    void *_computeStateMap;
+    nx_bo *_computeTableBO;                      /* 复用的 compute 32 项 buffer VA 指针表 */
+    void *_computeTableMap;
+    nx_bo *_computeBytesBO;                      /* 复用的 compute 8×4 KiB setBytes 槽 */
+    void *_computeBytesMap;
+    nx_bo *_computeBatchBO;                      /* 复用的 compute batch BO */
+    nx_cmd_buf *_computeCmdBuf;                  /* 复用的 compute 命令流缓冲 */
     NSMutableArray<NXTexture *> *_snapshotCache; /* 复用的 render-target 自采样快照（最多 32 张） */
     NXRenderPipelineState *_copyPipeline;        /* GPU targetSnapshot 拷贝管线（txf，按需编译） */
     os_unfair_lock _rtSurfCacheLock;             /* 仅缓存 WindowServer RenderTarget IOSurface（最多 32 项 / 192 MiB） */
@@ -129,6 +139,11 @@ BOOL nx_mtl_format_renderable(MTLPixelFormat fmt);
                                     height:(NSUInteger)height
                                     levels:(NSUInteger)levels;
 - (BOOL)nx_ensureRenderScratchSlot:(uint32_t)slot batchBytes:(size_t)batchBytes error:(NSError **)err;
+- (BOOL)nx_ensureComputeScratchNeedState:(BOOL)needState
+                               needTable:(BOOL)needTable
+                               needBytes:(BOOL)needBytes
+                              batchBytes:(size_t)batchBytes
+                                   error:(NSError **)err;
 - (void)nx_drainWaitQueue;
 - (NXRenderPipelineState *)nx_copyPipelineWithError:(NSError **)err;
 - (NXRenderPipelineState *)nx_clearPipelineWithColorFormat:(MTLPixelFormat)colorFormat
@@ -442,6 +457,7 @@ struct nx_render_async_wait {
     NXDevice *dev;
     uint32_t slot;
     uint32_t batch_handle;
+    uint64_t timeline_seq;
     uint32_t draws;
     uint32_t bos;
     uint32_t reason;

@@ -72,6 +72,11 @@ struct nx_bo {
     uint32_t flink_name;// 缓存的 GEM_FLINK 全局名（0 = 未导出）
 };
 
+struct nx_timeline {
+    nx_device *dev;
+    uint32_t handle;
+};
+
 struct nx_device {
     int fd;
     uint32_t ctx_id;
@@ -86,6 +91,7 @@ struct nx_device {
     uint64_t stat_remap;
     uint64_t stat_evict;
     bool closing;
+    bool has_timeline;
     uint32_t chipset;
     /* 保护 d->next_va / d->free_va / d->bo_pool、bo->map 惰性映射与 EXECBUFFER2 提交串行化；
      * 锁顺序严格为 d->lock -> g_nx_vm_lock。 */
@@ -235,6 +241,18 @@ extern "C" nx_device *nx_device_open(const char *node, char *err, size_t errlen)
     d->ctx_id = cc.ctx_id;
     d->next_va = kNxVaStart;
     d->chipset = (uint32_t)chipset;
+    {
+        int has_tf = 0;
+        drm_i915_getparam gp_tf{};
+        gp_tf.param = I915_PARAM_HAS_EXEC_TIMELINE_FENCES;
+        gp_tf.value = &has_tf;
+        drm_get_cap cap_tl{};
+        cap_tl.capability = DRM_CAP_SYNCOBJ_TIMELINE;
+        if (nx_xnu_ioctl(fd, DRM_IOCTL_I915_GETPARAM, &gp_tf) == 0 && has_tf &&
+            nx_xnu_ioctl(fd, DRM_IOCTL_GET_CAP, &cap_tl) == 0 && cap_tl.value) {
+            d->has_timeline = true;
+        }
+    }
     pthread_mutexattr_t attr;
     pthread_mutexattr_init(&attr);
     pthread_mutexattr_settype(&attr, PTHREAD_MUTEX_RECURSIVE);
@@ -311,11 +329,42 @@ extern "C" nx_bo *nx_bo_alloc(nx_device *d, size_t size, char *err, size_t errle
     if (reused)
         return reused;
 
-    drm_i915_gem_create create{};
-    create.size = alloc_size;
+    uint32_t create_handle = 0;
+    int create_ret = -1;
+    int create_err = 0;
+    /* Arrow Lake-H (8086:7D51, IP_VER 12.70, HAS_LLC == 0):
+     * i915_gem_shmem 默认给 I915_CACHE_NONE (PAT 2, 非一致)，而 i915_gem_userptr 用 I915_CACHE_LLC (PAT 3, 1-way 一致)。
+     * IP_VER >= 12.70 上 GEM_SET_CACHING 返回 -EOPNOTSUPP，须在创建时用 CREATE_EXT_SET_PAT(pat_index = 3) 与 userptr 对齐。 */
+    static int s_use_set_pat = 1;
     pthread_mutex_lock(&g_nx_vm_lock);
-    const int create_ret = nx_xnu_ioctl(d->fd, DRM_IOCTL_I915_GEM_CREATE, &create);
-    const int create_err = create_ret != 0 ? errno : 0;
+    if (s_use_set_pat) {
+        struct drm_i915_gem_create_ext_set_pat set_pat{};
+        set_pat.base.name = I915_GEM_CREATE_EXT_SET_PAT;
+        set_pat.pat_index = 3;
+        struct drm_i915_gem_create_ext create_ext{};
+        create_ext.size = alloc_size;
+        create_ext.extensions = (uint64_t)(uintptr_t)&set_pat;
+        create_ret = nx_xnu_ioctl(d->fd, DRM_IOCTL_I915_GEM_CREATE_EXT, &create_ext);
+        if (create_ret == 0) {
+            create_handle = create_ext.handle;
+        } else {
+            create_err = errno;
+            if (create_err == ENOTTY || create_err == EOPNOTSUPP ||
+                create_err == ENODEV || create_err == EINVAL) {
+                s_use_set_pat = 0;
+                os_log(OS_LOG_DEFAULT, "NativeXe: CREATE_EXT_SET_PAT(3) unsupported (%s), falling back to GEM_CREATE",
+                       strerror(create_err));
+            }
+        }
+    }
+    if (!create_handle && (create_ret != 0 && !s_use_set_pat)) {
+        drm_i915_gem_create create{};
+        create.size = alloc_size;
+        create_ret = nx_xnu_ioctl(d->fd, DRM_IOCTL_I915_GEM_CREATE, &create);
+        create_err = create_ret != 0 ? errno : 0;
+        if (create_ret == 0)
+            create_handle = create.handle;
+    }
     pthread_mutex_unlock(&g_nx_vm_lock);
     if (create_ret != 0) {
         nx_err(err, errlen, "nx_bo_alloc: GEM_CREATE(%zu): %s", alloc_size, strerror(create_err));
@@ -325,7 +374,7 @@ extern "C" nx_bo *nx_bo_alloc(nx_device *d, size_t size, char *err, size_t errle
     nx_bo *bo = static_cast<nx_bo *>(calloc(1, sizeof(*bo)));
     if (!bo) {
         drm_gem_close cls{};
-        cls.handle = create.handle;
+        cls.handle = create_handle;
         pthread_mutex_lock(&g_nx_vm_lock);
         (void)nx_xnu_ioctl(d->fd, DRM_IOCTL_GEM_CLOSE, &cls);
         pthread_mutex_unlock(&g_nx_vm_lock);
@@ -338,7 +387,7 @@ extern "C" nx_bo *nx_bo_alloc(nx_device *d, size_t size, char *err, size_t errle
     nx_dev_unlock(d);
     if (!va) {
         drm_gem_close cls{};
-        cls.handle = create.handle;
+        cls.handle = create_handle;
         pthread_mutex_lock(&g_nx_vm_lock);
         (void)nx_xnu_ioctl(d->fd, DRM_IOCTL_GEM_CLOSE, &cls);
         pthread_mutex_unlock(&g_nx_vm_lock);
@@ -347,7 +396,7 @@ extern "C" nx_bo *nx_bo_alloc(nx_device *d, size_t size, char *err, size_t errle
         return NULL;
     }
     bo->dev = d;
-    bo->handle = create.handle;
+    bo->handle = create_handle;
     bo->size = alloc_size;
     bo->gpu_va = va;
     bo->va_size = va_size;
@@ -666,6 +715,133 @@ extern "C" size_t nx_bo_size(const nx_bo *bo)
     return bo ? bo->size : 0;
 }
 
+extern "C" int nx_device_has_timeline(const nx_device *d)
+{
+    return (d && d->has_timeline) ? 1 : 0;
+}
+
+extern "C" nx_timeline *nx_timeline_create(nx_device *d, uint64_t initial_value, char *err, size_t errlen)
+{
+    if (!d || d->fd < 0) {
+        nx_err(err, errlen, "nx_timeline_create: bad device");
+        return NULL;
+    }
+    if (!d->has_timeline) {
+        nx_err(err, errlen, "nx_timeline_create: timeline syncobj unsupported");
+        return NULL;
+    }
+    drm_syncobj_create sc{};
+    if (nx_xnu_ioctl(d->fd, DRM_IOCTL_SYNCOBJ_CREATE, &sc) != 0 || !sc.handle) {
+        nx_err(err, errlen, "nx_timeline_create: SYNCOBJ_CREATE: %s", strerror(errno));
+        return NULL;
+    }
+    if (initial_value > 0) {
+        uint32_t h = sc.handle;
+        uint64_t pt = initial_value;
+        drm_syncobj_timeline_array sig{};
+        sig.handles = (uint64_t)(uintptr_t)&h;
+        sig.points = (uint64_t)(uintptr_t)&pt;
+        sig.count_handles = 1;
+        if (nx_xnu_ioctl(d->fd, DRM_IOCTL_SYNCOBJ_TIMELINE_SIGNAL, &sig) != 0) {
+            int e = errno;
+            drm_syncobj_destroy sd{};
+            sd.handle = sc.handle;
+            (void)nx_xnu_ioctl(d->fd, DRM_IOCTL_SYNCOBJ_DESTROY, &sd);
+            nx_err(err, errlen, "nx_timeline_create: initial signal: %s", strerror(e));
+            return NULL;
+        }
+    }
+    nx_timeline *t = static_cast<nx_timeline *>(calloc(1, sizeof(*t)));
+    if (!t) {
+        drm_syncobj_destroy sd{};
+        sd.handle = sc.handle;
+        (void)nx_xnu_ioctl(d->fd, DRM_IOCTL_SYNCOBJ_DESTROY, &sd);
+        nx_err(err, errlen, "nx_timeline_create: out of memory");
+        return NULL;
+    }
+    t->dev = d;
+    t->handle = sc.handle;
+    return t;
+}
+
+extern "C" void nx_timeline_destroy(nx_device *d, nx_timeline *t)
+{
+    if (!t)
+        return;
+    const int fd = (d && d->fd >= 0) ? d->fd : (t->dev ? t->dev->fd : -1);
+    if (fd >= 0 && t->handle) {
+        drm_syncobj_destroy sd{};
+        sd.handle = t->handle;
+        (void)nx_xnu_ioctl(fd, DRM_IOCTL_SYNCOBJ_DESTROY, &sd);
+    }
+    free(t);
+}
+
+extern "C" int nx_timeline_wait(nx_device *d, nx_timeline *t, uint64_t value, uint64_t timeout_ns,
+                                uint64_t *wait_us, char *err, size_t errlen)
+{
+    if (!d || d->fd < 0 || !t || !t->handle) {
+        nx_err(err, errlen, "nx_timeline_wait: bad argument");
+        return -EINVAL;
+    }
+    if (!d->has_timeline) {
+        nx_err(err, errlen, "nx_timeline_wait: unsupported");
+        return -ENOTSUP;
+    }
+    int64_t deadline = 0;
+    if (timeout_ns == UINT64_MAX) {
+        deadline = INT64_MAX;
+    } else if (timeout_ns > 0) {
+        struct timespec ts{};
+        clock_gettime(CLOCK_MONOTONIC, &ts);
+        const uint64_t now_ns = (uint64_t)ts.tv_sec * 1000000000ull + (uint64_t)ts.tv_nsec;
+        deadline = (timeout_ns > (uint64_t)INT64_MAX - now_ns)
+            ? INT64_MAX : (int64_t)(now_ns + timeout_ns);
+    }
+    uint32_t h = t->handle;
+    uint64_t pt = value;
+    drm_syncobj_timeline_wait tw{};
+    tw.handles = (uint64_t)(uintptr_t)&h;
+    tw.points = (uint64_t)(uintptr_t)&pt;
+    tw.timeout_nsec = deadline;
+    tw.count_handles = 1;
+    tw.flags = DRM_SYNCOBJ_WAIT_FLAGS_WAIT_ALL | DRM_SYNCOBJ_WAIT_FLAGS_WAIT_FOR_SUBMIT;
+    const uint64_t t0 = wait_us ? clock_gettime_nsec_np(CLOCK_UPTIME_RAW) : 0;
+    if (nx_xnu_ioctl(d->fd, DRM_IOCTL_SYNCOBJ_TIMELINE_WAIT, &tw) != 0) {
+        int e = errno;
+        nx_err(err, errlen, "nx_timeline_wait(%llu): %s",
+               (unsigned long long)value, strerror(e));
+        return -e;
+    }
+    if (wait_us)
+        *wait_us = (clock_gettime_nsec_np(CLOCK_UPTIME_RAW) - t0) / 1000ull;
+    __sync_synchronize();
+    return 0;
+}
+
+extern "C" int nx_timeline_query(nx_device *d, nx_timeline *t, uint64_t *out_value, char *err, size_t errlen)
+{
+    if (!d || d->fd < 0 || !t || !t->handle || !out_value) {
+        nx_err(err, errlen, "nx_timeline_query: bad argument");
+        return -EINVAL;
+    }
+    if (!d->has_timeline)
+        return -ENOTSUP;
+    uint32_t h = t->handle;
+    uint64_t pt = 0;
+    drm_syncobj_timeline_array qa{};
+    qa.handles = (uint64_t)(uintptr_t)&h;
+    qa.points = (uint64_t)(uintptr_t)&pt;
+    qa.count_handles = 1;
+    if (nx_xnu_ioctl(d->fd, DRM_IOCTL_SYNCOBJ_QUERY, &qa) != 0) {
+        int e = errno;
+        nx_err(err, errlen, "nx_timeline_query: %s", strerror(e));
+        return -e;
+    }
+    *out_value = pt;
+    return 0;
+}
+
 extern "C" int nx_submit_async(nx_device *d, const nx_submit *s, uint32_t *out_batch_handle,
                                char *err, size_t errlen)
 {
@@ -735,13 +911,56 @@ extern "C" int nx_submit_async(nx_device *d, const nx_submit *s, uint32_t *out_b
     default: engine = I915_EXEC_RENDER; break;
     }
 
+    drm_i915_gem_exec_fence fences[2]{};
+    uint64_t fence_vals[2]{};
+    drm_i915_gem_execbuffer_ext_timeline_fences tf{};
+    uint32_t n_fences = 0;
+    if (s->wait_timeline || s->signal_timeline) {
+        if (!d->has_timeline) {
+            free(objs_heap);
+            nx_err(err, errlen, "nx_submit_async: timeline fences unsupported");
+            nx_dev_unlock(d);
+            return -ENOTSUP;
+        }
+        if (s->wait_timeline) {
+            if (!s->wait_timeline->handle) {
+                free(objs_heap);
+                nx_err(err, errlen, "nx_submit_async: invalid wait_timeline");
+                nx_dev_unlock(d);
+                return -EINVAL;
+            }
+            fences[n_fences].handle = s->wait_timeline->handle;
+            fences[n_fences].flags = I915_EXEC_FENCE_WAIT;
+            fence_vals[n_fences] = s->wait_value;
+            n_fences++;
+        }
+        if (s->signal_timeline) {
+            if (!s->signal_timeline->handle) {
+                free(objs_heap);
+                nx_err(err, errlen, "nx_submit_async: invalid signal_timeline");
+                nx_dev_unlock(d);
+                return -EINVAL;
+            }
+            fences[n_fences].handle = s->signal_timeline->handle;
+            fences[n_fences].flags = I915_EXEC_FENCE_SIGNAL;
+            fence_vals[n_fences] = s->signal_value;
+            n_fences++;
+        }
+        tf.base.name = DRM_I915_GEM_EXECBUFFER_EXT_TIMELINE_FENCES;
+        tf.fence_count = n_fences;
+        tf.handles_ptr = (uint64_t)(uintptr_t)fences;
+        tf.values_ptr = (uint64_t)(uintptr_t)fence_vals;
+    }
+
     drm_i915_gem_execbuffer2 eb{};
     eb.buffers_ptr = (uint64_t)(uintptr_t)objs;
     eb.buffer_count = (uint32_t)s->n_bos;
     eb.batch_start_offset = 0;
     eb.batch_len = (uint32_t)batch_bytes;
-    eb.flags = engine | I915_EXEC_NO_RELOC;
+    eb.flags = engine | I915_EXEC_NO_RELOC | (n_fences ? I915_EXEC_USE_EXTENSIONS : 0u);
     eb.rsvd1 = d->ctx_id;
+    if (n_fences)
+        eb.cliprects_ptr = (uint64_t)(uintptr_t)&tf;
 
     const uint32_t batch_handle = batch->handle;
     const int fd = d->fd;

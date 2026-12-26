@@ -11,6 +11,7 @@ extern "C" {
 
 typedef struct nx_device nx_device;
 typedef struct nx_bo nx_bo;
+typedef struct nx_timeline nx_timeline;
 
 typedef enum nx_ring {
     NX_RING_RENDER = 0,
@@ -43,6 +44,15 @@ void *nx_bo_map_wb(nx_bo *bo);
 uint64_t nx_bo_gpu_addr(const nx_bo *bo);
 size_t nx_bo_size(const nx_bo *bo);
 
+/* 查询后端是否支持 GPU timeline syncobj（I915_PARAM_HAS_EXEC_TIMELINE_FENCES + DRM_CAP_SYNCOBJ_TIMELINE）。 */
+int nx_device_has_timeline(const nx_device *d);
+nx_timeline *nx_timeline_create(nx_device *d, uint64_t initial_value, char *err, size_t errlen);
+void nx_timeline_destroy(nx_device *d, nx_timeline *t);
+/* 等待 timeline 到达 >= value（timeout_ns == UINT64_MAX 表示无限等待，0 表示轮询）。不持设备锁。 */
+int nx_timeline_wait(nx_device *d, nx_timeline *t, uint64_t value, uint64_t timeout_ns,
+                     uint64_t *wait_us, char *err, size_t errlen);
+int nx_timeline_query(nx_device *d, nx_timeline *t, uint64_t *out_value, char *err, size_t errlen);
+
 typedef struct nx_submit {
     const uint32_t *cmd;    /* batch 命令流；作为对象表最后一项提交 */
     size_t cmd_dwords;
@@ -51,9 +61,13 @@ typedef struct nx_submit {
     nx_ring ring;           /* RENDER/COMPUTE → Render 引擎；COPY → BLT */
     uint32_t has_write_mask;/* 1 = 按 bo_write_mask 或 bo_writable 标记 EXEC_OBJECT_WRITE；0 = 兼容旧行为（除 batch 外全写） */
     uint64_t bo_write_mask; /* 位 i 对应 bos[i]（n_bos <= 64 且 bo_writable == NULL） */
-    const uint8_t *bo_writable; /* 可选：n_bos 任意（<= 256）时按字节标记 bos[i] 是否可写；非 NULL 时优先 */
+    const uint8_t *bo_writable; /* 可选：n_bos 任意（<= 512）时按字节标记 bos[i] 是否可写；非 NULL 时优先 */
     uint64_t *exec_us;      /* 可选：输出 EXECBUFFER2 耗时（微秒） */
     uint64_t *wait_us;      /* 可选：输出 GEM_WAIT 耗时（微秒） */
+    const nx_timeline *wait_timeline; /* 可选：GPU 执行前等待的 timeline（zero-init 安全） */
+    uint64_t wait_value;
+    nx_timeline *signal_timeline;     /* 可选：GPU 完成后触发的 timeline */
+    uint64_t signal_value;
 } nx_submit;
 
 /* 提交并等待完成（v1 同步：execbuffer2(softpin, NO_RELOC) + GEM_WAIT；GEM_WAIT 不持设备锁）。

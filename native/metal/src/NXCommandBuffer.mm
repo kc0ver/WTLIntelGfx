@@ -61,13 +61,17 @@ void nx_ws_mark_pending(NXCommandBuffer *cb)
     NSMutableSet<NSNumber *> *ids = nil;
     for (id enc in cb->_encoders) {
         if ([enc isKindOfClass:[NXRenderCommandEncoder class]]) {
-            NXTexture *ct = ((NXRenderCommandEncoder *)enc)->_colorTexture;
-            if (ct && ct->_surface) {
-                const uint32_t sid = IOSurfaceGetID(ct->_surface);
-                if (sid) {
-                    if (!ids)
-                        ids = [NSMutableSet new];
-                    [ids addObject:@(sid)];
+            NXRenderCommandEncoder *re = (NXRenderCommandEncoder *)enc;
+            NXTexture *cts[2] = { re->_colorTexture, re->_colorTexture1 };
+            for (int k = 0; k < 2; k++) {
+                NXTexture *ct = cts[k];
+                if (ct && ct->_surface) {
+                    const uint32_t sid = IOSurfaceGetID(ct->_surface);
+                    if (sid) {
+                        if (!ids)
+                            ids = [NSMutableSet new];
+                        [ids addObject:@(sid)];
+                    }
                 }
             }
         } else if ([enc isKindOfClass:[NXBlitCommandEncoder class]]) {
@@ -132,16 +136,15 @@ static void nx_vram_tag_publish(NXCommandBuffer *cb)
 {
     if (!cb || !cb->_device || !cb->_device->_dev || !cb->_encoders.count || !nx_cb_vram_tag_enabled())
         return;
-    for (id enc in cb->_encoders) {
-        if (![enc isKindOfClass:[NXRenderCommandEncoder class]])
-            continue;
-        NXTexture *ct = ((NXRenderCommandEncoder *)enc)->_colorTexture;
+    auto publish_tex = [&](NXTexture *ct) {
         if (!ct || !ct->_surface || !ct->_bo)
-            continue;
+            return;
+        if (ct->_surfaceBO && ct->_surfaceBO->_isFlink)
+            return;
         uint32_t flink = 0;
         char ferr[128] = {};
         if (nx_bo_flink(cb->_device->_dev, ct->_bo, &flink, ferr, sizeof(ferr)) != 0 || flink == 0)
-            continue;
+            return;
         struct nx_vram_tag tag{};
         tag.magic = NX_VRAM_TAG_MAGIC;
         tag.flink = flink;
@@ -156,6 +159,13 @@ static void nx_vram_tag_publish(NXCommandBuffer *cb)
             IOSurfaceSetValue(ct->_surface, CFSTR("NXVramTag"), data);
             CFRelease(data);
         }
+    };
+    for (id enc in cb->_encoders) {
+        if (![enc isKindOfClass:[NXRenderCommandEncoder class]])
+            continue;
+        NXRenderCommandEncoder *re = (NXRenderCommandEncoder *)enc;
+        publish_tex(re->_colorTexture);
+        publish_tex(re->_colorTexture1);
     }
 }
 
@@ -563,11 +573,25 @@ static void nx_vram_tag_publish(NXCommandBuffer *cb)
         return ret;
     const nx_shader_bin &bin = _pipeline->_bin;
 
-    nx_cmd_buf *cb = nx_cmd_create(128);
-    if (!cb) {
-        nx_fail(err, @"NativeXe: nx_cmd_create failed");
-        return -ENOMEM;
+    const BOOL needState = (bin.surface_count || bin.sampler_used_mask) ? YES : NO;
+    const BOOL needTable = bin.uses_buffer_table ? YES : NO;
+    BOOL needBytes = NO;
+    const unsigned maxBytesCheck = bin.uses_buffer_table ? 8u : 4u;
+    for (unsigned i = 0; i < maxBytesCheck; i++) {
+        if (_hasBytes[i]) {
+            needBytes = YES;
+            break;
+        }
     }
+    if (![dev nx_ensureComputeScratchNeedState:needState
+                                     needTable:needTable
+                                     needBytes:needBytes
+                                    batchBytes:0
+                                         error:err])
+        return -ENOMEM;
+
+    nx_cmd_buf *cb = dev->_computeCmdBuf;
+    nx_cmd_reset(cb);
 
     nx_cmd_compute cs{};
     cs.code_addr = nx_bo_gpu_addr(_pipeline->_code_bo);
@@ -589,36 +613,32 @@ static void nx_vram_tag_publish(NXCommandBuffer *cb)
     cs.slm_bytes = bin.slm_size > dyn_slm ? bin.slm_size : dyn_slm;
     cs.uses_barrier = bin.uses_barrier;
 
-    nx_bo *bos[96];
+    constexpr size_t kMaxComputeBos = 128;
+    nx_bo *bos[kMaxComputeBos];
     size_t n_bos = 0;
-    bos[n_bos++] = _pipeline->_code_bo;
-    nx_bo *byte_bos[32] = {};
-    auto free_byte_bos = [&]() {
-        for (int k = 0; k < 32; k++) {
-            if (byte_bos[k]) {
-                nx_bo_free(dev->_dev, byte_bos[k]);
-                byte_bos[k] = NULL;
-            }
+    auto add_compute_bo = [&](nx_bo *bo) -> int {
+        for (size_t j = 0; j < n_bos; j++) {
+            if (bos[j] == bo)
+                return 0;
         }
+        if (n_bos + 1 >= kMaxComputeBos) {
+            nx_fail(err, @"NativeXe: too many BOs in compute dispatch");
+            return -ENOMEM;
+        }
+        bos[n_bos++] = bo;
+        return 0;
     };
+    bos[n_bos++] = _pipeline->_code_bo;
 
     /* MPS/SkyLight 计算内核的纹理与采样器绑定：填 surface state + 绑定表 + sampler。 */
     nx_cmd_render_target tex_targets[NX_MAX_COMPUTE_TEXTURES] = {};
     nx_cmd_sampler sampler_cfg[NX_MAX_RENDER_SAMPLERS] = {};
-    nx_bo *state_bo = NULL;
-    auto cleanup_state = [&]() {
-        if (state_bo) {
-            nx_bo_free(dev->_dev, state_bo);
-            state_bo = NULL;
-        }
-    };
-    if (bin.surface_count || bin.sampler_used_mask) {
+    if (needState) {
         for (unsigned slot = 0; slot < NX_MAX_RENDER_TEXTURES; slot++) {
             const uint8_t bti = bin.texture_bti[slot];
             if (!bti)
                 continue;
             if (slot >= NX_MAX_COMPUTE_TEXTURES) {
-                nx_cmd_destroy(cb);
                 nx_fail(err, [NSString stringWithFormat:
                               @"NativeXe: compute texture slot %u exceeds %u",
                               slot, (unsigned)NX_MAX_COMPUTE_TEXTURES]);
@@ -626,7 +646,6 @@ static void nx_vram_tag_publish(NXCommandBuffer *cb)
             }
             id<MTLTexture> t = _textures[slot];
             if (![t isKindOfClass:[NXTexture class]] || t.device != dev) {
-                nx_cmd_destroy(cb);
                 nx_fail(err, [NSString stringWithFormat:
                               @"NativeXe: missing compute texture at index %u", slot]);
                 return -EINVAL;
@@ -656,11 +675,8 @@ static void nx_vram_tag_publish(NXCommandBuffer *cb)
                 st.offset = tex->_bufferOffset;
                 st.buffer_size = nx_bo_size(tex->_bo);
             }
-            bool dup = false;
-            for (size_t j = 0; j < n_bos; j++)
-                dup = dup || (bos[j] == tex->_bo);
-            if (!dup && n_bos < 92)
-                bos[n_bos++] = tex->_bo;
+            if (add_compute_bo(tex->_bo) != 0)
+                return -ENOMEM;
         }
         for (unsigned slot = 0; slot < NX_MAX_RENDER_SAMPLERS; slot++) {
             if (!(bin.sampler_used_mask & (1u << slot)))
@@ -670,71 +686,45 @@ static void nx_vram_tag_publish(NXCommandBuffer *cb)
             } else if ([_samplers[slot] isKindOfClass:[NXSamplerState class]]) {
                 sampler_cfg[slot] = nx_cmd_sampler_from_mtl((NXSamplerState *)_samplers[slot]);
             } else {
-                nx_cmd_destroy(cb);
                 nx_fail(err, [NSString stringWithFormat:
                               @"NativeXe: missing compute sampler at index %u", slot]);
                 return -EINVAL;
             }
         }
-        char serr[256] = {};
-        state_bo = nx_bo_alloc(dev->_dev, NX_CMD_STATE_MEM_SIZE, serr, sizeof(serr));
-        uint8_t *smap = state_bo ? (uint8_t *)nx_bo_map(state_bo) : NULL;
-        if (!smap) {
-            cleanup_state();
-            nx_cmd_destroy(cb);
-            nx_fail(err, [NSString stringWithFormat:@"NativeXe: compute state BO alloc: %s",
-                          serr[0] ? serr : "map failed"]);
-            return -ENOMEM;
-        }
-        cs.state_map = smap;
-        cs.state_addr = nx_bo_gpu_addr(state_bo);
+        cs.state_map = (uint8_t *)dev->_computeStateMap;
+        cs.state_addr = nx_bo_gpu_addr(dev->_computeStateBO);
         cs.pci_device = dev->_devinfo.pci_device;
         cs.textures = tex_targets;
         cs.texture_bti = bin.texture_bti;
         cs.samplers = sampler_cfg;
-        if (n_bos < 92)
-            bos[n_bos++] = state_bo;
+        if (add_compute_bo(dev->_computeStateBO) != 0)
+            return -ENOMEM;
     }
 
-    nx_bo *table_bo = NULL;
-    if (bin.uses_buffer_table) {
+    auto stage_inline_bytes = [&](unsigned i, nx_bo **out_bo, uint64_t *out_off) -> int {
+        if (i >= 8)
+            return -EINVAL;
+        uint8_t *dst = (uint8_t *)dev->_computeBytesMap + (size_t)i * 4096u;
+        if (_bytesLen[i])
+            memcpy(dst, _bytesData[i], _bytesLen[i]);
+        *out_bo = dev->_computeBytesBO;
+        *out_off = (uint64_t)i * 4096ull;
+        return 0;
+    };
+
+    if (needTable) {
         /* buffer 槽 >= 4：InlineData[0..1] 指向 32 项的 GPU VA 指针表。 */
-        char terr[256] = {};
-        table_bo = nx_bo_alloc(dev->_dev, 8 * 32, terr, sizeof(terr));
-        uint64_t *table = table_bo ? (uint64_t *)nx_bo_map(table_bo) : NULL;
-        if (!table) {
-            if (table_bo)
-                nx_bo_free(dev->_dev, table_bo);
-            cleanup_state();
-            nx_cmd_destroy(cb);
-            nx_fail(err, [NSString stringWithFormat:@"NativeXe: buffer table alloc: %s", terr]);
-            return -ENOMEM;
-        }
+        uint64_t *table = (uint64_t *)dev->_computeTableMap;
         memset(table, 0, 8 * 32);
         for (unsigned i = 0; i < 32; i++) {
             nx_bo *src_bo = NULL;
             uint64_t src_off = 0;
             if (_hasBytes[i]) {
-                /* MPS/WindowServer 用 setBytes 传小参数块：拷进临时 BO 再把 VA 填进表。 */
-                char berr2[256] = {};
-                nx_bo *bb = nx_bo_alloc(dev->_dev, _bytesLen[i] ? _bytesLen[i] : 4,
-                                        berr2, sizeof(berr2));
-                void *p = bb ? nx_bo_map(bb) : NULL;
-                if (!p) {
-                    if (bb)
-                        nx_bo_free(dev->_dev, bb);
-                    free_byte_bos();
-                    nx_bo_free(dev->_dev, table_bo);
-                    cleanup_state();
-                    nx_cmd_destroy(cb);
-                    nx_fail(err, [NSString stringWithFormat:@"NativeXe: setBytes BO alloc failed (%s)",
-                                  berr2[0] ? berr2 : "map failed"]);
-                    return -ENOMEM;
+                if (stage_inline_bytes(i, &src_bo, &src_off) != 0) {
+                    nx_fail(err, [NSString stringWithFormat:
+                                  @"NativeXe: compute setBytes index %u out of range", i]);
+                    return -ENOTSUP;
                 }
-                memcpy(p, _bytesData[i], _bytesLen[i]);
-                __sync_synchronize();
-                byte_bos[i] = bb;
-                src_bo = bb;
             } else if (_buffers[i]) {
                 src_bo = _buffers[i]->_bo;
                 src_off = _offsets[i];
@@ -742,14 +732,11 @@ static void nx_vram_tag_publish(NXCommandBuffer *cb)
             if (!src_bo)
                 continue;
             table[i] = nx_bo_gpu_addr(src_bo) + src_off;
-            bool dup = false;
-            for (size_t j = 0; j < n_bos; j++)
-                dup = dup || (bos[j] == src_bo);
-            if (!dup && n_bos < 92)
-                bos[n_bos++] = src_bo;
+            if (add_compute_bo(src_bo) != 0)
+                return -ENOMEM;
         }
         __sync_synchronize();
-        const uint64_t tva = nx_bo_gpu_addr(table_bo);
+        const uint64_t tva = nx_bo_gpu_addr(dev->_computeTableBO);
         cs.inline_data[0] = (uint32_t)tva;
         cs.inline_data[1] = (uint32_t)(tva >> 32);
         if (bin.uses_num_workgroups) {
@@ -760,8 +747,8 @@ static void nx_vram_tag_publish(NXCommandBuffer *cb)
         } else {
             cs.inline_dwords = 2;
         }
-        if (n_bos < 92)
-            bos[n_bos++] = table_bo;
+        if (add_compute_bo(dev->_computeTableBO) != 0)
+            return -ENOMEM;
     } else {
         for (unsigned i = 0; i < 8; i++) {
             nx_bo *src_bo = NULL;
@@ -770,36 +757,14 @@ static void nx_vram_tag_publish(NXCommandBuffer *cb)
                 if (i >= 4) {
                     nx_fail(err, [NSString stringWithFormat:
                                   @"NativeXe: M1 inline data supports 4 buffers (got setBytes index %u)", i]);
-                    free_byte_bos();
-                    cleanup_state();
-                    nx_cmd_destroy(cb);
                     return -ENOTSUP;
                 }
-                char berr2[256] = {};
-                nx_bo *bb = nx_bo_alloc(dev->_dev, _bytesLen[i] ? _bytesLen[i] : 4,
-                                        berr2, sizeof(berr2));
-                void *p = bb ? nx_bo_map(bb) : NULL;
-                if (!p) {
-                    if (bb)
-                        nx_bo_free(dev->_dev, bb);
-                    free_byte_bos();
-                    cleanup_state();
-                    nx_cmd_destroy(cb);
-                    nx_fail(err, [NSString stringWithFormat:@"NativeXe: setBytes BO alloc failed (%s)",
-                                  berr2[0] ? berr2 : "map failed"]);
-                    return -ENOMEM;
-                }
-                memcpy(p, _bytesData[i], _bytesLen[i]);
-                __sync_synchronize();
-                byte_bos[i] = bb;
-                src_bo = bb;
+                if (stage_inline_bytes(i, &src_bo, &src_off) != 0)
+                    return -EINVAL;
             } else if (_buffers[i]) {
                 if (i >= 4) {
                     nx_fail(err, [NSString stringWithFormat:
                                   @"NativeXe: M1 inline data supports 4 buffers (got index %u)", i]);
-                    free_byte_bos();
-                    cleanup_state();
-                    nx_cmd_destroy(cb);
                     return -ENOTSUP;
                 }
                 src_bo = _buffers[i]->_bo;
@@ -812,14 +777,12 @@ static void nx_vram_tag_publish(NXCommandBuffer *cb)
             cs.inline_data[2 * i + 1] = (uint32_t)(va >> 32);
             if (2 * (i + 1) > cs.inline_dwords)
                 cs.inline_dwords = 2 * (i + 1);
-
-            bool dup = false;
-            for (size_t j = 0; j < n_bos; j++)
-                dup = dup || (bos[j] == src_bo);
-            if (!dup && n_bos < 92)
-                bos[n_bos++] = src_bo;
+            if (add_compute_bo(src_bo) != 0)
+                return -ENOMEM;
         }
     }
+    if (needBytes)
+        __sync_synchronize();
 
     ret = nx_cmd_emit_compute(cb, &cs);
     if (ret == 0 && ((nx_cmd_len(cb) + 1) & 1))
@@ -827,27 +790,19 @@ static void nx_vram_tag_publish(NXCommandBuffer *cb)
     if (ret == 0)
         ret = nx_cmd_batch_end(cb);
     if (ret != 0) {
-        free_byte_bos();
-        cleanup_state();
-        if (table_bo)
-            nx_bo_free(dev->_dev, table_bo);
-        nx_cmd_destroy(cb);
         nx_fail(err, [NSString stringWithFormat:@"NativeXe: command emit failed (%d)", ret]);
         return ret;
     }
 
     const size_t n_dw = nx_cmd_len(cb);
-    char berr[256] = {};
-    nx_bo *batch = nx_bo_alloc(dev->_dev, n_dw * sizeof(uint32_t), berr, sizeof(berr));
-    if (!batch) {
-        free_byte_bos();
-        cleanup_state();
-        if (table_bo)
-            nx_bo_free(dev->_dev, table_bo);
-        nx_cmd_destroy(cb);
-        nx_fail(err, [NSString stringWithFormat:@"NativeXe: batch BO alloc: %s", berr]);
+    const size_t batch_bytes = n_dw * sizeof(uint32_t);
+    if (![dev nx_ensureComputeScratchNeedState:NO
+                                     needTable:NO
+                                     needBytes:NO
+                                    batchBytes:batch_bytes
+                                         error:err])
         return -ENOMEM;
-    }
+    nx_bo *batch = dev->_computeBatchBO;
     bos[n_bos++] = batch;   // i915 约定：batch 必须是对象表最后一项
 
     nx_submit sub{};
@@ -874,13 +829,8 @@ static void nx_vram_tag_publish(NXCommandBuffer *cb)
         }
     }
 
+    char berr[256] = {};
     ret = nx_submit_exec(dev->_dev, &sub, berr, sizeof(berr));
-    nx_bo_free(dev->_dev, batch);
-    cleanup_state();
-    if (table_bo)
-        nx_bo_free(dev->_dev, table_bo);
-    free_byte_bos();
-    nx_cmd_destroy(cb);
     if (ret != 0) {
         nx_fail(err, [NSString stringWithFormat:@"NativeXe: submit failed: %s", berr]);
         return ret;

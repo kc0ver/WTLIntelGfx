@@ -181,6 +181,12 @@ static bool nx_process_allowed(const char *me)
     _waitQueue = dispatch_queue_create("org.nativexe.wait", DISPATCH_QUEUE_SERIAL);
     for (uint32_t s = 0; s < NX_RENDER_SCRATCH_SLOTS; s++)
         _renderSlotFree[s] = dispatch_semaphore_create(1);
+    if (nx_device_has_timeline(_dev)) {
+        char terr[128] = {};
+        _renderTimeline = nx_timeline_create(_dev, 0, terr, sizeof(terr));
+        if (!_renderTimeline)
+            nx_oslog_msg("timeline syncobj unavailable (%s), using GEM_WAIT", terr);
+    }
     _rtSurfCacheLock = OS_UNFAIR_LOCK_INIT;
     _shmSurfCacheLock = OS_UNFAIR_LOCK_INIT;
     // Metal validates descriptors against the inherited limit table.
@@ -244,6 +250,33 @@ static bool nx_process_allowed(const char *me)
             _renderStateBO[s] = NULL;
             _renderStateMap[s] = NULL;
         }
+    }
+    if (_computeCmdBuf) {
+        nx_cmd_destroy(_computeCmdBuf);
+        _computeCmdBuf = NULL;
+    }
+    if (_computeBatchBO && _dev) {
+        nx_bo_free(_dev, _computeBatchBO);
+        _computeBatchBO = NULL;
+    }
+    if (_computeBytesBO && _dev) {
+        nx_bo_free(_dev, _computeBytesBO);
+        _computeBytesBO = NULL;
+        _computeBytesMap = NULL;
+    }
+    if (_computeTableBO && _dev) {
+        nx_bo_free(_dev, _computeTableBO);
+        _computeTableBO = NULL;
+        _computeTableMap = NULL;
+    }
+    if (_computeStateBO && _dev) {
+        nx_bo_free(_dev, _computeStateBO);
+        _computeStateBO = NULL;
+        _computeStateMap = NULL;
+    }
+    if (_renderTimeline && _dev) {
+        nx_timeline_destroy(_dev, _renderTimeline);
+        _renderTimeline = NULL;
     }
     if (_dev)
         nx_device_close(_dev);
@@ -336,6 +369,59 @@ static bool nx_process_allowed(const char *me)
         if (_renderBatchBO[slot])
             nx_bo_free(_dev, _renderBatchBO[slot]);
         _renderBatchBO[slot] = nb;
+    }
+    return YES;
+}
+
+- (BOOL)nx_ensureComputeScratchNeedState:(BOOL)needState
+                               needTable:(BOOL)needTable
+                               needBytes:(BOOL)needBytes
+                              batchBytes:(size_t)batchBytes
+                                   error:(NSError **)err
+{
+    if (!_dev) {
+        nx_fail(err, @"NativeXe: no backend device");
+        return NO;
+    }
+    char berr[256] = {};
+    auto ensure_bo = [&](nx_bo **slotBO, void **slotMap, size_t size, const char *what) -> BOOL {
+        if (*slotBO && nx_bo_size(*slotBO) >= size && (!slotMap || *slotMap))
+            return YES;
+        nx_bo *nb = nx_bo_alloc(_dev, size, berr, sizeof(berr));
+        if (!nb) {
+            nx_fail(err, [NSString stringWithFormat:@"NativeXe: compute %s BO alloc: %s", what, berr]);
+            return NO;
+        }
+        void *mp = nx_bo_map(nb);
+        if (!mp) {
+            nx_bo_free(_dev, nb);
+            nx_fail(err, [NSString stringWithFormat:@"NativeXe: compute %s BO map failed", what]);
+            return NO;
+        }
+        if (*slotBO)
+            nx_bo_free(_dev, *slotBO);
+        *slotBO = nb;
+        if (slotMap)
+            *slotMap = mp;
+        return YES;
+    };
+    if (needState && !ensure_bo(&_computeStateBO, &_computeStateMap, NX_CMD_STATE_MEM_SIZE, "state"))
+        return NO;
+    if (needTable && !ensure_bo(&_computeTableBO, &_computeTableMap, 4096, "table"))
+        return NO;
+    if (needBytes && !ensure_bo(&_computeBytesBO, &_computeBytesMap, 8u * 4096u, "bytes"))
+        return NO;
+    if (batchBytes > 0) {
+        const size_t wantBatch = batchBytes > 16384u ? ((batchBytes + 4095u) & ~(size_t)4095u) : 16384u;
+        if (!ensure_bo(&_computeBatchBO, NULL, wantBatch, "batch"))
+            return NO;
+    }
+    if (!_computeCmdBuf) {
+        _computeCmdBuf = nx_cmd_create(256);
+        if (!_computeCmdBuf) {
+            nx_fail(err, @"NativeXe: nx_cmd_create failed");
+            return NO;
+        }
     }
     return YES;
 }
@@ -1900,9 +1986,11 @@ static int nx_function_set_constants(NXFunction *fn, MTLFunctionConstantValues *
 - (void)nx_setSignaledValue:(uint64_t)value
 {
     NSMutableArray *fire = nil;
+    uint64_t sigVal = 0;
     [_cond lock];
     if (value > _signaledValue)
         _signaledValue = value;
+    sigVal = _signaledValue;
     for (NXEventNotification *n in _notifications) {
         if (!n->_fired && _signaledValue >= n->_value) {
             n->_fired = YES;
@@ -1916,10 +2004,9 @@ static int nx_function_set_constants(NXFunction *fn, MTLFunctionConstantValues *
     for (NXEventNotification *n in fire) {
         MTLSharedEventListener *listener = n->_listener;
         dispatch_queue_t q = listener ? listener.dispatchQueue : dispatch_get_main_queue();
-        uint64_t v = value;
         MTLSharedEventNotificationBlock blk = n->_block;
         dispatch_async(q, ^{
-            blk(self, v);
+            blk(self, sigVal);
         });
     }
 }

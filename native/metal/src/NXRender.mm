@@ -915,6 +915,12 @@ int nx_render_batch_flush_async(nx_render_batch *b, nx_render_async_wait *outWai
     char berr[256] = {};
     const uint64_t t0 = clock_gettime_nsec_np(CLOCK_UPTIME_RAW);
     uint32_t handle = 0;
+    uint64_t tl_seq = 0;
+    if (outWait && b->dev->_renderTimeline) {
+        tl_seq = ++b->dev->_renderTimelineSeq;
+        sub.signal_timeline = b->dev->_renderTimeline;
+        sub.signal_value = tl_seq;
+    }
     __sync_synchronize();
     int r = nx_submit_async(b->dev->_dev, &sub, &handle, berr, sizeof(berr));
     const uint64_t t_sub_done = clock_gettime_nsec_np(CLOCK_UPTIME_RAW);
@@ -927,6 +933,7 @@ int nx_render_batch_flush_async(nx_render_batch *b, nx_render_async_wait *outWai
         outWait->dev = b->dev;
         outWait->slot = b->slot;
         outWait->batch_handle = handle;
+        outWait->timeline_seq = tl_seq;
         outWait->draws = f_draws;
         outWait->bos = f_bos;
         outWait->reason = f_reason;
@@ -977,7 +984,10 @@ int nx_render_async_wait_complete(const nx_render_async_wait *w, NSError **err)
     uint64_t wait_us = 0;
     const uint64_t t_wstart = clock_gettime_nsec_np(CLOCK_UPTIME_RAW);
     const uint64_t q_us = t_wstart > w->submit_done_ns ? (t_wstart - w->submit_done_ns) / 1000ull : 0;
-    int r = nx_wait_handle(w->dev->_dev, w->batch_handle, &wait_us, berr, sizeof(berr));
+    int r = (w->timeline_seq && w->dev->_renderTimeline)
+        ? nx_timeline_wait(w->dev->_dev, w->dev->_renderTimeline, w->timeline_seq,
+                           5000000000ull, &wait_us, berr, sizeof(berr))
+        : nx_wait_handle(w->dev->_dev, w->batch_handle, &wait_us, berr, sizeof(berr));
     const uint64_t dt_us = (clock_gettime_nsec_np(CLOCK_UPTIME_RAW) - w->t0_ns) / 1000ull;
     dispatch_semaphore_signal(w->dev->_renderSlotFree[w->slot]);
     nx_batch_metrics m = { w->draws, w->bos, w->reason, w->fresh_up_n, w->fresh_up_kb,
@@ -1743,34 +1753,61 @@ int nx_render_batch_flush(nx_render_batch *b, NSError **err)
                         const uint32_t nty1 = std::min<uint32_t>(snapTilesY - 1u, (ny1 - 1u) >> kSnapTileShift);
                         const uint64_t xMask = tile_mask(ntx0, ntx1);
                         for (uint32_t ty = nty0; ty <= nty1; ty++) {
-                            const uint64_t bits = dirtyRow[ty] & xMask;
-                            if (!bits)
-                                continue;
-                            const uint32_t rtx0 = (uint32_t)__builtin_ctzll(bits);
-                            const uint32_t rtx1 = 63u - (uint32_t)__builtin_clzll(bits);
-                            if (nCopy > 0) {
-                                NxTileRect &prev = copyTiles[nCopy - 1];
-                                const bool adj = (prev.ty1 + 1u == ty);
-                                const bool same = (prev.tx0 == rtx0 && prev.tx1 == rtx1);
-                                const bool close = (rtx0 <= prev.tx1 + 1u && prev.tx0 <= rtx1 + 1u);
-                                const uint32_t ux0 = std::min(prev.tx0, rtx0);
-                                const uint32_t ux1 = std::max(prev.tx1, rtx1);
-                                const uint32_t newSpan = ux1 - ux0 + 1u;
-                                const uint32_t prevSpan = prev.tx1 - prev.tx0 + 1u;
-                                if (adj && (same || (close && newSpan <= prevSpan + 2u) || nCopy == kMaxDirtyRects)) {
-                                    prev.tx0 = ux0;
-                                    prev.tx1 = ux1;
-                                    prev.ty1 = ty;
-                                    continue;
+                            uint64_t rem = dirtyRow[ty] & xMask;
+                            while (rem) {
+                                /* 按连续 bit run 切分，避免同行左右两端脏块合并后重拷整条空白横带。 */
+                                const uint32_t rtx0 = (uint32_t)__builtin_ctzll(rem);
+                                const uint64_t shifted = rem >> rtx0;
+                                const uint32_t runLen = (shifted == ~0ull) ? (64u - rtx0) : (uint32_t)__builtin_ctzll(~shifted);
+                                const uint32_t rtx1 = rtx0 + runLen - 1u;
+                                rem &= (runLen >= 64u) ? 0ull : ~(((1ull << runLen) - 1ull) << rtx0);
+
+                                bool merged = false;
+                                for (int ci = (int)nCopy - 1; ci >= 0; ci--) {
+                                    NxTileRect &prev = copyTiles[ci];
+                                    if (prev.ty1 + 1u != ty)
+                                        continue;
+                                    const bool same = (prev.tx0 == rtx0 && prev.tx1 == rtx1);
+                                    const bool close = (rtx0 <= prev.tx1 + 1u && prev.tx0 <= rtx1 + 1u);
+                                    const uint32_t ux0 = std::min(prev.tx0, rtx0);
+                                    const uint32_t ux1 = std::max(prev.tx1, rtx1);
+                                    const uint32_t newSpan = ux1 - ux0 + 1u;
+                                    const uint32_t prevSpan = prev.tx1 - prev.tx0 + 1u;
+                                    if (same || (close && newSpan <= prevSpan + 2u)) {
+                                        prev.tx0 = ux0;
+                                        prev.tx1 = ux1;
+                                        prev.ty1 = ty;
+                                        merged = true;
+                                        break;
+                                    }
                                 }
-                            }
-                            if (nCopy < kMaxDirtyRects) {
-                                copyTiles[nCopy++] = { rtx0, ty, rtx1, ty };
-                            } else {
-                                NxTileRect &last = copyTiles[kMaxDirtyRects - 1];
-                                last.tx0 = std::min(last.tx0, rtx0);
-                                last.tx1 = std::max(last.tx1, rtx1);
-                                last.ty1 = ty;
+                                if (merged)
+                                    continue;
+                                if (nCopy < kMaxDirtyRects) {
+                                    copyTiles[nCopy++] = { rtx0, ty, rtx1, ty };
+                                } else {
+                                    /* 达到上限时合并到面积增量最小的矩形，避免盲目拉通整行。 */
+                                    unsigned best = kMaxDirtyRects - 1u;
+                                    uint32_t bestDelta = UINT32_MAX;
+                                    for (unsigned ci = 0; ci < kMaxDirtyRects; ci++) {
+                                        const NxTileRect &cand = copyTiles[ci];
+                                        const uint32_t ux0 = std::min(cand.tx0, rtx0);
+                                        const uint32_t ux1 = std::max(cand.tx1, rtx1);
+                                        const uint32_t uy0 = cand.ty0;
+                                        const uint32_t uy1 = ty;
+                                        const uint32_t oldA = (cand.tx1 - cand.tx0 + 1u) * (cand.ty1 - cand.ty0 + 1u);
+                                        const uint32_t newA = (ux1 - ux0 + 1u) * (uy1 - uy0 + 1u);
+                                        const uint32_t delta = newA > oldA ? (newA - oldA) : 0u;
+                                        if (delta < bestDelta) {
+                                            bestDelta = delta;
+                                            best = ci;
+                                        }
+                                    }
+                                    NxTileRect &dst = copyTiles[best];
+                                    dst.tx0 = std::min(dst.tx0, rtx0);
+                                    dst.tx1 = std::max(dst.tx1, rtx1);
+                                    dst.ty1 = ty;
+                                }
                             }
                         }
                         for (unsigned i = 0; i < nCopy; i++) {

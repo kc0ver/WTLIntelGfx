@@ -40,18 +40,18 @@
 
 参考来源：`UniXNU/NativeMetal`（`SubmitManifestFlex` / 零拷贝 IOVA / UBWC）、`NullMoth/nvidia-macos-driver`（本仓库只读 [plugin/NVMTLObjects.m](../../plugin/NVMTLObjects.m) 的 `vram_tag` / `surface-remark`）、`WTLIntelGfx` / `ArrowWhatever` / `samwu07/xegfx-thinkbook14plus-mtl`（`ANV` 增量状态 / `BLT` / `userptr` 修复）。
 
-- [ ] **P2.1 `vram_tag` 同 GPU 跨进程免拷贝**：参考 `plugin/NVMTLObjects.m:1299`。**已探测受限**：`renderD128` 上 `GEM_FLINK` 与 `/dev/dri/card0` 均为 `EACCES`，需内核侧支持 `IOSurface -> GEM` 导出或主节点权限后方可落地。
-- [x] **P2.2a `I915_EXEC_BLT` 硬件拷贝原语**（`native/xe-cmd/src/nx_state_blt.cpp` + `tests/m3_blt_copy.cpp` 真机 **PASS**，`bad=0`；`2880×1800` 热态 `exec=29–96 µs` / `wait=1.05–1.12 ms`、`10 MB` `wait=0.64 ms`；已接入 `NXBlit.mm` `>= 64 KiB` 单级 2D Tile4 拷贝）。
-- [x] **P2.2b 减少/搬离 `NXRender` `copyPs`**：`m4-fix63` 落地 `2 × 2 MiB` BT 窗口 512 切片池 + 多脏区；`m4-fix64` 提 BO 上限至 `512` 并用 `copy-who:` 抓出 19/19 为 `fixed_frag_lpf_cpf` 整屏过拷贝；`m4-fix65` 落地 `64×64` 懒同步脏瓦片位图（`dirtyRow[64]` + `±64px` pad），登录 `cp` 从 `4.7–5.0M → 0.0M`（`wait -83%`），桌面 `d=24.6` `cp` 从 `8.7–9.9M → 1.4M`（`avg=2861 µs`）；后续可评估缩小 `kSnapPad` 或 `EXEC_FENCE` 串接 `BLT`。
-- [ ] **P2.3 增量 `3DSTATE_*` + persistent batch pool**：避免每笔 draw 全量重发状态与频繁分配/释放临时 BO。
-- [ ] **P2.4 真异步 fence / timeline**：摆脱 `_execQueue → _waitQueue` 串行 `GEM_WAIT` 模型（视 `xg_drm_sync` 或内核演进能力推进）。
-- [ ] **P2.5 评估上游新版 `XeGfx` 内核**：若后续获得匹配本机 `8086:7D51` 且含 `userptr` / `pmap_recycle_page` / SLPC 修复的开源内核树，独立评估升级（不与 `native/` 改动混在同一次试验中）。
+- [x] **P2.1 `vram_tag` 同 GPU 跨进程免拷贝**：`m4-fix70` 已落地 `backend` `'N' 0x44/0x45`（`nx_bo_flink` / `nx_bo_open_flink`）与 `NXVramTag` 生产/消费路径（`m4-fix80` 实机 `flink=8/4`）；`m4-fix87` 补齐 `colorTexture1`（MRT）发布并跳过已为 flink 的外来 BO。
+- [x] **P2.2a `I915_EXEC_BLT` 硬件拷贝原语**（`native/xe-cmd/src/nx_state_blt.cpp` + `tests/m3_blt_copy.cpp` 真机 **PASS**，`bad=0`；`2880×1800` 热态 `exec=29–96 µs` / `wait=1.05–1.12 ms`、`10 MB` `wait=0.64 ms`；已接入 `NXBlit.mm` `>= 64 KiB` 单级 2D Tile4 拷贝；`m4-fix87` 补齐 `uint32_t` 溢出校验并复用持久化 BLT batch BO）。
+- [x] **P2.2b 减少/搬离 `NXRender` `copyPs`**：`m4-fix63` 落地 `2 × 2 MiB` BT 窗口 512 切片池 + 多脏区；`m4-fix64` 提 BO 上限至 `512` 并用 `copy-who:` 抓出 19/19 为 `fixed_frag_lpf_cpf` 整屏过拷贝；`m4-fix65` 落地 `64×64` 懒同步脏瓦片位图（`dirtyRow[64]` + `±64px` pad），登录 `cp` 从 `4.7–5.0M → 0.0M`（`wait -83%`），桌面 `d=24.6` `cp` 从 `8.7–9.9M → 1.4M`（`avg=2861 µs`）；当前工作区 `NXRender.mm` 补齐按连续 bit run 切分与最小面积合并（离线 `m4_offline_checks` PASS，待武装复测）；后续可评估缩小 `kSnapPad` 或 `EXEC_FENCE` 串接 `BLT`。
+- [ ] **P2.3 增量 `3DSTATE_*` + persistent batch pool**：已完成安全固定功能包跳过（`m4-fix69`：`full=257 dw → skipped=128 dw`，`-50%`，保留 `MULTISAMPLE`/`SAMPLE_MASK`）、`WC` BO 池与 `g_nx_vm_lock`（`m4-fix66`）、render 3 槽复用池，以及 **`m4-fix87` compute/BLT 持久化复用池**（`_computeStateBO`/`_computeTableBO`/`_computeBytesBO`/`_computeBatchBO`/`_computeCmdBuf`，真机 12/12 M3 + `m3_blt_copy` PASS）与 `tests/m4_offline_checks.cpp` 离线守护；进一步跳过不变 `3DSTATE_*`（如 `PRIMITIVE_REPLICATION`/`VF_STATISTICS`/`BTP_{HS,DS,GS}`/`DRAWING_RECTANGLE`）待真机上屏逐包二分验证。
+- [x] **P2.4 真异步 fence / timeline（底层 + 异步 render 队列接入）**：真机 `8086:7D51` 已证实 `I915_PARAM_HAS_EXEC_TIMELINE_FENCES=1`、`DRM_CAP_SYNCOBJ=1`、`DRM_CAP_SYNCOBJ_TIMELINE=1`、`GEM_CREATE_EXT_SET_PAT(3)=OK`、`GEM_FLINK=OK`；`m4_timeline_probe` 实测单次 `exec=15–47 µs / wait=100–212 µs` 与跨引擎 `RENDER(5) → BLT(wait 5, sig 6)` PASS；`m4-fix88` 已在 `nx_backend.h` / `backend/xnu-i915` 落地 `nx_timeline_*` API 并接入 `NXDevice` / `NXRender` 异步 render batch 完成等待（保留 `GEM_WAIT` 回退）。
+- [ ] **P2.5 评估上游新版 `XeGfx` 内核**：只读核查仓库 `shim/src/fbsd/xg_vm.c:1794-1838` 已确认 `vm_fault_quick_hold_pages()` 重叠 hold 不转移归属（旧 `IOMemoryDescriptor` 整段长驻 wired）；若后续获得匹配本机 `8086:7D51` 且含 `userptr` / `pmap_recycle_page` / SLPC 修复的开源内核树，独立评估升级（不与 `native/` 改动混在同一次试验中）。
 
 ### P3：扩大进程放开范围（系统 App 兼容性收尾）
 
 当前 `-SecurityAgent` + `!*` 已可顺利登录并加载 24 种进程，暴露的非致命缺口按需补齐：
-- [ ] `iconservicesagent` / `Spotlight`：~~`fmt=90`（`RGB10A2Unorm`）~~（`m3-fix62` 已修复）；`iconservicesagent` 已在 `m4-fix70..m4-fix80` 完整上 GPU 并实机验证通过（`0` `NativeXe: error:`、`0` `TextureIOError Code=6`、`0` `foreign-fn:`，5 张 `1024×1024` 图标无瑕疵，Apps 面板日历恢复）；仍待处理 `Spotlight` `compute encoder without dispatch`（注意 `m3_async_submit` 与 `m3_submit_state` 依赖它作为错误触发用例）。
-- [ ] `VTDecoderXPCService` / `efilogin-helper`：定位并处理 `error: not implemented (M1)`。
+- [ ] `iconservicesagent` / `Spotlight`：~~`fmt=90`（`RGB10A2Unorm`）~~（`m3-fix62` 已修复）；`iconservicesagent` 已在 `m4-fix70..m4-fix80` 完整上 GPU 并实机验证通过（`0` `NativeXe: error:`、`0` `TextureIOError Code=6`、`0` `foreign-fn:`，5 张 `1024×1024` 图标无瑕疵，Apps 面板日历恢复）；仍待处理 `Spotlight` `compute encoder without dispatch`（注意 `m3_async_submit` 与 `m3_submit_state` 明确断言空 compute encoder 报错，变更前须同步更新契约与测试）。
+- [x] `VTDecoderXPCService` / `efilogin-helper` `error: not implemented (M1)`：已在 `native/` 中清零（无残留匹配）。
 - [ ] `SecurityAgent`（登录窗口）：在 `LoginUIKit` → `AvatarKit -[AVTView initWithFrame:options:]` → `VFX` 崩溃（`SIGSEGV` at `0x18`，之前伴随 `RenderBox precondition failure` 和 `-[NXTexture setPurgeableState:]` stub）。修好前**必须保持 `-SecurityAgent` 排除**。
 
 ## 3. 安全红线与已知坑（每次改动前必核）

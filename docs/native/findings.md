@@ -815,6 +815,36 @@ id dev = [[NSClassFromString(@"NVMTLDevice") alloc] initWithAcceleratorPort:svc]
   - `Kernel-2026-12-26-082126.panic`：`pmap_enter_options + 0x941` page fault（`CR2: 0xffffff8053731678`, `pid 1158: Antigravity Helper`, uptime `749s`），**发生时 `WindowServer` 未启用 GPU 加速（`iop_ok=0`）**，仅 `XeGfx 0.0.48` 加载且 `iconservicesagent` / 离线测试运行；
   - 结合 `230915` / `215406`（`pmap_recycle_page: page 0x1800xxxxx is referenced`）与 `211023`（`Zone: maps use-after-free`），而 4 KiB quarantine `bad=0`，问题指向非 4 KiB 池路径（重点排查 `wtl-scratch` `xg_vm.c` `vm_fault_quick_hold_pages()` 重叠 hold / `pmap` 映射生命周期）。
 
+### 22.13 `m4-fix87` 离线推进与内核/同步核查（2026-12-26，软件安全模式未装机）
+
+- **当前机器状态**：`/Library/GPUBundles/nvmtl-allow.txt` 含 `2026-12-26 09:39:57` crash guard（`-WindowServer`），`XeGfx` kext 未加载（仅 `XeGfxIntelFB 0.10.6` 与 `XeGfxAGDC 0.1.1`），`09:40` 两次 `WindowServer` 崩溃均在 `CoreDisplay_CreateDisplayForCGXDisplayDevice`（armed 后被 `-WindowServer` 拒绝的已知断言）。工作区原有未提交改动：`backend/xnu-i915/src/nx_backend_xnu.cpp`（`I915_GEM_CREATE_EXT_SET_PAT(3)`）与 `native/metal/src/NXRender.mm`（`dirtyRow` 连续 bit run 切分与最小面积合并）。
+- **`m4-fix87` 改动（零警告构建至 `out/m4-fix87/metal/NXMTLDriver`，尚未装机实测）**：
+  1. **P2.3 Compute / BLT 持久化复用池**（`NXMetal.h` / `NXDevice.mm` / `NXCommandBuffer.mm` / `NXBlit.mm`）：新增 `_computeStateBO`（64 KiB）、`_computeTableBO`（4 KiB）、`_computeBytesBO`（8×4 KiB）、`_computeBatchBO`（16 KiB 起按需扩容）与 `_computeCmdBuf`，消除每次 compute dispatch 与 `I915_EXEC_BLT` copy 的 `nx_bo_alloc`/`nx_bo_map`/`nx_bo_free` 与 `nx_cmd_create`/`destroy`；compute `bos[]` 从 `96` 扩至 `128` 并将静默丢弃改为 `-ENOMEM`。
+  2. **P2.1 / P2.4 细节修复**（`NXCommandBuffer.mm` / `NXDevice.mm`）：`nx_ws_mark_pending` 与 `nx_vram_tag_publish` 补齐 2-RT MRT `colorTexture1`（发布前跳过已为 `_isFlink` 的外来 BO）；`NXSharedEvent nx_setSignaledValue:` 通知回调改为传回锁内快照 `_signaledValue`；`nx_state_blt.cpp` 将 `src_x + width` 等边界判断改为减法防 `uint32_t` 溢出。
+  3. **CPU-only 离线回归 `tests/m4_offline_checks.cpp`**：无需 `XeGfx`，用 Mesa `gen125_pack.h` 验证 render 不变量（`full=257 dw → skipped=128 dw, -50%`；`MULTISAMPLE`/`SAMPLE_MASK` 必发；`NonPerspectiveBarycentricEnable`；`CutIndex` `0xffff`/`0xffffffff`；2-RT MRT `BT[1]=0x1a40` 与 null `SURFTYPE_NULL`；非法参数拒绝）、BLT 8B 对齐与溢出拒绝、compute 命令流与 `dirtyRow` run 切分/溢出覆盖。
+- **离线验证**：`out/m4-fix87/metal/NXMTLDriver` 构建成功；`m4_offline_checks: PASS`；`m3_submit_state: PASS`。
+- **只读核查结论**：
+  - **P2.4（syncobj / timeline fence）**：`shim/src/xnu/xg_fd.cpp:125-170` 已实现 `DRM_IOCTL_SYNCOBJ_WAIT` / `DRM_IOCTL_SYNCOBJ_TIMELINE_WAIT` 的 `CLOCK_MONOTONIC` → `ktime` 时钟重基准，且 `backend/xnu-i915/include/uapi/i915_drm.h:1355` 含 `DRM_I915_GEM_EXECBUFFER_EXT_TIMELINE_FENCES`；下次武装后可先探测 `I915_PARAM_HAS_EXEC_TIMELINE_FENCES` / `DRM_CAP_SYNCOBJ_TIMELINE` 再设计接入。
+  - **P2.5（`xg_vm.c`）**：仓库只读 `shim/src/fbsd/xg_vm.c:1794-1838` 证实 `vm_fault_quick_hold_pages()` 在页重叠时仅给旧 run `ref_count++` 而不转移 hold 归属，导致旧 `IOMemoryDescriptor` 整段长驻 wired（与 `pmap_recycle_page` / `pmap_enter_options` panic 一致）。
+  - **P3**：`native/` 中已无 `not implemented (M1)` 报错路径；`Spotlight` 的 `compute encoder without dispatch` 因 `m3_submit_state` 与 `m3_async_submit` 明确断言报错而暂保留。
+
+### 22.14 真机 `--no-ws` 验证、`m4-fix88` P2.4 Timeline Syncobj 落地（2026-12-26 16:15）
+
+- **能力实测（`arm-gpu.sh --no-ws`，`stage=7 agdc=1 fb=1 heads_piped=16`，`tests/m4_caps_probe.cpp`）**：
+  - `I915_PARAM_CHIPSET_ID = 0x7D51 (32081)`、`HAS_EXEC_SOFTPIN = 1`、`HAS_EXEC_FENCE = 1`、`HAS_EXEC_TIMELINE_FENCES = 1`；
+  - `DRM_CAP_SYNCOBJ = 1`、`DRM_CAP_SYNCOBJ_TIMELINE = 1`、`SYNCOBJ_TIMELINE_WAIT(signaled) = OK`；
+  - `GEM_CREATE_EXT_SET_PAT(3) = OK`、`NX_DRM_IOCTL_GEM_FLINK('N', 0x44) = OK`。
+- **P2.4 探针实测（`tests/m4_timeline_probe.cpp`）**：
+  - `I915_EXECBUFFER_EXT_TIMELINE_FENCES` + `SYNCOBJ_TIMELINE_WAIT`（无 `GEM_WAIT`）：`pt=1..4` 读回全 `OK`（稳态 `exec=15–47 µs`、`wait=100–212 µs`），`SYNCOBJ_QUERY = 4`；
+  - 跨引擎依赖 `RENDER(signal 5) → BLT(wait 5, signal 6)` 读回 `0xbbbb0006`（`PASS`）。
+- **`m4-fix88` 改动（零警告构建至 `out/m4-fix88/metal/NXMTLDriver`，尚未装机重启 `WindowServer`）**：
+  - `backend/include/nx_backend.h` / `backend/xnu-i915/src/nx_backend_xnu.cpp`：新增 `nx_device_has_timeline` / `nx_timeline_create/destroy/wait/query` 与 `nx_submit.{wait_timeline,wait_value,signal_timeline,signal_value}`（zero-init 安全，挂载 `I915_EXEC_USE_EXTENSIONS` + `TIMELINE_FENCES`）。
+  - `native/metal/src/{NXMetal.h,NXDevice.mm,NXRender.mm}`：`NXDevice` 持有 `_renderTimeline` / `_renderTimelineSeq`，异步 render batch 提交触发递增 seq，`_waitQueue` 优先走 `nx_timeline_wait`（不支持时回退 `nx_wait_handle`）。
+- **真机回归结果（全部 `TOTAL_FAIL=0`）**：
+  - `m4-fix87`：12/12 M3 GPU 回归 **PASS**、`m3_blt_copy` **PASS**（`LIN->LIN` / `LIN->Tile4` / `Tile4->LIN` / `Tile4->Tile4 777×555` 全 `bad=0`）。
+  - `m4-fix88`：`m4_backend_timeline` **PASS**（`RENDER->BLT wait=128us q=2 readback=0xbbbb0002`）、12/12 M3 GPU 回归 **PASS**。
+- **尚未执行**：安装 `out/m4-fix88/metal/NXMTLDriver.bundle` 并重启 `WindowServer` 做上屏验收（会注销当前会话，需用户确认后执行）；以及进一步 P2.3 逐包二分跳过不变 `3DSTATE_*`、P3 `SecurityAgent` 与 §4 剩余 UI 问题排查。
+
 
 
 

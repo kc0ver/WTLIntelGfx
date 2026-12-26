@@ -147,4 +147,6 @@
   - `m4-fix77`：`fragmentFunction == nil` 仅模板管线自动合成并缓存 `nx_empty_fs`；
   - `m4-fix78`–`m4-fix79`：`RT1` barrier/flush 与 `hasStencil` flush 修正；
   - `m4-fix80`：`3DSTATE_VF` 开启 Metal primitive restart（`CutIndex` `0xffff` / `0xffffffff`），彻底修复 5 张真实 `1024×1024` 图标破碎与 Apps 面板日历图标显示（`iconservicesagent` `0` error / `0` `TextureIOError`）。
+  - `m4-fix87`（真机 12/12 M3 + `m3_blt_copy` PASS）：新增设备级 compute/BLT 持久化复用池（`_computeStateBO` / `_computeTableBO` / `_computeBytesBO` / `_computeBatchBO` / `_computeCmdBuf`），compute `bos[]` 扩至 `128` 并将静默丢弃改为 `-ENOMEM`；`nx_ws_mark_pending` / `nx_vram_tag_publish` 补齐 2-RT MRT `colorTexture1`；`NXSharedEvent` 通知回调改为传递锁内 `_signaledValue`；`nx_state_blt.cpp` 防 `uint32_t` 溢出。
+  - `m4-fix88`（P2.4）：`NXDevice` 持有 `_renderTimeline` / `_renderTimelineSeq`；异步 render batch 提交通过 `signal_timeline` 触发递增 seq，`_waitQueue` 优先走 `nx_timeline_wait`（不支持时回退 `GEM_WAIT`）。
 - 全程：NSError 统一用 `NXErrorDomain`（见 `docs/native/conventions.md`）。

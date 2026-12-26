@@ -177,29 +177,31 @@ typedef void (^NXBlitOperation)(void);
                 bp.width = (uint32_t)(rowBytes / bpp);
                 bp.height = (uint32_t)rows;
                 bp.bpp = bpp;
-                nx_cmd_buf *cb = nx_cmd_create(32);
-                nx_bo *batch = cb ? nx_bo_alloc(_device->_dev, 4096, nullptr, 0) : nullptr;
-                if (cb && batch && nx_cmd_blt_copy(cb, &bp) == 0 && nx_cmd_blt_end(cb) == 0) {
-                    __sync_synchronize();
-                    nx_bo *bos[3] = { sourceSpan.texture->_bo, destinationSpan.texture->_bo, batch };
-                    uint8_t wr[3] = { 0, 1, 0 };
-                    nx_submit sub{};
-                    sub.ring = NX_RING_COPY;
-                    sub.cmd = nx_cmd_data(cb);
-                    sub.cmd_dwords = nx_cmd_len(cb);
-                    sub.bos = bos;
-                    sub.n_bos = 3;
-                    sub.bo_writable = wr;
-                    char berr[128] = {};
-                    const int r = nx_submit_exec(_device->_dev, &sub, berr, sizeof(berr));
-                    nx_bo_free(_device->_dev, batch);
-                    nx_cmd_destroy(cb);
-                    if (r == 0)
-                        return;
-                    nx_oslog_msg("blt-copy fallback to CPU (%s)", berr);
-                } else {
-                    if (batch) nx_bo_free(_device->_dev, batch);
-                    if (cb) nx_cmd_destroy(cb);
+                if ([_device nx_ensureComputeScratchNeedState:NO
+                                                    needTable:NO
+                                                    needBytes:NO
+                                                   batchBytes:4096
+                                                        error:NULL]) {
+                    nx_cmd_buf *cb = _device->_computeCmdBuf;
+                    nx_bo *batch = _device->_computeBatchBO;
+                    nx_cmd_reset(cb);
+                    if (cb && batch && nx_cmd_blt_copy(cb, &bp) == 0 && nx_cmd_blt_end(cb) == 0) {
+                        __sync_synchronize();
+                        nx_bo *bos[3] = { sourceSpan.texture->_bo, destinationSpan.texture->_bo, batch };
+                        uint8_t wr[3] = { 0, 1, 0 };
+                        nx_submit sub{};
+                        sub.ring = NX_RING_COPY;
+                        sub.cmd = nx_cmd_data(cb);
+                        sub.cmd_dwords = nx_cmd_len(cb);
+                        sub.bos = bos;
+                        sub.n_bos = 3;
+                        sub.bo_writable = wr;
+                        char berr[128] = {};
+                        const int r = nx_submit_exec(_device->_dev, &sub, berr, sizeof(berr));
+                        if (r == 0)
+                            return;
+                        nx_oslog_msg("blt-copy fallback to CPU (%s)", berr);
+                    }
                 }
             }
         }

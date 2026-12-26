@@ -96,6 +96,10 @@ bash tests/build_m1.sh
 
 | 用例 | 做什么 | 通过标准 |
 |---|---|---|
+| `m4_offline_checks` | CPU-only 离线校验 `nx_cmd_render_draw` 不变量（`MULTISAMPLE`/`SAMPLE_MASK` 必发、`NonPerspectiveBarycentricEnable`、`CutIndex`、2-RT MRT、`batch_flags`）、`nx_cmd_blt_copy` 8B 对齐与溢出拒绝、`nx_cmd_emit_compute` 与 `dirtyRow` bit-run 切分/合并 | **PASS（2026-12-26，`m4-fix87`，无需 `XeGfx`）**：`render invariants: ok (full=257 dw, skipped=128 dw, -50%)`、`blt/compute/dirty runs: ok`、`m4_offline_checks: PASS` |
+| `m4_caps_probe` | 探测 `8086:7D51` 上 `HAS_EXEC_TIMELINE_FENCES`、`DRM_CAP_SYNCOBJ_TIMELINE`、`GEM_CREATE_EXT_SET_PAT(3)`、`GEM_FLINK` | **PASS（2026-12-26 真机）**：全部返回 `1` / `OK` |
+| `m4_timeline_probe` | 裸 ioctl 验证 `TIMELINE_FENCES` + `SYNCOBJ_TIMELINE_WAIT`（无 `GEM_WAIT`）与跨引擎 `RENDER → BLT` 依赖 | **PASS（2026-12-26 真机）**：`exec=15–47 µs / wait=100–212 µs`、`cross-engine=0xbbbb0006` |
+| `m4_backend_timeline` | 通过 `nx_backend.h` 验证 `nx_timeline_*` 与跨引擎 `RENDER → BLT` 依赖 | **PASS（2026-12-26 真机）**：`RENDER->BLT wait=128us q=2 readback=0xbbbb0002` |
 | `m4_perf` | 记录桌面帧率与 CPU 时间 | GPU 帧率 ≥ 60 fps（120 Hz 面板），CPU 占用不高于上游 Vulkan 路径 |
 
 ## 约定

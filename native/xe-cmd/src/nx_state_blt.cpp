@@ -69,11 +69,14 @@ extern "C" int nx_cmd_blt_copy(nx_cmd_buf *c, const nx_cmd_blt_copy_params *p)
         return -ENOTSUP;
     if (!nx_blt_tiling_ok(&p->src, p->bpp) || !nx_blt_tiling_ok(&p->dst, p->bpp))
         return -EINVAL;
-    if (p->src_x + p->width > p->src.width || p->src_y + p->height > p->src.height ||
-        p->dst_x + p->width > p->dst.width || p->dst_y + p->height > p->dst.height)
+    if (p->src_x > p->src.width || p->width > p->src.width - p->src_x ||
+        p->src_y > p->src.height || p->height > p->src.height - p->src_y ||
+        p->dst_x > p->dst.width || p->width > p->dst.width - p->dst_x ||
+        p->dst_y > p->dst.height || p->height > p->dst.height - p->dst_y)
         return -EINVAL;
     if (p->src_x > 32767u || p->src_y > 32767u ||
-        p->dst_x + p->width > 32767u || p->dst_y + p->height > 32767u)
+        p->dst_x > 32767u || p->width > 32767u - p->dst_x ||
+        p->dst_y > 32767u || p->height > 32767u - p->dst_y)
         return -EINVAL;
 
     NxBltGenUserData ud{};
