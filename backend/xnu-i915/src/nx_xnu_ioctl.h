@@ -27,8 +27,10 @@ struct nx_drm_munmap {
     uint64_t size;
 };
 
-#define NX_DRM_IOCTL_MMAP    _IOWR('N', 0x40, struct nx_drm_mmap)
-#define NX_DRM_IOCTL_MUNMAP  _IOW('N', 0x41, struct nx_drm_munmap)
+#define NX_DRM_IOCTL_MMAP      _IOWR('N', 0x40, struct nx_drm_mmap)
+#define NX_DRM_IOCTL_MUNMAP    _IOW('N', 0x41, struct nx_drm_munmap)
+#define NX_DRM_IOCTL_GEM_FLINK _IOWR('N', 0x44, struct drm_gem_flink)
+#define NX_DRM_IOCTL_GEM_OPEN  _IOWR('N', 0x45, struct drm_gem_open)
 
 int nx_xnu_open(const char *path, int flags);
 int nx_xnu_ioctl(int fd, unsigned long request, void *arg);

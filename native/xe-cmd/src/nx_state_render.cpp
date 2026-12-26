@@ -60,6 +60,7 @@ constexpr uint32_t kOffPSConstants = 0x1400;  /* 16 × 64B PS constant surface s
 constexpr uint32_t kOffBindTable = 0x1800;    /* PS 绑定表（池 base 对齐 4KB，偏移 32B 对齐） */
 constexpr uint32_t kOffVSBindTable = 0x1900;  /* VS 绑定表 */
 constexpr uint32_t kOffScratch = 0x1A00;      /* reserved (WM_HZ_OP 需要的 PostSync 目标) */
+constexpr uint32_t kOffSurface1 = 0x1A40;     /* RT1 RENDER_SURFACE_STATE（64B 对齐） */
 
 static_assert(kOffTextures + 64 * 32 <= kOffSamplers, "texture surface table overflow");
 static_assert(kOffSamplers + kSamplerEntryBytes * NX_MAX_RENDER_SAMPLERS <= kOffBorderColors,
@@ -71,6 +72,8 @@ static_assert(kOffBindTable == NX_CMD_OFF_BIND_TABLE, "bind table offset mismatc
 static_assert(kOffBindTable % 32 == 0 && kOffVSBindTable % 32 == 0, "binding table misaligned");
 static_assert(kOffPSConstants + 64 * NX_MAX_RENDER_BUFFERS <= NX_CMD_STATE_MEM_SIZE,
               "state layout overflow");
+static_assert(kOffSurface1 + 64 <= NX_CMD_RENDER_SLICE_STRIDE,
+              "RT1 surface state overflows render slice stride");
 static_assert(kOffScratch <= NX_CMD_RENDER_SLICE_STRIDE,
               "render slice stride smaller than used state layout");
 
@@ -934,15 +937,42 @@ extern "C" int nx_cmd_render_draw(nx_cmd_buf *c, const nx_cmd_draw_3d *d)
         ((uint64_t)ksp2.prog_offset & 63ull) != 0)
         return -EINVAL;
 
+    const uint32_t rt_count = d->pipe.ps.color_target_count >= 2 ? 2u : 1u;
+    const nx_cmd_blend &config1 = d->blend1;
+    if (d->has_rt1) {
+        if (config1.disable_mask > 0xf ||
+            (config1.enabled &&
+             ((unsigned)config1.rgb_op >= NX_BLEND_OP_COUNT || (unsigned)config1.alpha_op >= NX_BLEND_OP_COUNT ||
+              (unsigned)config1.src_rgb >= NX_BLEND_FACTOR_COUNT || (unsigned)config1.dst_rgb >= NX_BLEND_FACTOR_COUNT ||
+              (unsigned)config1.src_alpha >= NX_BLEND_FACTOR_COUNT || (unsigned)config1.dst_alpha >= NX_BLEND_FACTOR_COUNT)))
+            return -EINVAL;
+        if (d->rt1.addr && (nx_render_isl_format(d->rt1.format) == ISL_FORMAT_UNSUPPORTED ||
+                            (d->rt1.addr & 4095ull) != 0 ||
+                            !d->rt1.width || !d->rt1.height || !d->rt1.pitch))
+            return -ENOTSUP;
+    }
     /* ---- 写状态内存：surface state / dynamic state / 绑定表（仅清实际使用的前 kOffScratch 字节） ---- */
     memset(state, 0, kOffScratch);
     if (!nx_fill_surface_state(dev, state + kOffSurface, &d->rt, mocs,
                                ISL_SURF_USAGE_RENDER_TARGET_BIT))
         return -ENOTSUP;
     unsigned vs_entries = 0;
-    unsigned ps_entries = 1; /* BTI 0 = color render target */
+    unsigned ps_entries = rt_count; /* BTI 0..(rt_count-1) = color render targets */
     uint32_t *ps_table = reinterpret_cast<uint32_t *>(state + kOffBindTable);
     ps_table[0] = slice_off + kOffSurface;
+    if (rt_count == 2) {
+        memset(state + kOffSurface1, 0, 64);
+        if (d->has_rt1 && d->rt1.addr) {
+            if (!nx_fill_surface_state(dev, state + kOffSurface1, &d->rt1, mocs,
+                                       ISL_SURF_USAGE_RENDER_TARGET_BIT))
+                return -ENOTSUP;
+        } else {
+            struct GFX125_RENDER_SURFACE_STATE null_ss{};
+            null_ss.SurfaceType = (enum GFX125_STATE_SURFACE_TYPE)SURFTYPE_NULL;
+            GFX125_RENDER_SURFACE_STATE_pack(nullptr, state + kOffSurface1, &null_ss);
+        }
+        ps_table[1] = slice_off + kOffSurface1;
+    }
     int const_ret = nx_fill_constant_surfaces(dev, state, slice_off, d->vs_constants,
                                               kOffVSBindTable, kOffVSConstants, &vs_entries);
     if (const_ret)
@@ -1026,10 +1056,47 @@ extern "C" int nx_cmd_render_draw(nx_cmd_buf *c, const nx_cmd_draw_3d *d)
             entry.DestinationAlphaBlendFactor = factors[config.dst_alpha];
         }
     }
+    struct GFX125_BLEND_STATE_ENTRY entry1{};
+    entry1.WriteDisableRed = 1;
+    entry1.WriteDisableGreen = 1;
+    entry1.WriteDisableBlue = 1;
+    entry1.WriteDisableAlpha = 1;
+    if (rt_count == 2 && d->has_rt1 && d->rt1.addr) {
+        entry1.WriteDisableRed = config1.disable_mask & 1;
+        entry1.WriteDisableGreen = config1.disable_mask & 2;
+        entry1.WriteDisableBlue = config1.disable_mask & 4;
+        entry1.WriteDisableAlpha = config1.disable_mask & 8;
+        entry1.PreBlendColorClampEnable = true;
+        entry1.PostBlendColorClampEnable = true;
+        entry1.ColorClampRange = COLORCLAMP_RTFORMAT;
+        entry1.SourceBlendFactor = BLENDFACTOR_ONE;
+        entry1.DestinationBlendFactor = BLENDFACTOR_ZERO;
+        entry1.SourceAlphaBlendFactor = BLENDFACTOR_ONE;
+        entry1.DestinationAlphaBlendFactor = BLENDFACTOR_ZERO;
+        if (config1.enabled) {
+            entry1.ColorBufferBlendEnable = true;
+            entry1.ColorBlendFunction = ops[config1.rgb_op];
+            entry1.AlphaBlendFunction = ops[config1.alpha_op];
+            if (config1.rgb_op >= NX_BLEND_MIN) {
+                entry1.DestinationBlendFactor = BLENDFACTOR_ONE;
+            } else {
+                entry1.SourceBlendFactor = factors[config1.src_rgb];
+                entry1.DestinationBlendFactor = factors[config1.dst_rgb];
+            }
+            if (config1.alpha_op >= NX_BLEND_MIN) {
+                entry1.DestinationAlphaBlendFactor = BLENDFACTOR_ONE;
+            } else {
+                entry1.SourceAlphaBlendFactor = factors[config1.src_alpha];
+                entry1.DestinationAlphaBlendFactor = factors[config1.dst_alpha];
+            }
+        }
+    }
     struct GFX125_BLEND_STATE blend{};
-    blend.IndependentAlphaBlendEnable = config.enabled;
+    blend.IndependentAlphaBlendEnable = config.enabled || (rt_count == 2 && d->has_rt1 && config1.enabled);
     GFX125_BLEND_STATE_pack(nullptr, state + kOffBlend, &blend);
     GFX125_BLEND_STATE_ENTRY_pack(nullptr, state + kOffBlend + 4, &entry);
+    if (rt_count == 2)
+        GFX125_BLEND_STATE_ENTRY_pack(nullptr, state + kOffBlend + 4 + GFX125_BLEND_STATE_ENTRY_length * 4, &entry1);
     {
         struct GFX125_COLOR_CALC_STATE cc{};
         cc.BlendConstantColorRed = d->blend_color[0];
@@ -1407,8 +1474,9 @@ extern "C" int nx_cmd_render_draw(nx_cmd_buf *c, const nx_cmd_draw_3d *d)
                            GFX125_3DSTATE_BLEND_STATE_POINTERS_pack);
         if (ret) return ret;
         struct GFX125_3DSTATE_PS_BLEND pb = { GFX125_3DSTATE_PS_BLEND_header };
-        pb.HasWriteableRT = config.disable_mask != 0xf;
-        pb.ColorBufferBlendEnable = entry.ColorBufferBlendEnable;
+        const bool rt1_writeable = rt_count == 2 && d->has_rt1 && d->rt1.addr && config1.disable_mask != 0xf;
+        pb.HasWriteableRT = config.disable_mask != 0xf || rt1_writeable;
+        pb.ColorBufferBlendEnable = entry.ColorBufferBlendEnable || (rt_count == 2 && entry1.ColorBufferBlendEnable);
         pb.IndependentAlphaBlendEnable = blend.IndependentAlphaBlendEnable;
         pb.SourceBlendFactor = entry.SourceBlendFactor;
         pb.DestinationBlendFactor = entry.DestinationBlendFactor;
@@ -1566,6 +1634,11 @@ extern "C" int nx_cmd_render_draw(nx_cmd_buf *c, const nx_cmd_draw_3d *d)
 
         struct GFX125_3DSTATE_VF vf = { GFX125_3DSTATE_VF_header };
         vf.GeometryDistributionEnable = false;
+        /* Metal 规范中索引绘制始终开启 primitive restart（UInt16: 0xFFFF, UInt32: 0xFFFFFFFF）。 */
+        if (indices.index_size) {
+            vf.IndexedDrawCutIndexEnable = true;
+            vf.CutIndex = (indices.index_size == 2) ? 0xffffu : 0xffffffffu;
+        }
         ret = nx_pack_emit(c, GFX125_3DSTATE_VF_length, vf, GFX125_3DSTATE_VF_pack);
         if (ret) return ret;
 

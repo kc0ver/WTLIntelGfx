@@ -50,7 +50,7 @@
 ### P3：扩大进程放开范围（系统 App 兼容性收尾）
 
 当前 `-SecurityAgent` + `!*` 已可顺利登录并加载 24 种进程，暴露的非致命缺口按需补齐：
-- [ ] `iconservicesagent` / `Spotlight`：~~`fmt=90`（`RGB10A2Unorm`）~~（`m3-fix62` 已修复，用户确认 Spotlight「应用程序」图标已显示）；仍待处理 `externFunctionNames` / 链接函数（`_outerGorS` / `_conv3x3sym` / `_asgDown*` / `_lanczosUp*`）与 `NXCommandBuffer.mm:471` 空 `compute encoder without dispatch`（注意 `m3_async_submit` 与 `m3_submit_state` 依赖空 compute encoder 作为人为错误触发用例，放开时需同步迁移这两项测试）。
+- [ ] `iconservicesagent` / `Spotlight`：~~`fmt=90`（`RGB10A2Unorm`）~~（`m3-fix62` 已修复）；`iconservicesagent` 已在 `m4-fix70..m4-fix80` 完整上 GPU 并实机验证通过（`0` `NativeXe: error:`、`0` `TextureIOError Code=6`、`0` `foreign-fn:`，5 张 `1024×1024` 图标无瑕疵，Apps 面板日历恢复）；仍待处理 `Spotlight` `compute encoder without dispatch`（注意 `m3_async_submit` 与 `m3_submit_state` 依赖它作为错误触发用例）。
 - [ ] `VTDecoderXPCService` / `efilogin-helper`：定位并处理 `error: not implemented (M1)`。
 - [ ] `SecurityAgent`（登录窗口）：在 `LoginUIKit` → `AvatarKit -[AVTView initWithFrame:options:]` → `VFX` 崩溃（`SIGSEGV` at `0x18`，之前伴随 `RenderBox precondition failure` 和 `-[NXTexture setPurgeableState:]` stub）。修好前**必须保持 `-SecurityAgent` 排除**。
 
@@ -69,8 +69,8 @@
 - [ ] **窗口左上角三色按钮（红/黄/绿）异常**：点击缩小按钮时三个按钮都会消失；附截图显示 Antigravity 标题栏红/黄/绿三颗圆点内无 `×`/`-`/`⤢` 符号（待排查对应 App / `WindowServer` 符号图层混合或裁剪）。
 - [ ] **Safari 工具栏下载按钮消失**：截图显示 Safari 右上液态玻璃工具栏胶囊左侧（分享按钮左旁）空白，下载图标不可见（待排查 `Safari` 日志 / SF Symbol 或遮罩纹理路径）。
 - [ ] **Dock 右键菜单透明无模糊**：截图显示菜单背后桌面壁纸/文字（如 `显示最近使用的项目` 后方的输入框文字）清晰透出、完全无高斯模糊；用户确认在 `m4-fix65` **之前版本就存在**（非懒同步脏瓦片回归），待抓右键点击时的 `WindowServer` / `Dock` 模糊管线排查。
-- [ ] **Spotlight「应用程序」中「日历」App 图标空白**：其余图标与「应用程序」背景毛玻璃均正常，唯独动态绘制日期的「日历」图标缺失（待排查 `Spotlight` / `Calendar` 动态图标渲染或 `iconservicesagent` 排除的影响）。
-- [ ] **切换时鼠标光标撕裂**（内核侧）：源于已安装的 `XeGfxIntelFB 0.10.4`（本机无对应内核源码树，无法在 `native/` 侧修复）。
+- [x] **Spotlight「应用程序」中「日历」App 图标空白**：`m4-fix80` 重启 `WindowServer` 后已实机确认正常显示。
+- [x] **切换时鼠标光标撕裂**（内核侧）：`XeGfxIntelFB 0.10.6`（3-slot `128×128` 光标 + `clflush`/`mfence`）已实机验证修复。
 - [ ] **访达左上角 Liquid Glass 白色高光闪烁**：此前已确认在 `noshmseed` / `noshmstage` 下均存在（详见 [findings.md](findings.md)）。
-- [ ] **`iconservicesagent` 仍处于白名单排除**：缺 `_outerGorS` / `_innerGorS` / `_conv3x3sym` / `_asgDown*` / `_lanczosUp*` 链接函数（`Spotlight` 在 `m3-fix62` 补齐 `RGB10A2Unorm (90)` 后「应用程序」图标已正常显示）。
+- [x] **`iconservicesagent` GPU 渲染与图标破碎**：`m4-fix71..m4-fix80` 已打通 stitcher / `newRPS4` / 2-RT MRT / `MTLLinkedFunctions`+`specializedName` / `nx_empty_fs` / `hasStencil` flush / `CutIndex` primitive restart，实机 5 张图标与 Apps 面板日历全部正常。
 - [ ] **`SecurityAgent` 仍处于白名单排除**：`LoginUIKit → AvatarKit → VFX` 崩溃，修复前**禁止放行**。

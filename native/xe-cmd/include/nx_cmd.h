@@ -379,6 +379,9 @@ typedef struct nx_cmd_draw_3d {
     nx_cmd_index_buffer indices;
     nx_cmd_blend blend;
     float blend_color[4];
+    uint32_t has_rt1;               /* 1 = rt1/blend1 有效（color attachment 1） */
+    nx_cmd_render_target rt1;
+    nx_cmd_blend blend1;
 } nx_cmd_draw_3d;
 
 /* 发一次完整 3D 绘制（M2 每次全量重发状态）：

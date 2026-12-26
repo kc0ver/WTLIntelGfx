@@ -68,6 +68,8 @@ struct nx_bo {
     void *map;          // nx_bo_map 成功后保持到 nx_bo_free
     uint64_t map_flag;  // I915_MMAP_OFFSET_WC / I915_MMAP_OFFSET_WB（0 = 未映射）
     bool userptr;       // GEM_USERPTR：map 是调用方的页，不能 munmap
+    bool foreign;       // GEM_OPEN：外部共享 BO，不进 bo_pool、不 munmap
+    uint32_t flink_name;// 缓存的 GEM_FLINK 全局名（0 = 未导出）
 };
 
 struct nx_device {
@@ -405,10 +407,96 @@ extern "C" nx_bo *nx_bo_import_host(nx_device *d, void *addr, size_t size, char 
     return bo;
 }
 
+extern "C" int nx_bo_flink(nx_device *d, nx_bo *bo, uint32_t *out_name, char *err, size_t errlen)
+{
+    if (!d || d->fd < 0 || !bo || !out_name) {
+        nx_err(err, errlen, "nx_bo_flink: bad argument");
+        return -EINVAL;
+    }
+    if (bo->flink_name != 0) {
+        *out_name = bo->flink_name;
+        return 0;
+    }
+    drm_gem_flink fl{};
+    fl.handle = bo->handle;
+    pthread_mutex_lock(&g_nx_vm_lock);
+    const int ret = nx_xnu_ioctl(d->fd, NX_DRM_IOCTL_GEM_FLINK, &fl);
+    const int fl_err = ret < 0 ? errno : 0;
+    pthread_mutex_unlock(&g_nx_vm_lock);
+    if (ret < 0 || fl.name == 0) {
+        nx_err(err, errlen, "nx_bo_flink: %s", fl_err ? strerror(fl_err) : "zero name");
+        return fl_err ? -fl_err : -EIO;
+    }
+    bo->flink_name = fl.name;
+    *out_name = fl.name;
+    return 0;
+}
+
+extern "C" nx_bo *nx_bo_open_flink(nx_device *d, uint32_t name, size_t min_size, char *err, size_t errlen)
+{
+    if (!d || d->fd < 0 || name == 0) {
+        nx_err(err, errlen, "nx_bo_open_flink: bad argument");
+        return NULL;
+    }
+    drm_gem_open op{};
+    op.name = name;
+    pthread_mutex_lock(&g_nx_vm_lock);
+    const int ret = nx_xnu_ioctl(d->fd, NX_DRM_IOCTL_GEM_OPEN, &op);
+    const int op_err = ret < 0 ? errno : 0;
+    pthread_mutex_unlock(&g_nx_vm_lock);
+    if (ret < 0 || op.handle == 0) {
+        nx_err(err, errlen, "nx_bo_open_flink(%u): %s", name, op_err ? strerror(op_err) : "bad handle");
+        return NULL;
+    }
+    if (min_size > 0 && op.size < min_size) {
+        drm_gem_close cls{};
+        cls.handle = op.handle;
+        pthread_mutex_lock(&g_nx_vm_lock);
+        (void)nx_xnu_ioctl(d->fd, DRM_IOCTL_GEM_CLOSE, &cls);
+        pthread_mutex_unlock(&g_nx_vm_lock);
+        nx_err(err, errlen, "nx_bo_open_flink(%u): size %llu < %zu", name, (unsigned long long)op.size, min_size);
+        return NULL;
+    }
+    nx_bo *bo = (nx_bo *)calloc(1, sizeof(*bo));
+    if (!bo) {
+        drm_gem_close cls{};
+        cls.handle = op.handle;
+        pthread_mutex_lock(&g_nx_vm_lock);
+        (void)nx_xnu_ioctl(d->fd, DRM_IOCTL_GEM_CLOSE, &cls);
+        pthread_mutex_unlock(&g_nx_vm_lock);
+        nx_err(err, errlen, "nx_bo_open_flink: out of memory");
+        return NULL;
+    }
+    const uint64_t va_size = nx_align_up((size_t)op.size, kNxVaAlign);
+    nx_dev_lock(d);
+    const uint64_t va = nx_va_alloc_locked(d, va_size);
+    nx_dev_unlock(d);
+    if (!va) {
+        drm_gem_close cls{};
+        cls.handle = op.handle;
+        pthread_mutex_lock(&g_nx_vm_lock);
+        (void)nx_xnu_ioctl(d->fd, DRM_IOCTL_GEM_CLOSE, &cls);
+        pthread_mutex_unlock(&g_nx_vm_lock);
+        free(bo);
+        nx_err(err, errlen, "nx_bo_open_flink: ppGTT VA space exhausted");
+        return NULL;
+    }
+    bo->dev = d;
+    bo->handle = op.handle;
+    bo->size = (size_t)op.size;
+    bo->map = NULL;
+    bo->foreign = true;
+    bo->flink_name = name;
+    bo->gpu_va = va;
+    bo->va_size = va_size;
+    return bo;
+}
+
 static void nx_bo_destroy_real(nx_device *d, nx_bo *bo)
 {
     void *map = bo->map;
     const bool userptr = bo->userptr;
+    const bool foreign = bo->foreign;
     const size_t size = bo->size;
     const uint32_t handle = bo->handle;
     const uint64_t gpu_va = bo->gpu_va;
@@ -420,7 +508,7 @@ static void nx_bo_destroy_real(nx_device *d, nx_bo *bo)
     int close_ret = -1;
     bool did_munmap = false;
     pthread_mutex_lock(&g_nx_vm_lock);
-    if (map && !userptr && fd >= 0) {
+    if (map && !userptr && !foreign && fd >= 0) {
         nx_drm_munmap mun{};
         mun.addr = (uint64_t)(uintptr_t)map;
         mun.size = size;
@@ -451,7 +539,7 @@ extern "C" void nx_bo_free(nx_device *d, nx_bo *bo)
         return;
     std::vector<nx_bo *> evicted;
     bool pooled = false;
-    if (d && !bo->userptr && bo->map && bo->map_flag == I915_MMAP_OFFSET_WC &&
+    if (d && !bo->userptr && !bo->foreign && bo->map && bo->map_flag == I915_MMAP_OFFSET_WC &&
         bo->size <= kNxBoPoolMaxItem) {
         nx_dev_lock(d);
         if (!d->closing) {

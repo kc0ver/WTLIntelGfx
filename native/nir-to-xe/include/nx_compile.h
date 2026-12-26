@@ -81,6 +81,7 @@ typedef struct nx_ps_meta {
     uint32_t uses_nonperspective_interp_modes;
     uint32_t barycentric_interp_modes;
     uint32_t max_threads_per_psd_minus1; /* devinfo.max_threads_per_psd - 1 */
+    uint32_t color_target_count;         /* 活跃 color render target 数量（0/1 = 单 RT0；2 = RT0+RT1） */
     uint8_t varying_locations[NX_MAX_VARYING_SOURCES]; /* user varying + 1, indexed by FS input */
 } nx_ps_meta;
 

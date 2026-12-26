@@ -137,6 +137,14 @@
   clear / draw / `endEncoding`、`NXTexture` 绑定 IOSurface、`setViewport:`、`loadAction=Load/Clear`；
   `tests/m2_clear.m` + `tests/m2_triangle.m`（512 绿像素）；`NXProtocolStub.mm` 给未实现的 `MTL*`
   协议 selector 装 no-op/nil/0 兜底。**未完成**：WindowServer 上屏、`'XGDR'` 转发通路验证。
-- M3（阶段暂停，2026-12-25 `m3-fix35`）：混合、深度/模板、多纹理/采样器、`MTLFence`、mipmap/LOD、函数常量、异步双队列提交、WS 完成标记（`wsmark`）及 `RenderTarget` 定向 `IOSurface` 缓存均已实现；真机桌面上屏无 8×8 花屏，Dock 与输入法流畅度有明显进步，但距离稳定 60 Hz 日用仍有差距。
-  未决问题：打开「地图」仍触发 WindowServer `SIGABRT`（`compute_average_luma`）、拖动「系统信息」窗口存在视觉暂留、终端/系统信息侧栏文字缺失、IOSurface `GEM_USERPTR` 长跑 `pmap_recycle_page` panic 待 ≥1 小时验证，以及 2D 数组/立方纹理、3D mip、阴影采样、间接绘制、MRT。详见 [M3 交接](../../docs/native/m3-handoff.md)。
+- M3（阶段暂停，2026-12-25 `m3-fix35`）：混合、深度/模板、多纹理/采样器、`MTLFence`、mipmap/LOD、函数常量、异步双队列提交、WS 完成标记（`wsmark`）及 `RenderTarget` 定向 `IOSurface` 缓存均已实现；详见 [M3 交接](../../docs/native/m3-handoff.md)。
+- M4 进展（2026-12-26 `m4-fix80` 实机已验证）：
+  - `m4-fix70`：`flink` 跨进程零拷贝共享 BO（`nx_bo_flink` / `nx_bo_open_flink`，XNU `'N' 0x44/0x45`）；
+  - `m4-fix71`–`m4-fix72`：Apple stitcher 桥接、`newDefaultLibrary` / `newBinaryArchiveWithDescriptor:` 防护及 `bitCodeHash`/`label`/`externFunctionNames`；
+  - `m4-fix73`：补齐 `newRenderPipelineStateWithDescriptor:options:reflection:error:` 与 2 个 `completionHandler` 重载，允许禁用 `colorAttachments[1..7]`（`writeMask == MTLColorWriteMaskNone`）；
+  - `m4-fix74`：最小 2-RT MRT（`colorAttachments[1]`、`NXSC-v3`）；
+  - `m4-fix75`–`m4-fix76`：`MTLLinkedFunctions`（`functions`/`privateFunctions`/`groups`）+ `specializedName` 别名；
+  - `m4-fix77`：`fragmentFunction == nil` 仅模板管线自动合成并缓存 `nx_empty_fs`；
+  - `m4-fix78`–`m4-fix79`：`RT1` barrier/flush 与 `hasStencil` flush 修正；
+  - `m4-fix80`：`3DSTATE_VF` 开启 Metal primitive restart（`CutIndex` `0xffff` / `0xffffffff`），彻底修复 5 张真实 `1024×1024` 图标破碎与 Apps 面板日历图标显示（`iconservicesagent` `0` error / `0` `TextureIOError`）。
 - 全程：NSError 统一用 `NXErrorDomain`（见 `docs/native/conventions.md`）。

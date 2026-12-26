@@ -108,6 +108,57 @@ void nx_ws_mark_ready(NXCommandBuffer *cb)
     os_unfair_lock_unlock(&g_nx_ws_mark_lock);
 }
 
+static bool nx_cb_vram_tag_enabled(void)
+{
+    static int is_ws = -1;
+    if (is_ws < 0) {
+        const char *me = getprogname();
+        is_ws = (me && strcmp(me, "WindowServer") == 0) ? 1 : 0;
+    }
+    if (is_ws)
+        return false; /* 只有客户端生产者发布 NXVramTag，WindowServer 为消费者 */
+    static std::atomic<uint64_t> last_chk{0};
+    static std::atomic<int> enabled{1};
+    const uint64_t now = clock_gettime_nsec_np(CLOCK_UPTIME_RAW);
+    uint64_t prev = last_chk.load(std::memory_order_relaxed);
+    if (now - prev > 1000000000ull &&
+        last_chk.compare_exchange_strong(prev, now, std::memory_order_relaxed)) {
+        enabled.store(access("/Library/XeGfx/novramtag", F_OK) != 0 ? 1 : 0, std::memory_order_relaxed);
+    }
+    return enabled.load(std::memory_order_relaxed) != 0;
+}
+
+static void nx_vram_tag_publish(NXCommandBuffer *cb)
+{
+    if (!cb || !cb->_device || !cb->_device->_dev || !cb->_encoders.count || !nx_cb_vram_tag_enabled())
+        return;
+    for (id enc in cb->_encoders) {
+        if (![enc isKindOfClass:[NXRenderCommandEncoder class]])
+            continue;
+        NXTexture *ct = ((NXRenderCommandEncoder *)enc)->_colorTexture;
+        if (!ct || !ct->_surface || !ct->_bo)
+            continue;
+        uint32_t flink = 0;
+        char ferr[128] = {};
+        if (nx_bo_flink(cb->_device->_dev, ct->_bo, &flink, ferr, sizeof(ferr)) != 0 || flink == 0)
+            continue;
+        struct nx_vram_tag tag{};
+        tag.magic = NX_VRAM_TAG_MAGIC;
+        tag.flink = flink;
+        tag.seed = IOSurfaceGetSeed(ct->_surface);
+        tag.width = (uint32_t)ct->_width;
+        tag.height = (uint32_t)ct->_height;
+        tag.bpr = (uint32_t)ct->_bytesPerRow;
+        tag.fmt = (uint32_t)ct->_pixelFormat;
+        tag.plane = (uint32_t)ct->_surfacePlane;
+        CFDataRef data = CFDataCreate(kCFAllocatorDefault, (const UInt8 *)&tag, sizeof(tag));
+        if (data) {
+            IOSurfaceSetValue(ct->_surface, CFSTR("NXVramTag"), data);
+            CFRelease(data);
+        }
+    }
+}
+
 } // namespace
 
 @implementation NXBuffer
@@ -940,6 +991,7 @@ void nx_ws_mark_ready(NXCommandBuffer *cb)
         return nil;
     }
     NXTexture *color = (NXTexture *)tex;
+    NXTexture *color1 = nil;
     NXTexture *depth = nil;
     NXTexture *stencil = nil;
     auto fail_msg = ^id(NSString *msg) {
@@ -947,6 +999,14 @@ void nx_ws_mark_ready(NXCommandBuffer *cb)
         _error = nx_make_error(msg);
         return nil;
     };
+    MTLRenderPassColorAttachmentDescriptor *ca1 = renderPassDescriptor.colorAttachments[1];
+    if (ca1 && ca1.texture) {
+        if (![ca1.texture isKindOfClass:[NXTexture class]] || ca1.texture.device != _device)
+            return fail_msg(@"NativeXe: render pass color attachment 1 is not an NXTexture of this device");
+        color1 = (NXTexture *)ca1.texture;
+        if (ca1.level >= color1.mipmapLevelCount)
+            return fail_msg(@"NativeXe: color attachment 1 level out of range");
+    }
     if (color->_device != _device)
         return fail_msg(@"NativeXe: color attachment belongs to another device");
     if (ca.slice || ca.depthPlane) {
@@ -1014,15 +1074,20 @@ void nx_ws_mark_ready(NXCommandBuffer *cb)
     e->_colorLevel = ca.level;
     e->_colorSlice = ca.slice;
     e->_colorDepthPlane = ca.depthPlane;
+    e->_colorTexture1 = color1;
+    e->_colorLevel1 = color1 ? ca1.level : 0;
     e->_depthTexture = depth;
     e->_stencilTexture = stencil;
     e->_loadAction = ca.loadAction;
     e->_storeAction = ca.storeAction;
+    e->_loadAction1 = color1 ? ca1.loadAction : MTLLoadActionDontCare;
+    e->_storeAction1 = color1 ? ca1.storeAction : MTLStoreActionDontCare;
     e->_depthLoadAction = da ? da.loadAction : MTLLoadActionDontCare;
     e->_depthStoreAction = da ? da.storeAction : MTLStoreActionDontCare;
     e->_stencilLoadAction = sa ? sa.loadAction : MTLLoadActionDontCare;
     e->_stencilStoreAction = sa ? sa.storeAction : MTLStoreActionDontCare;
     e->_clearColor = ca.clearColor;
+    e->_clearColor1 = color1 ? ca1.clearColor : MTLClearColorMake(0, 0, 0, 0);
     e->_clearDepth = da ? da.clearDepth : 1.0;
     e->_clearStencil = sa ? sa.clearStencil : 0;
     e->_stencilRefFront = 0;
@@ -1183,8 +1248,10 @@ void nx_ws_mark_ready(NXCommandBuffer *cb)
                 finalErr = werr;
             }
         }
-        if (finalRet == 0)
+        if (finalRet == 0) {
             _gpuEndTime = (double)clock_gettime_nsec_np(CLOCK_UPTIME_RAW) / 1e9;
+            nx_vram_tag_publish(self);
+        }
         nx_ws_mark_ready(self);
 
         NSArray *completed = nil;

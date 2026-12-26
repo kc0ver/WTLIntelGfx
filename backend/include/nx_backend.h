@@ -28,6 +28,10 @@ nx_bo *nx_bo_alloc(nx_device *d, size_t size, char *err, size_t errlen);
 /* 把调用进程一段页对齐、页大小整数倍的用户内存直接包成 BO（i915 GEM_USERPTR）：
  * 典型用法是 IOSurface 的页，GPU 写入后 CPU/WindowServer 直接可见。 */
 nx_bo *nx_bo_import_host(nx_device *d, void *addr, size_t size, char *err, size_t errlen);
+/* 跨进程共享 GEM BO（需内核支持 XG_DRM_IOCTL_GEM_FLINK / OPEN，XNU 'N' 0x44/0x45）：
+ * nx_bo_flink 导出全局名（结果缓存于 bo）；nx_bo_open_flink 按名打开为只读/共享外来的 BO（释放时仅 GEM_CLOSE）。 */
+int nx_bo_flink(nx_device *d, nx_bo *bo, uint32_t *out_name, char *err, size_t errlen);
+nx_bo *nx_bo_open_flink(nx_device *d, uint32_t name, size_t min_size, char *err, size_t errlen);
 void nx_bo_free(nx_device *d, nx_bo *bo);
 /* CPU 映射；失败 NULL。i915 后端用 GEM_MMAP_OFFSET(WC) + mmap（XNU 上是 'N' 0x40）。 */
 void *nx_bo_map(nx_bo *bo);

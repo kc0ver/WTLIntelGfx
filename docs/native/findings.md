@@ -791,6 +791,30 @@ id dev = [[NSClassFromString(@"NVMTLDevice") alloc] initWithAcceleratorPort:svc]
   - 实机验证（`WindowServer[9698]`，`gt_min=2000`，备份 `/Library/XeGfx/backup-m1-plugin-20261225-214428-m4-fix68`）：**零色块**，桌面 `d=23.5–42.4` `enc=166–306 µs`（偶发 `484 µs`）、`exec=386–571 µs`、`avg=2.79–4.07 ms`、`vm-stat: pool_hit=6490/6986`（**92.9%**）、`rt-surf-stat=96.0%`、`shm-stat: hits=471(skip=0) byp=0 avg_cp=1.94 ms`、`r=200/0/0/0`、`0 error / 0 draw-drop / 0 shm-bypass`。
   - 后续若需深究为何跳过 `MULTISAMPLE`/`SAMPLE_MASK` 会在 `8086:7D51` 触发色块，可单独拆分二者或检查其是否充当 `NX_CMD_DRAW_NO_END_STALL` 下的隐式管线同步/状态锁存。
 
+### 22.12 `m4-fix70..m4-fix80`：`iconservicesagent` 全链路 GPU 化、`CutIndex` 彻底修复图标破碎与 `08:21` panic（2026-12-26）
+
+- **`m4-fix70`–`m4-fix79` 关键补齐**：
+  - `m4-fix70`：`backend` 新增 `nx_bo_flink` / `nx_bo_open_flink`（XNU `'N' 0x44/0x45` 跨进程零拷贝共享 GEM BO，外来 BO 标记 `foreign=true`）；
+  - `m4-fix71`–`m4-fix72`：Apple stitcher 桥接、`newBinaryArchiveWithDescriptor:` 防护、补齐 `bitCodeHash`/`label`/`externFunctionNames`；
+  - `m4-fix73`：补齐 `newRenderPipelineStateWithDescriptor:options:reflection:error:` 及 2 个 `completionHandler` 重载，允许禁用 `colorAttachments[1..7]`；
+  - `m4-fix74`：最小 2-RT MRT（`nx_ps_meta.color_target_count`、`kOffSurface1 = 0x1A40`、`BLEND_STATE_ENTRY[1]`、`SURFTYPE_NULL` 回退），磁盘着色器缓存升至 `NXSC-v3|mesa-26.2.5`；
+  - `m4-fix75`–`m4-fix76`：`nx_air_linked_fn` / `MTLLinkedFunctions`（收集 `functions`/`privateFunctions`/`groups`）+ `specializedName` 别名（`881 → 0` 未解析 `custom_fn`）；
+  - `m4-fix77`：`fragmentFunction == nil` 仅模板管线自动合成并缓存 `nx_empty_fs`（`240 → 0` 失败）；
+  - `m4-fix78`–`m4-fix79`：补齐 `RT1` barrier/flush 跟踪并修正 `(hasDepth && hasStencil)` → `hasStencil` flush。
+- **`m4-fix80`（图标破碎根因修复）**：
+  - `native/xe-cmd/src/nx_state_render.cpp` `GFX125_3DSTATE_VF` 此前未启用 `IndexedDrawCutIndexEnable` / `CutIndex`；Metal 索引 `TriangleStrip`/`LineStrip` 始终使用 primitive restart（UInt16 `0xffff`、UInt32 `0xffffffff`），导致每段 strip 结束符被当成顶点拉出 rogue 三角形。开启后 5 张真实 `1024×1024` 图标（App Store / Safari / Terminal / Passwords / Calendar）与 `rb80_a.png` 全部无瑕疵。
+  - **实机验证**（`WindowServer[1808]`、`gt_min=2000`、`zcflip=1`、白名单含 `!Spotlight` / `!iconservicesagent`，装机签名 sha256 `07b79dab...`）：
+    - 用户确认：**图标不再破碎、Apps 面板日历已出现、性能略好于前版**；
+    - `debug.nvaccel_iop_ok: 2473`（`h4`），采样批次全部 `r=200/0/0/0`；
+    - `batch-stat`：轻载 `avg=1187us`（`max=3997us`），常规 `avg=2287–3884us`，重负载 `d=72–80 avg=5132–5554us max=20818–35048us upC=1.7–3.3(34.2–39.6MB)`；
+    - `shm-stat`：`hits=174(skip=2 recopy=164 flink=8/4) miss=26 reuse=168 byp=0 held=23 bytes=245MB avg(lock=10 cp=4072 ul=8)us max=85551us(2880x1578 f=80) avg=16.8MB`——流畅度瓶颈仍在 `Antigravity Helper` 未进白名单导致的 `2880×1578` CPU `recopy` 与 `upC=34–39MB/batch`；
+    - `iconservicesagent`：`0` `NativeXe: error:`、`0` `TextureIOError`、`0` `foreign-fn:`，5 分钟仅 `2` 次 `precondition failure`；
+    - `Spotlight`：仍有 `3` 次 `compute encoder without dispatch`；
+    - `XeGfx` 4 KiB quarantine：`ev=507,904 bad=0 leaked=0`（前一启动 `ev=2,650,112 bad=0 leaked=0`）。
+- **新增内核 panic 线索（`08:21:26`）**：
+  - `Kernel-2026-12-26-082126.panic`：`pmap_enter_options + 0x941` page fault（`CR2: 0xffffff8053731678`, `pid 1158: Antigravity Helper`, uptime `749s`），**发生时 `WindowServer` 未启用 GPU 加速（`iop_ok=0`）**，仅 `XeGfx 0.0.48` 加载且 `iconservicesagent` / 离线测试运行；
+  - 结合 `230915` / `215406`（`pmap_recycle_page: page 0x1800xxxxx is referenced`）与 `211023`（`Zone: maps use-after-free`），而 4 KiB quarantine `bad=0`，问题指向非 4 KiB 池路径（重点排查 `wtl-scratch` `xg_vm.c` `vm_fault_quick_hold_pages()` 重叠 hold / `pmap` 映射生命周期）。
+
 
 
 

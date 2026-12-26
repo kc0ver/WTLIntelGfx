@@ -1,6 +1,6 @@
-# HANDOFF — NativeXe（M3 已结项，进入 M4；当前装机：`m3-fix61`）
+# HANDOFF — NativeXe（M4 进行中；当前装机：`m4-fix80`）
 
-更新时间：2026-12-25 20:05（**M3 按用户决策在 ~27 分钟实测稳定后结项通过**；`m3-fix62` 已离线提交 `61600ad` 待装机）。工作区：`/Users/xiake/Desktop/nativexe`。
+更新时间：2026-12-26 08:31（`m4-fix70..m4-fix80` 已实机验证通过：图标零破碎、Apps 面板日历恢复、`iconservicesagent` 0 error）。工作区：`/Users/xiake/Desktop/nativexe`。
 接手前先读本文件，再读 `AGENTS.md`、`docs/native/breakthrough-plan.md`、`docs/native/findings.md`（尤其 §20–§21）、`docs/native/architecture.md`、`docs/native/milestones.md`。
 
 ## 1. 当前目标与硬约束
@@ -12,23 +12,20 @@
 - 提交路径唯一：i915 softpin（`EXEC_OBJECT_PINNED|SUPPORTS_48B_ADDRESS`）+ `I915_EXEC_NO_RELOC` + context；不编造 Mesa/genxml API。
 - 真机红线：保留 `/Library/XeGfx/autostart.disabled` 与 `org.nativexe.onscreenwatch`；NMXAccel 使用中绝不 `kmutil unload`；重启 WindowServer 前必须征得用户确认；**绝不在 `nvmtl-allow.txt` 放行 `SecurityAgent`**；仓库与提交中绝不写入 sudo 密码。
 
-## 2. 当前真机状态（`m4-fix69` 黄金基线运行中，收紧白名单）
+## 2. 当前真机状态（`m4-fix80` 实机运行中）
 
-- 当前加速桌面：`WindowServer[9698]`（`stage=7`、`fb=1`、`zcflip=1`、`iop_ok=27856`、`zc_flips=27856`、`debug.nvaccel_surface_gpu_on=0`、`debug.xegfx_gt_min=2000`）。
-- 已安装插件：`out/m4-fix69/metal/NXMTLDriver`（装机签名 sha256 `94dacad5...`，15/15 硬件回归全绿，已清理 `/Library/XeGfx/` 全部二分开关）。
-- `m4-fix69` + `gt_min=2000` 实机表现（详见 `docs/native/findings.md` §22.11）：`m4-fix68` 热切换确认 **`3DSTATE_MULTISAMPLE` + `3DSTATE_SAMPLE_MASK`** 是闪烁色块唯一罪魁（已保留每笔发射，仅 4 DW），永久跳过 `HS/TE/DS/STREAMOUT/GS`、`RASTER`、`CONSTANT_ALL`（`rt.mocs==0`）及 `skip_urb` 时的 `intel_get_urb_config`+`3DSTATE_SF`。**零色块**，桌面 `enc=166–306 µs`、`exec=386–571 µs`、`avg=2.79–4.07 ms`、`pool_hit=92.9%`、`rt-surf-stat=96.0%`、`shm-stat` `byp=0`、`0 error`。
-- 当前白名单 `/Library/GPUBundles/nvmtl-allow.txt`：**`!WindowServer` / `!Terminal` / `!System Information` / `!system_profiler`**（`system_profiler` 已恢复 `Metal Support: Metal 2`；原 `!*` 备份于 `/Library/XeGfx/nvmtl-allow.txt.bak-m4-allopen`）。
-- 回退备份：`/Library/XeGfx/backup-m1-plugin-20261225-214428-m4-fix68`（`m4-fix68`）、`/Library/XeGfx/backup-m1-plugin-20261225-213334`（`m4-fix66`）。
-- 待排查视觉问题：见 `docs/native/breakthrough-plan.md` §4（三色按钮、Safari 下载按钮、Dock 右键菜单无模糊、日历图标缺失等）。
-- 热关开关（无需重启 `WindowServer`）：
-  - 关闭 `wsmark`：`sudo sysctl -w debug.nvaccel_surface_gpu_on=0`
-  - 恢复默认最低频率：`sudo sysctl -w debug.xegfx_gt_min=800`
-  - 关闭懒同步脏瓦片位图：`sudo touch /Library/XeGfx/nolazysnap`
-  - 关闭 RT 定向 `IOSurface` 缓存：`sudo touch /Library/XeGfx/nosurfpin`
-  - 关闭 `shmem` staging 缓存：`sudo touch /Library/XeGfx/noshmstage`（或仅关 seed 跳过：`noshmseed`）
-  - 关闭多脏区列表：`sudo touch /Library/XeGfx/nodirtylist`
-  - 切换 `memcpy`：`sudo touch /Library/XeGfx/shmmemcpy`
-- 已安装 kext：`XeGfx 0.0.48`、`XeGfxIntelFB 0.10.4`、`XeGfxAGDC 0.1.1`、`XeGfxAccel 0.9`（无匹配本地内核源码树，`/Library/Developer/KDKs/` 为空）。
+- 当前加速桌面：`WindowServer[1808]`（`stage=7`、`agdc=1`、`fb=1`、`heads_piped=16`、`zcflip=1`、`iop_ok=2473`、`debug.xegfx_gt_min=2000`）。
+- 已安装插件：`out/m4-fix80/metal/NXMTLDriver`（构建 sha256 `b7a54b63...`，装机签名 sha256 `07b79dab...`）。
+- `m4-fix80` 实机表现（详见 `docs/native/findings.md` §22.12）：
+  - **全部图标无破碎、Apps 面板日历恢复、性能略好于前版**；
+  - `WindowServer` 采样批次全部 `r=200/0/0/0`；轻载 `avg=1187us`，常规 `avg=2287–3884us`，重负载 `avg=5132–5554us max=20818–35048us upC=34.2–39.6MB`；
+  - `shm-stat`：`hits=174(skip=2 recopy=164 flink=8/4) byp=0 avg(cp=4072us) max=85551us(2880x1578 f=80)`（`!Antigravity` 尚未入白名单，导致大量 `recopy` 与 `Antigravity Helper` 高 CPU）；
+  - `iconservicesagent`：`0` error / `0` `TextureIOError` / `0` `foreign-fn:` / 5 分钟仅 `2` 次 `precondition failure`；
+  - `Spotlight`：3× `compute encoder without dispatch`；
+  - `XeGfx` 4 KiB quarantine：`ev=507,904 bad=0 leaked=0`。
+- 当前白名单 `/Library/GPUBundles/nvmtl-allow.txt`：`!WindowServer` / `!Terminal` / `!System Information` / `!system_profiler` / `!Spotlight` / `!iconservicesagent`（`SecurityAgent` 严禁放行）。
+- 已发现的内核风险：`Kernel-2026-12-26-082126.panic`（`pmap_enter_options + 0x941`, `iop_ok=0` 时发生），待排查 `wtl-scratch` `xg_vm.c`（`vm_fault_quick_hold_pages()` 重叠 hold）。
+- 已安装 kext：`XeGfx 0.0.48`、`XeGfxIntelFB 0.10.6`（游标撕裂已修）、`XeGfxAGDC 0.1.1`、`XeGfxAccel 0.9`。
 
 ## 3. 本阶段已证实的关键突破（详见 `findings.md` §21）
 

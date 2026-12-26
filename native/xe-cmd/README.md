@@ -22,7 +22,7 @@
 
 参考实现：ANV 的 `genX_pipeline.c` / `genX_gfx_state.c` 发出的状态序列可以逐字节对照。
 
-单颜色目标可使用 alpha 混合、独立 RGB/alpha 方程、常量混合色和颜色写掩码。索引绘制通过 `3DSTATE_INDEX_BUFFER` 和带扩展参数的 `3DPRIMITIVE` 提交 16/32 位索引及基顶点、基实例。
+支持 2 个 color render target（`nx_cmd_draw_3d.has_rt1` / `rt1` / `blend1`，`kOffSurface1 = 0x1A40` 与 `BLEND_STATE_ENTRY[1]`，未绑定时回填 `SURFTYPE_NULL`）及 alpha 混合、独立 RGB/alpha 方程、常量混合色和颜色写掩码。索引绘制通过 `3DSTATE_INDEX_BUFFER` 和带扩展参数的 `3DPRIMITIVE` 提交 16/32 位索引及基顶点、基实例，并在 `3DSTATE_VF` 开启 Metal primitive restart（`IndexedDrawCutIndexEnable = true`，`CutIndex = 0xffff` / `0xffffffff`）。
 
 ## 文件
 
@@ -50,7 +50,7 @@ viewport / scissor 指针 → `3DSTATE_VERTEX_ELEMENTS` + `VF_STATISTICS/VF_SGVS
 状态内存（`nx_cmd_state_mem`，64 KB 页对齐 BO）布局：RT surface state `0x0`、CC_VIEWPORT `0x40`、
 BLEND_STATE `0x80`（entry `0x84`）、COLOR_CALC_STATE `0x100`、SCISSOR_RECT `0x140`、
 SF_CLIP_VIEWPORT `0x180`、采样纹理 surface state 32×64B `0x200`、sampler state 16×16B `0xa00`、
-border color state 16×64B `0xc00`、VS 常量 surface state 16×64B `0x1000`、PS 常量 surface state 16×64B `0x1400`、PS 绑定表 `0x1800`、VS 绑定表 `0x1900`。RT surface state 由 ISL `isl_surf_fill_state_s` 生成
+border color state 16×64B `0xc00`、VS 常量 surface state 16×64B `0x1000`、PS 常量 surface state 16×64B `0x1400`、PS 绑定表 `0x1800`、VS 绑定表 `0x1900`、RT1 surface state `0x1A40`。RT surface state 由 ISL `isl_surf_fill_state_s` 生成
 （`isl_view.swizzle = ISL_SWIZZLE_IDENTITY`）。
 
 M3 离屏绘制可通过 `nx_cmd_draw_3d` 提供一块顶点缓冲、按 VS 输入顺序排列的 Float、UChar4Normalized 或 UShort2 属性、

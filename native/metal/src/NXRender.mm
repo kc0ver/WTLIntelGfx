@@ -14,6 +14,7 @@
 #include <stdint.h>
 #include <stdlib.h>
 #include <string.h>
+#include <vector>
 
 namespace {
 
@@ -73,7 +74,8 @@ void nx_bind_render_constants(const nx_shader_bin &shader, const nx_mtl_buffer_b
 
 int nx_pipeline_compile_stage(NXDevice *dev, NXFunction *fn, nx_air_stage stage,
                               nx_shader_bin *out_bin, nx_bo **out_bo,
-                              nx_cmd_sampler *inlineSamplers, NSError **err)
+                              nx_cmd_sampler *inlineSamplers, NSError **err,
+                              NSArray *linked = nil)
 {
     if (!fn || !fn->_library || !fn->_library->_module) {
         nx_fail(err, @"NativeXe: render pipeline function has no library");
@@ -91,6 +93,28 @@ int nx_pipeline_compile_stage(NXDevice *dev, NXFunction *fn, nx_air_stage stage,
     if (fn->_funcConstantCount && fn->_funcConstants) {
         aopts.func_constants = (const nx_air_func_constant *)fn->_funcConstants.bytes;
         aopts.func_constant_count = fn->_funcConstantCount;
+    }
+    std::vector<nx_air_linked_fn> linkedFns;
+    for (id l in linked) {
+        if (![l isKindOfClass:[NXFunction class]])
+            continue;
+        NXFunction *lf = (NXFunction *)l;
+        if (!lf->_library || !lf->_library->_module || !lf->_name)
+            continue;
+        nx_air_linked_fn e{};
+        NSString *sym = lf->_specializedName.length ? lf->_specializedName : lf->_name;
+        e.symbol = sym.UTF8String;
+        e.module = lf->_library->_module;
+        e.index = lf->_index;
+        if (lf->_funcConstantCount && lf->_funcConstants) {
+            e.func_constants = (const nx_air_func_constant *)lf->_funcConstants.bytes;
+            e.func_constant_count = lf->_funcConstantCount;
+        }
+        linkedFns.push_back(e);
+    }
+    if (!linkedFns.empty()) {
+        aopts.linked = linkedFns.data();
+        aopts.linked_count = (uint32_t)linkedFns.size();
     }
     struct nir_shader *nir = nx_air_to_nir_ex(fn->_library->_module, fn->_index,
                                               opts, &aopts, e, sizeof(e));
@@ -250,11 +274,11 @@ nx_cmd_sampler nx_cmd_sampler_from_mtl(NXSamplerState *s)
     }
 
     int ret = nx_pipeline_compile_stage(_device, _vertexFunction, NX_AIR_STAGE_VERTEX,
-                                        &_vs_bin, &_vs_bo, nullptr, err);
+                                        &_vs_bin, &_vs_bo, nullptr, err, _vertexLinked);
     if (ret != 0)
         return ret;
     ret = nx_pipeline_compile_stage(_device, _fragmentFunction, NX_AIR_STAGE_FRAGMENT,
-                                    &_fs_bin, &_fs_bo, _inlineSamplers, err);
+                                    &_fs_bin, &_fs_bo, _inlineSamplers, err, _fragmentLinked);
     if (ret != 0) {
         if (_vs_bo) {
             nx_bo_free(_device->_dev, _vs_bo);
@@ -1060,6 +1084,35 @@ int nx_render_batch_flush(nx_render_batch *b, NSError **err)
     }
 
     const bool clearColor = _loadAction == MTLLoadActionClear;
+    const bool hasRT1 = _colorTexture1 && _colorTexture1->_bo &&
+                        nx_mtl_format_renderable(_colorTexture1->_pixelFormat);
+    nx_cmd_render_target rt1 = {};
+    if (hasRT1) {
+        rt1.addr = nx_bo_gpu_addr(_colorTexture1->_bo);
+        rt1.width = (uint32_t)_colorTexture1->_width;
+        rt1.height = (uint32_t)_colorTexture1->_height;
+        rt1.pitch = (uint32_t)_colorTexture1->_bytesPerRow;
+        rt1.format = nx_render_cmd_format(_colorTexture1->_pixelFormat);
+        rt1.mocs = 0;
+        rt1.levels = (uint32_t)_colorTexture1.mipmapLevelCount;
+        rt1.tiled = _colorTexture1->_tiled ? 1u : 0u;
+        if (_colorTexture1->_buffer || _colorTexture1->_bufferOffset) {
+            rt1.offset = _colorTexture1->_bufferOffset;
+            rt1.buffer_size = nx_bo_size(_colorTexture1->_bo);
+        }
+        if (_colorLevel1 && !_colorTexture1->_buffer && _colorLevel1 < _colorTexture1.mipmapLevelCount) {
+            const nx_cmd_texture_level &lv1 = _colorTexture1->_levels[_colorLevel1];
+            if (lv1.width && lv1.height && lv1.pitch && lv1.offset) {
+                rt1.width = lv1.width;
+                rt1.height = lv1.height;
+                rt1.pitch = lv1.pitch;
+                rt1.offset = lv1.offset;
+                rt1.buffer_size = nx_bo_size(_colorTexture1->_bo);
+                rt1.levels = 1;
+            }
+        }
+    }
+    const bool clearColor1 = hasRT1 && _loadAction1 == MTLLoadActionClear;
     const bool clearDepth = hasDepth && _depthLoadAction == MTLLoadActionClear;
     const bool clearStencil = hasStencil && _stencilLoadAction == MTLLoadActionClear;
     float clearDepthValue = (float)_clearDepth;
@@ -1083,6 +1136,8 @@ int nx_render_batch_flush(nx_render_batch *b, NSError **err)
         NSUInteger vertex_offset;
         __unsafe_unretained NXTexture *textures[NX_MAX_RENDER_TEXTURES];
         bool reads_target;
+        bool writes_rt1;
+        bool reads_rt1;
         __unsafe_unretained NXSamplerState *samplers[NX_MAX_RENDER_SAMPLERS];
         const nx_mtl_draw *draw;
         __unsafe_unretained NXDepthStencilState *depth_state;
@@ -1094,15 +1149,16 @@ int nx_render_batch_flush(nx_render_batch *b, NSError **err)
         BOOL clear_write_depth, clear_write_stencil;
         uint8_t clear_stencil;
         BOOL barrier_before;
+        BOOL clear_rt1;
     };
-    Job stackJobs[65];
+    Job stackJobs[66];
     struct HeapJobsGuard {
         Job *ptr = nullptr;
         ~HeapJobsGuard() { free(ptr); }
     } heapJobsGuard;
     Job *jobs = stackJobs;
     if (_numDraws > 64) {
-        heapJobsGuard.ptr = static_cast<Job *>(calloc((size_t)_numDraws + 1u, sizeof(Job)));
+        heapJobsGuard.ptr = static_cast<Job *>(calloc((size_t)_numDraws + 2u, sizeof(Job)));
         if (!heapJobsGuard.ptr) {
             nx_fail(err, @"NativeXe: out of memory for render jobs");
             return -ENOMEM;
@@ -1136,12 +1192,39 @@ int nx_render_batch_flush(nx_render_batch *b, NSError **err)
         clearJob.clear_stencil = clearStencilValue;
         jobs[njobs++] = clearJob;
     }
+    if (clearColor1) {
+        NXRenderPipelineState *cps1 = [dev nx_clearPipelineWithColorFormat:_colorTexture1->_pixelFormat
+                                                                writeColor:YES
+                                                                     color:_clearColor1
+                                                               depthFormat:MTLPixelFormatInvalid
+                                                                writeDepth:NO
+                                                                clearDepth:0.0f
+                                                             stencilFormat:MTLPixelFormatInvalid
+                                                              writeStencil:NO
+                                                              clearStencil:0
+                                                                     error:err];
+        if (!cps1)
+            return -EINVAL;
+        Job clearJob1{};
+        clearJob1.ps = cps1;
+        clearJob1.w = rt1.width;
+        clearJob1.h = rt1.height;
+        clearJob1.vertex_count = 3;
+        clearJob1.instance_count = 1;
+        clearJob1.clear_rt1 = YES;
+        jobs[njobs++] = clearJob1;
+    }
 
     for (unsigned i = 0; i < _numDraws; i++) {
         const nx_mtl_draw &dr = _draws[i];
         NXRenderPipelineState *ps = dr.pipeline;
         if (!ps || ps->_device != dev || ps->_pixelFormat != colorFmt) {
             nx_fail(err, @"NativeXe: draw pipeline must match the device and color attachment format");
+            return -EINVAL;
+        }
+        if (ps->_pixelFormat1 != MTLPixelFormatInvalid &&
+            (!hasRT1 || ps->_pixelFormat1 != _colorTexture1->_pixelFormat)) {
+            nx_fail(err, @"NativeXe: draw pipeline color[1] format does not match render pass attachment 1");
             return -EINVAL;
         }
         if (ps->_depthFormat != passDepthFmt || ps->_stencilFormat != passStencilFmt) {
@@ -1293,12 +1376,17 @@ int nx_render_batch_flush(nx_render_batch *b, NSError **err)
             _snapshotUsed = targetSnapshot;
         }
         j.reads_target = readsTarget;
+        j.writes_rt1 = hasRT1 && (ps->_fs_bin.ps.color_target_count >= 2);
+        bool readsRT1 = false;
         for (unsigned slot = 0; slot < NX_MAX_RENDER_TEXTURES; slot++) {
             NXTexture *tex = dr.fragmentTextures[slot];
+            if (hasRT1 && ps->_fs_bin.texture_bti[slot] && tex && tex->_bo == _colorTexture1->_bo)
+                readsRT1 = true;
             j.textures[slot] = readsTarget && tex && tex->_cpu == _colorTexture->_cpu &&
                                    !(tex == _colorTexture && _colorLevel > 0)
                 ? targetSnapshot : tex;
         }
+        j.reads_rt1 = readsRT1;
         for (unsigned slot = 0; slot < NX_MAX_RENDER_SAMPLERS; slot++)
             j.samplers[slot] = dr.fragmentSamplers[slot];
         j.draw = &dr;
@@ -1433,11 +1521,14 @@ int nx_render_batch_flush(nx_render_batch *b, NSError **err)
         };
         bool need_barrier = jobs[0].barrier_before ||
                             bo_was_read(_colorTexture->_bo, color_sid) ||
+                            (hasRT1 && (bo_was_read(_colorTexture1->_bo) || bo_was_written(_colorTexture1->_bo))) ||
                             (hasDepth && bo_was_read(depthBo)) ||
                             (hasStencil && bo_was_read(stencilBo));
         for (unsigned j = 0; j < njobs && !need_barrier; j++) {
             const Job &jb = jobs[j];
             if (jb.reads_target && bo_was_written(_colorTexture->_bo, color_sid))
+                need_barrier = true;
+            if (jb.reads_rt1 && bo_was_written(_colorTexture1->_bo))
                 need_barrier = true;
             if (!need_barrier && jb.vertex_buffer && bo_was_written(jb.vertex_buffer->_bo))
                 need_barrier = true;
@@ -1920,7 +2011,14 @@ int nx_render_batch_flush(nx_render_batch *b, NSError **err)
         state.urb_size_kb = urb_size_kb;
         nx_cmd_draw_3d d = {};
         d.state = &state;
-        d.rt = rt;
+        d.rt = job.clear_rt1 ? rt1 : rt;
+        const bool useMRT1 = !job.clear_rt1 && job.draw &&
+                             job.ps->_fs_bin.ps.color_target_count >= 2 && hasRT1;
+        if (useMRT1) {
+            d.has_rt1 = 1;
+            d.rt1 = rt1;
+            d.blend1 = job.ps->_blend1;
+        }
         d.pipe.vs_addr = nx_bo_gpu_addr(job.ps->_vs_bo);
         d.pipe.vs_size = job.ps->_vs_bin.size;
         d.pipe.vs = job.ps->_vs_bin.vs;
@@ -1964,7 +2062,9 @@ int nx_render_batch_flush(nx_render_batch *b, NSError **err)
         size_t job_nbos = 0;
         nx_add_render_bo(job_bos, &job_nbos, job.ps->_vs_bo);
         nx_add_render_bo(job_bos, &job_nbos, job.ps->_fs_bo);
-        if (dsFormat) {
+        if (useMRT1)
+            nx_add_render_bo(job_bos, &job_nbos, _colorTexture1->_bo);
+        if (dsFormat && !job.clear_rt1) {
             d.ds.format = dsFormat;
             d.ds.has_depth = hasDepth ? 1u : 0u;
             d.ds.has_stencil = hasStencil ? 1u : 0u;
@@ -2139,10 +2239,14 @@ int nx_render_batch_flush(nx_render_batch *b, NSError **err)
                     break;
             }
         }
-        add_batch_bo(_colorTexture->_bo, true, false, color_sid, color_up_kind);
+        if (job.clear_rt1)
+            add_batch_bo(_colorTexture1->_bo, true, false, 0, 0);
+        else
+            add_batch_bo(_colorTexture->_bo, true, false, color_sid, color_up_kind);
         for (size_t k = 0; k < job_nbos; k++) {
-            const bool writable = (hasDepth && job_bos[k] == depthBo) ||
-                                  (hasStencil && job_bos[k] == stencilBo);
+            const bool writable = (hasDepth && !job.clear_rt1 && job_bos[k] == depthBo) ||
+                                  (hasStencil && !job.clear_rt1 && job_bos[k] == stencilBo) ||
+                                  (useMRT1 && job_bos[k] == _colorTexture1->_bo);
             uint32_t jsid = 0;
             uint8_t jup = 0;
             if (!writable && tex_meta_n) {
@@ -2168,8 +2272,10 @@ int nx_render_batch_flush(nx_render_batch *b, NSError **err)
         state.instr_pages = batch->instr_pages;
         const uint32_t vs_urb = d.pipe.vs.urb_entry_size ? d.pipe.vs.urb_entry_size : 1u;
         const bool skip_urb = batch->urb_valid && batch->last_vs_urb_size == vs_urb;
-        const bool next_reads_target = (j + 1 < njobs) &&
-            (jobs[j + 1].reads_target || jobs[j + 1].barrier_before);
+        const bool next_reads_target = job.clear_rt1 || useMRT1 ||
+            ((j + 1 < njobs) && (jobs[j + 1].reads_target || jobs[j + 1].reads_rt1 ||
+                                 jobs[j + 1].writes_rt1 || jobs[j + 1].barrier_before)) ||
+            (hasStencil); /* 保证 Stencil8 path_edges_vertex 写入后立刻刷新 */
         d.batch_flags = NX_CMD_DRAW_NO_FABRIC_FLUSH |
             (batch->pending ? NX_CMD_DRAW_NO_PIPELINE_SELECT : 0u) |
             (batch->sba_valid ? NX_CMD_DRAW_SKIP_SBA_BTPA : 0u) |

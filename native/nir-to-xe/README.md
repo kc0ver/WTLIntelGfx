@@ -17,7 +17,7 @@
 2. 每个设备建一次 `struct brw_compiler`（`brw_compiler_create`）。
 3. 每个 shader：按 stage 调 `brw_compile_cs` / `brw_compile_vs` / `brw_compile_fs`，拿回二进制和 `prog_data`。
 4. 把 `prog_data` 里的 SIMD、dispatch_width、GRF 数、SLM、绑定数量填进 `nx_shader_bin`。
-5. 缓存：key = tag + `sizeof(nx_shader_bin)` + stage + devinfo + `sha256(nir_serialize)`；目录 `NX_SHADER_CACHE_DIR`（默认 `$DARWIN_USER_CACHE_DIR/org.nativexe.sc`，设 `NX_NO_SHADER_CACHE=1` 或 `NX_DUMP` 关闭）。
+5. 缓存：key = tag（`NXSC-v3|mesa-26.2.5`）+ `sizeof(nx_shader_bin)` + stage + devinfo + `sha256(nir_serialize)`；目录 `NX_SHADER_CACHE_DIR`（默认 `$DARWIN_USER_CACHE_DIR/org.nativexe.sc`，设 `NX_NO_SHADER_CACHE=1` 或 `NX_DUMP` 关闭）。
 
 ## 约束
 
@@ -52,7 +52,7 @@ VS 按最终 NIR 的 `load_input.base` 记录 URB 输入槽到 Metal attribute �
 **M3 纹理/采样器/常量绑定**：保留 AIR 的 NIR `load_ubo` 与 `nir_tex_instr`，由 Mesa 编译为按绑定表读取的指令。
 编译产物记录 `constant_bti[16]`（Metal buffer 槽 → 阶段 BTI）、`texture_bti[16]`（Metal texture 槽 → BTI）、
 `sampler_used_mask`（硬件 sampler 槽）和每个常量槽的最小字节数。FS 的 BTI 0 留给颜色 RT，
-使用到的纹理槽按升序占 1..T，使用到的常量槽随后继续编号（总共最多 31 项）；VS 使用独立绑定表，
+使用到的纹理槽按升序占 `color_target_count..`（`nx_ps_meta.color_target_count` 扫描 FS `store_output` `FRAG_RESULT_DATA*` 得出，支持 1 或 2 个 color RT，`>2` 诚实拒绝；`key.nr_color_regions` 同步设为该值），使用到的常量槽随后继续编号（总共最多 31 项）；VS 使用独立绑定表，
 常量从 BTI 0 开始。显式 sampler 保留原槽号。AIR 内联 sampler 使用空闲槽，映射记录在 `inline_sampler_slots[]`。
 render 阶段的 `load_ubo` / `load_ssbo` / `store_ssbo` 按 Metal buffer 槽统一映射到绑定表 raw buffer surface state（偏移 4 字节对齐）；
 纹理槽空间 256（`texture_bti[]` 和 `texture_dimension[]`），支持 1D array、2D 和单 mip 3D 纹理，

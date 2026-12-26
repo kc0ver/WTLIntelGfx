@@ -100,6 +100,8 @@ BOOL nx_mtl_format_renderable(MTLPixelFormat fmt);
     uint64_t _shmRecopies;
     uint64_t _shmMisses;
     uint64_t _shmFreeReuses;
+    uint64_t _shmFlinkHits;
+    uint64_t _shmFlinkOpens;
     uint64_t _shmLockUs;
     uint64_t _shmCopyUs;
     uint64_t _shmUnlockUs;
@@ -165,6 +167,9 @@ BOOL nx_mtl_format_renderable(MTLPixelFormat fmt);
     nx_air_module *_module;
     NSData *_data;
     NSString *_label;
+    NSString *_sourcePath;
+    id _appleTwin;
+    BOOL _appleTwinTried;
 }
 @end
 
@@ -174,10 +179,14 @@ BOOL nx_mtl_format_renderable(MTLPixelFormat fmt);
     NXLibrary *_library;
     NSUInteger _index;
     NSString *_name;
+    NSString *_label;
     NSString *_specializedName;
     MTLFunctionType _type;
+    MTLFunctionConstantValues *_constantValues;
     NSData *_funcConstants;       /* nx_air_func_constant[] */
     uint32_t _funcConstantCount;
+    uint8_t _bcHash[32];
+    BOOL _bcHashed;
 }
 @end
 
@@ -198,8 +207,23 @@ BOOL nx_mtl_format_renderable(MTLPixelFormat fmt);
     size_t _bpr;
     MTLPixelFormat _pixelFormat;
     BOOL _isShmem;   /* YES = GEM_CREATE staging BO（无 GEM_USERPTR，不 hold IOSurfaceRef） */
+    BOOL _isFlink;   /* YES = GEM_OPEN 跨进程零拷贝共享 BO（释放仅 GEM_CLOSE，延后到 _waitQueue） */
+    uint32_t _flinkName;
 }
 @end
+
+/* 跨进程 GPU 零拷贝共享元数据（存入 IOSurface property "NXVramTag"）。 */
+#define NX_VRAM_TAG_MAGIC 0x4e585654u /* 'NXVT' */
+struct nx_vram_tag {
+    uint32_t magic;
+    uint32_t flink;
+    uint32_t seed;
+    uint32_t width;
+    uint32_t height;
+    uint32_t bpr;
+    uint32_t fmt;
+    uint32_t plane;
+};
 
 // 纹理可持有自有 BO、导入 IOSurface，或引用 NXBuffer 中的一段线性内存。
 #define NX_MAX_TEXTURE_MIP_LEVELS 16
@@ -305,6 +329,8 @@ void nx_tile4_copy_tiled_to_linear(uint8_t *dstLin, uint32_t dstPitch,
     NXDevice *_device;
     NXFunction *_vertexFunction;
     NXFunction *_fragmentFunction;
+    NSArray *_vertexLinked;    /* MTLLinkedFunctions.functions（NXFunction） */
+    NSArray *_fragmentLinked;
     nx_shader_bin _vs_bin;
     nx_shader_bin _fs_bin;
     nx_bo *_vs_bo;
@@ -314,7 +340,9 @@ void nx_tile4_copy_tiled_to_linear(uint8_t *dstLin, uint32_t dstPitch,
     nx_cmd_vertex_attribute _vertexAttributes[NX_CMD_MAX_VERTEX_ATTRIBUTES];
     nx_cmd_sampler _inlineSamplers[NX_MAX_RENDER_SAMPLERS];
     nx_cmd_blend _blend;
+    nx_cmd_blend _blend1;
     MTLPixelFormat _pixelFormat;
+    MTLPixelFormat _pixelFormat1;
     MTLPixelFormat _depthFormat;
     MTLPixelFormat _stencilFormat;
     NSString *_label;
@@ -366,6 +394,8 @@ typedef struct nx_mtl_draw {
     NXRenderPipelineState *_pipeline;
     NXTexture *_colorTexture;
     NSUInteger _colorLevel, _colorSlice, _colorDepthPlane;
+    NXTexture *_colorTexture1;
+    NSUInteger _colorLevel1;
     NXTexture *_depthTexture;
     NXTexture *_stencilTexture;
     nx_mtl_buffer_binding _vertexBuffers[NX_MAX_RENDER_BUFFERS];
@@ -375,11 +405,14 @@ typedef struct nx_mtl_draw {
     NXDepthStencilState *_depthStencilState;
     MTLLoadAction _loadAction;
     MTLStoreAction _storeAction;
+    MTLLoadAction _loadAction1;
+    MTLStoreAction _storeAction1;
     MTLLoadAction _depthLoadAction;
     MTLStoreAction _depthStoreAction;
     MTLLoadAction _stencilLoadAction;
     MTLStoreAction _stencilStoreAction;
     MTLClearColor _clearColor;
+    MTLClearColor _clearColor1;
     double _clearDepth;
     uint32_t _clearStencil;
     uint8_t _stencilRefFront;

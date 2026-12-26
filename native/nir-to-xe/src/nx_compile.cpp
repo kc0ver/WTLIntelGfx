@@ -195,12 +195,21 @@ int nx_lower_render_resources(nir_shader *nir, nx_shader_bin *out, char *err, si
         return true;
     };
 
+    unsigned max_rt_slot = 0;
     {
         nir_foreach_function_impl(impl, nir) {
             nir_foreach_block(block, impl) {
                 nir_foreach_instr(instr, block) {
                     if (instr->type == nir_instr_type_intrinsic) {
                         nir_intrinsic_instr *intrin = nir_instr_as_intrinsic(instr);
+                        if (is_frag && intrin->intrinsic == nir_intrinsic_store_output) {
+                            const unsigned loc = nir_intrinsic_io_semantics(intrin).location;
+                            if (loc >= FRAG_RESULT_DATA0 && loc <= FRAG_RESULT_DATA7) {
+                                const unsigned rt_idx = loc - FRAG_RESULT_DATA0;
+                                if (rt_idx > max_rt_slot)
+                                    max_rt_slot = rt_idx;
+                            }
+                        }
                         if (intrin->intrinsic == nir_intrinsic_load_input ||
                             intrin->intrinsic == nir_intrinsic_load_interpolated_input) {
                             /* brw_nir_lower_vs_inputs compacts Mesa attribute slots.
@@ -312,8 +321,19 @@ int nx_lower_render_resources(nir_shader *nir, nx_shader_bin *out, char *err, si
     }
     (void)saw_store;
 
-    /* BTI 0 保留不用：FS 里是 color render target，compute 里作为 texture_bti 的未使用哨兵。 */
-    unsigned next_bti = (is_frag || is_compute) ? 1u : 0u;
+    /* BTI 0..(color_target_count-1) 保留给 color render targets（compute 下 BTI 0 为未使用哨兵）。 */
+    unsigned color_target_count = 1u;
+    if (is_frag) {
+        if (max_rt_slot >= 2u) {
+            if (err && errlen)
+                snprintf(err, errlen, "nx_compile: >2 color render targets unsupported (got color(%u))",
+                         max_rt_slot);
+            return -ENOTSUP;
+        }
+        color_target_count = max_rt_slot + 1u;
+        out->ps.color_target_count = color_target_count;
+    }
+    unsigned next_bti = is_frag ? color_target_count : (is_compute ? 1u : 0u);
     unsigned tex_count = 0;
     for (unsigned slot = 0; slot < NX_MAX_RENDER_TEXTURES; slot++) {
         out->texture_bti[slot] = 0;
@@ -848,8 +868,8 @@ static int nx_compile_inprocess(nx_air_stage stage, const nx_devinfo *dev, struc
     } else { /* NX_AIR_STAGE_FRAGMENT */
         struct brw_fs_prog_key key;
         memset(&key, 0, sizeof(key));
-        /* M2：单 color attachment；为 0 时 brw_emit_fb_writes 会走 use_null_rt 丢弃所有像素输出。 */
-        key.nr_color_regions = 1;
+        /* color_target_count 由 store_output FRAG_RESULT_DATA* 扫描得出（1 或 2）。 */
+        key.nr_color_regions = out->ps.color_target_count ? out->ps.color_target_count : 1u;
         auto &prog_data = fs_data;
 
         struct brw_compile_fs_params params;
@@ -988,7 +1008,7 @@ bool nx_read_all(int fd, void *p, size_t n, int timeout_ms)
 
 #ifdef __APPLE__
 constexpr uint32_t kNxShaderCacheMagic = 0x4353584eu; /* "NXSC" */
-constexpr uint32_t kNxShaderCacheVersion = 2u;
+constexpr uint32_t kNxShaderCacheVersion = 3u;
 constexpr uint32_t kNxShaderCacheMaxCode = 4u << 20;
 
 struct NxShaderCacheHeader {
@@ -1066,7 +1086,7 @@ bool nx_cache_compute_key(nx_air_stage stage, const nx_devinfo *dev, const nir_s
         return false;
     }
 
-    static const char kTag[] = "NXSC-v2|mesa-26.2.5";
+    static const char kTag[] = "NXSC-v3|mesa-26.2.5";
     const uint32_t meta[6] = {
         (uint32_t)sizeof(nx_shader_bin),
         (uint32_t)stage,

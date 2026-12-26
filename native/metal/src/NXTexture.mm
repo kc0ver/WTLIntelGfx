@@ -308,6 +308,19 @@ static bool nx_shm_seed_enabled(void)
     return enabled.load(std::memory_order_relaxed) != 0;
 }
 
+static bool nx_vram_tag_enabled(void)
+{
+    static std::atomic<uint64_t> last_chk{0};
+    static std::atomic<int> enabled{1};
+    const uint64_t now = clock_gettime_nsec_np(CLOCK_UPTIME_RAW);
+    uint64_t prev = last_chk.load(std::memory_order_relaxed);
+    if (now - prev > 1000000000ull &&
+        last_chk.compare_exchange_strong(prev, now, std::memory_order_relaxed)) {
+        enabled.store(access("/Library/XeGfx/novramtag", F_OK) != 0 ? 1 : 0, std::memory_order_relaxed);
+    }
+    return enabled.load(std::memory_order_relaxed) != 0;
+}
+
 static void nx_stream_copy_wc(void *dst, const void *src, size_t n)
 {
     uint8_t *d = (uint8_t *)dst;
@@ -480,17 +493,17 @@ static nx_bo *nx_shm_alloc_bo(NXDevice *dev, size_t size, bool *reused, char *er
     nx_bo *raw = _bo;
     NXDevice *dev = _device;
     const BOOL isShmem = _isShmem;
+    const BOOL isFlink = _isFlink;
     IOSurfaceRef surf = _surface;
     _bo = NULL;
     _surface = NULL;
 
     if (raw && dev && dev->_dev) {
-        if (isShmem && dev->_waitQueue) {
-            /* 延后到串行 _waitQueue 再回收或释放：保证此前提交并引用该 staging BO 的 GPU 批已 GEM_WAIT 完成，
-             * 避免主线程刚淘汰就复用 BO 导致 CPU 覆盖 GPU 正在采样的纹理数据。 */
+        if ((isShmem || isFlink) && dev->_waitQueue) {
+            /* 延后到串行 _waitQueue 再回收或释放：保证此前提交并引用该 BO 的 GPU 批已 GEM_WAIT 完成。 */
             dispatch_async(dev->_waitQueue, ^{
                 bool recycled = false;
-                if (dev->_shmSurfCache != nil) {
+                if (isShmem && dev->_shmSurfCache != nil) {
                     const size_t bsz = nx_bo_size(raw);
                     os_unfair_lock_lock(&dev->_shmSurfCacheLock);
                     if (dev->_shmSurfCache != nil &&
@@ -842,6 +855,111 @@ static nx_bo *nx_shm_alloc_bo(NXDevice *dev, size_t size, bool *reused, char *er
         const size_t stageSize = (copyBytes + 4095u) & ~(size_t)4095u;
         const uint32_t curSeed = IOSurfaceGetSeed(surface);
         const bool useSeed = nx_shm_seed_enabled();
+
+        /* P2.1: 若同 GPU 客户端已通过 NXVramTag 发布 GEM_FLINK 且 seed/维度一致，直接 GEM_OPEN 零拷贝共享。 */
+        if (nx_vram_tag_enabled()) {
+            CFTypeRef rawTag = IOSurfaceCopyValue(surface, CFSTR("NXVramTag"));
+            struct nx_vram_tag tag{};
+            bool validTag = false;
+            if (rawTag) {
+                if (CFGetTypeID(rawTag) == CFDataGetTypeID() &&
+                    CFDataGetLength((CFDataRef)rawTag) == (CFIndex)sizeof(tag)) {
+                    CFDataGetBytes((CFDataRef)rawTag, CFRangeMake(0, sizeof(tag)), (UInt8 *)&tag);
+                    validTag = (tag.magic == NX_VRAM_TAG_MAGIC && tag.flink != 0 &&
+                                tag.seed == curSeed &&
+                                tag.width == (uint32_t)desc.width &&
+                                tag.height == (uint32_t)desc.height &&
+                                tag.bpr == (uint32_t)bpr &&
+                                tag.fmt == (uint32_t)desc.pixelFormat &&
+                                tag.plane == (uint32_t)plane);
+                }
+                CFRelease(rawTag);
+            }
+            if (validTag) {
+                NXSurfaceBO *fhit = nil;
+                os_unfair_lock_lock(&dev->_shmSurfCacheLock);
+                NSMutableArray *cache = dev->_shmSurfCache;
+                for (NSUInteger i = 0; i < cache.count; i++) {
+                    NXSurfaceBO *e = cache[i];
+                    if (e->_isFlink && e->_surfaceID == sid && e->_plane == plane &&
+                        e->_flinkName == tag.flink &&
+                        e->_width == (uint32_t)desc.width && e->_height == (uint32_t)desc.height &&
+                        e->_bpr == bpr && e->_pixelFormat == desc.pixelFormat) {
+                        fhit = e;
+                        if (i > 0) {
+                            [cache removeObjectAtIndex:i];
+                            [cache insertObject:fhit atIndex:0];
+                        }
+                        dev->_shmFlinkHits++;
+                        dev->_shmHits++;
+                        break;
+                    }
+                }
+                os_unfair_lock_unlock(&dev->_shmSurfCacheLock);
+                if (!fhit) {
+                    char ferr[256] = {};
+                    nx_bo *fbo = nx_bo_open_flink(dev->_dev, tag.flink, copyBytes, ferr, sizeof(ferr));
+                    if (fbo) {
+                        fhit = [NXSurfaceBO new];
+                        if (fhit) {
+                            fhit->_device = dev;
+                            fhit->_bo = fbo;
+                            fhit->_surface = (IOSurfaceRef)CFRetain(surface);
+                            fhit->_surfaceID = sid;
+                            fhit->_plane = plane;
+                            fhit->_aligned = NULL;
+                            fhit->_size = nx_bo_size(fbo);
+                            fhit->_allocSize = copyBytes;
+                            fhit->_seed = curSeed;
+                            fhit->_width = (uint32_t)desc.width;
+                            fhit->_height = (uint32_t)desc.height;
+                            fhit->_bpr = bpr;
+                            fhit->_pixelFormat = desc.pixelFormat;
+                            fhit->_isShmem = NO;
+                            fhit->_isFlink = YES;
+                            fhit->_flinkName = tag.flink;
+                            NSMutableArray *evicted = nil;
+                            os_unfair_lock_lock(&dev->_shmSurfCacheLock);
+                            if (!dev->_shmSurfCache)
+                                dev->_shmSurfCache = [NSMutableArray new];
+                            [dev->_shmSurfCache insertObject:fhit atIndex:0];
+                            dev->_shmSurfCacheBytes += fhit->_size;
+                            dev->_shmFlinkOpens++;
+                            dev->_shmFlinkHits++;
+                            dev->_shmHits++;
+                            while (dev->_shmSurfCache.count > 1 &&
+                                   (dev->_shmSurfCache.count > 32 || dev->_shmSurfCacheBytes > (256u << 20))) {
+                                NXSurfaceBO *old = [dev->_shmSurfCache lastObject];
+                                dev->_shmSurfCacheBytes -= old->_size;
+                                if (!evicted)
+                                    evicted = [NSMutableArray new];
+                                [evicted addObject:old];
+                                [dev->_shmSurfCache removeLastObject];
+                            }
+                            os_unfair_lock_unlock(&dev->_shmSurfCacheLock);
+                            if (evicted)
+                                [evicted removeAllObjects];
+                        } else {
+                            nx_bo_free(dev->_dev, fbo);
+                        }
+                    }
+                }
+                if (fhit) {
+                    self = [super init];
+                    if (!self)
+                        return nil;
+                    _surfaceBO = fhit;
+                    _surface = (IOSurfaceRef)CFRetain(surface);
+                    _surfacePlane = plane;
+                    nx_texture_common_init(self, dev, desc, desc.width, desc.height, bpr, base, fhit->_bo);
+                    _bufferOffset = 0;
+                    _mipmapLevels = 1;
+                    _levels[0] = {0, (uint32_t)desc.width, (uint32_t)desc.height, (uint32_t)bpr};
+                    return self;
+                }
+            }
+        }
+
         NXSurfaceBO *hit = nil;
         CFTypeRef removed = NULL;
         bool needRecopy = false;
@@ -849,7 +967,7 @@ static nx_bo *nx_shm_alloc_bo(NXDevice *dev, size_t size, bool *reused, char *er
         NSMutableArray *cache = dev->_shmSurfCache;
         for (NSUInteger i = 0; i < cache.count; i++) {
             NXSurfaceBO *e = cache[i];
-            if (e->_surfaceID == sid && e->_plane == plane &&
+            if (e->_surfaceID == sid && e->_plane == plane && !e->_isFlink &&
                 e->_width == (uint32_t)desc.width && e->_height == (uint32_t)desc.height &&
                 e->_bpr == bpr && e->_pixelFormat == desc.pixelFormat) {
                 if (useSeed && e->_seed == curSeed) {
@@ -976,6 +1094,7 @@ static nx_bo *nx_shm_alloc_bo(NXDevice *dev, size_t size, bool *reused, char *er
             CFRelease(removed);
         if (hit) {
             uint64_t o_h = 0, o_sk = 0, o_rc = 0, o_m = 0, o_fr = 0, o_byp = 0;
+            uint64_t o_fh = 0, o_fo = 0;
             uint64_t o_lu = 0, o_cu = 0, o_uu = 0, o_cb = 0, o_mx = 0, o_cn = 0;
             uint32_t o_lw = 0, o_lh = 0, o_lf = 0;
             size_t o_cnt = 0, o_mb = 0;
@@ -985,6 +1104,7 @@ static nx_bo *nx_shm_alloc_bo(NXDevice *dev, size_t size, bool *reused, char *er
             if (logIt) {
                 o_h = dev->_shmHits; o_sk = dev->_shmSeedSkips; o_rc = dev->_shmRecopies;
                 o_m = dev->_shmMisses; o_fr = dev->_shmFreeReuses; o_byp = dev->_shmBypassHits;
+                o_fh = dev->_shmFlinkHits; o_fo = dev->_shmFlinkOpens;
                 o_lu = dev->_shmLockUs; o_cu = dev->_shmCopyUs; o_uu = dev->_shmUnlockUs;
                 o_cb = dev->_shmCopyBytes; o_mx = dev->_shmCopyMaxUs; o_cn = dev->_shmCopies;
                 o_lw = dev->_shmLastW; o_lh = dev->_shmLastH; o_lf = dev->_shmLastFmt;
@@ -993,9 +1113,10 @@ static nx_bo *nx_shm_alloc_bo(NXDevice *dev, size_t size, bool *reused, char *er
             os_unfair_lock_unlock(&dev->_shmSurfCacheLock);
             if (logIt) {
                 const uint64_t div = o_cn ? o_cn : 1;
-                nx_oslog_msg("shm-stat: hits=%llu(skip=%llu recopy=%llu) miss=%llu reuse=%llu byp=%llu held=%zu bytes=%zuMB "
+                nx_oslog_msg("shm-stat: hits=%llu(skip=%llu recopy=%llu flink=%llu/%llu) miss=%llu reuse=%llu byp=%llu held=%zu bytes=%zuMB "
                              "avg(lock=%llu cp=%llu ul=%llu)us max=%lluus(%ux%u f=%u) avg=%.1fMB",
                              (unsigned long long)o_h, (unsigned long long)o_sk, (unsigned long long)o_rc,
+                             (unsigned long long)o_fh, (unsigned long long)o_fo,
                              (unsigned long long)o_m, (unsigned long long)o_fr, (unsigned long long)o_byp,
                              o_cnt, o_mb,
                              (unsigned long long)(o_lu / div), (unsigned long long)(o_cu / div), (unsigned long long)(o_uu / div),

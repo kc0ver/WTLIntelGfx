@@ -17,6 +17,7 @@
 #include <string.h>
 
 #include <algorithm>
+#include <memory>
 #include <new>
 #include <string>
 #include <vector>
@@ -221,6 +222,42 @@ nx_air_to_nir_ex(nx_air_module *m, size_t i,
             if (b.size)
                 memcpy(b.data, in.data, b.size);
             lopts.func_constants[in.index] = b;
+        }
+    }
+
+    if (opts && opts->linked && opts->linked_count) {
+        for (uint32_t k = 0; k < opts->linked_count; k++) {
+            const nx_air_linked_fn &lf = opts->linked[k];
+            if (!lf.module || lf.index >= lf.module->arc.functions.size())
+                continue;
+            const nm::air::MtlbFunctionEntry &lfe = lf.module->arc.functions[lf.index];
+            if (!lfe.has_bitcode || !lfe.bitcode_ptr || !lfe.bitcode_size)
+                continue;
+            auto lmod = std::make_shared<nm::air::AirModule>();
+            std::string lerr;
+            if (!nm::air::parse_air_bitcode(lfe.bitcode_ptr, lfe.bitcode_size, *lmod, lerr) ||
+                !nm::air::parse_air_metadata(*lmod, lerr)) {
+                if (err && errlen)
+                    snprintf(err, errlen, "nx_air_to_nir: linked '%s' bitcode: %s",
+                             lfe.name.c_str(), lerr.c_str());
+                return NULL;
+            }
+            nm::air::LinkedFunctionTarget t;
+            t.module = lmod;
+            t.entry_name = lfe.name;
+            for (uint32_t c = 0; lf.func_constants && c < lf.func_constant_count; c++) {
+                const nx_air_func_constant &in = lf.func_constants[c];
+                nm::air::FuncConstBinding b{};
+                b.index = in.index;
+                b.type = in.type;
+                b.size = in.size > sizeof(b.data) ? (uint32_t)sizeof(b.data) : in.size;
+                if (b.size)
+                    memcpy(b.data, in.data, b.size);
+                t.func_constants[in.index] = b;
+            }
+            if (lf.symbol && *lf.symbol)
+                lopts.linked_functions[lf.symbol] = t;
+            lopts.linked_functions[lfe.name] = t;
         }
     }
 

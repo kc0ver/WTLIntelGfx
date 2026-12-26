@@ -5,6 +5,7 @@
 
 #include "air_to_nir/air_to_nir_cabi.h"
 
+#import <CommonCrypto/CommonDigest.h>
 #import <IOKit/IOKitLib.h>
 #import <os/log.h>
 #include <objc/message.h>
@@ -467,6 +468,11 @@ static bool nx_process_allowed(const char *me)
 
 - (id<MTLLibrary>)nx_newLibraryWithData:(NSData *)bytes error:(NSError **)err
 {
+    return [self nx_newLibraryWithData:bytes sourcePath:nil error:err];
+}
+
+- (id<MTLLibrary>)nx_newLibraryWithData:(NSData *)bytes sourcePath:(NSString *)sourcePath error:(NSError **)err
+{
     if (!bytes || bytes.length < 4)
         return nx_fail(err, @"NativeXe: empty metallib");
     char e[512] = {};
@@ -477,6 +483,7 @@ static bool nx_process_allowed(const char *me)
     lib->_device = self;
     lib->_module = m;
     lib->_data = [bytes copy];
+    lib->_sourcePath = [sourcePath copy];
     nx_log_msg("library: %zu functions from %lu bytes", nx_air_function_count(m),
                (unsigned long)bytes.length);
     return lib;
@@ -485,7 +492,7 @@ static bool nx_process_allowed(const char *me)
 - (id<MTLLibrary>)newLibraryWithData:(dispatch_data_t)data error:(NSError **)err
 {
     NSData *bytes = [NSData dataWithData:(NSData *)data];
-    return [self nx_newLibraryWithData:bytes error:err];
+    return [self nx_newLibraryWithData:bytes sourcePath:nil error:err];
 }
 
 - (id<MTLLibrary>)newLibraryWithURL:(NSURL *)url error:(NSError **)err
@@ -494,7 +501,7 @@ static bool nx_process_allowed(const char *me)
                                   : [NSData dataWithContentsOfFile:url.path];
     if (!bytes)
         return nx_fail(err, [NSString stringWithFormat:@"NativeXe: cannot read %@", url]);
-    return [self nx_newLibraryWithData:bytes error:err];
+    return [self nx_newLibraryWithData:bytes sourcePath:(url.isFileURL ? url.path : nil) error:err];
 }
 
 - (id<MTLLibrary>)newLibraryWithFile:(NSString *)filepath error:(NSError **)err
@@ -502,7 +509,7 @@ static bool nx_process_allowed(const char *me)
     NSData *bytes = [NSData dataWithContentsOfFile:filepath];
     if (!bytes)
         return nx_fail(err, [NSString stringWithFormat:@"NativeXe: cannot read %@", filepath]);
-    return [self nx_newLibraryWithData:bytes error:err];
+    return [self nx_newLibraryWithData:bytes sourcePath:filepath error:err];
 }
 
 - (id<MTLLibrary>)newLibraryWithSource:(NSString *)source options:(MTLCompileOptions *)options
@@ -547,13 +554,155 @@ static bool nx_process_allowed(const char *me)
     }
 }
 
-/* CoreImage 在 Tahoe 上会调用 newLibraryWithStitchedDescriptor:error:；
- * 掉进 _MTLDevice 默认实现会在 createStitchingScriptHash 处空指针 SIGSEGV（WindowServer[4303]）。 */
+/* CoreImage（含 iconservicesagent / WindowServer / Spotlight）在 Tahoe 上会调用
+ * newLibraryWithStitchedDescriptor:error:。直接掉进 _MTLDevice 会在
+ * createStitchingScriptHash 处空指针 SIGSEGV（传入的是 NXFunction 而非 Apple 对象）。
+ * 与 newLibraryWithSource:options:error: 同法：先把描述符里的 NXFunction 换成
+ * super 的同名 Apple 函数，交给 Apple 拼接器生成 MTLB，再取出 libraryDataContents
+ * 交给 AIR→NIR。 */
+- (id<MTLLibrary>)nx_appleTwinOfLibrary:(NXLibrary *)lib
+{
+    if (![lib isKindOfClass:[NXLibrary class]])
+        return nil;
+    @synchronized (lib) {
+        if (lib->_appleTwinTried)
+            return lib->_appleTwin;
+        lib->_appleTwinTried = YES;
+        Class base = class_getSuperclass(object_getClass(self));
+        if (!base)
+            return nil;
+        struct objc_super sup = { self, base };
+        if (lib->_sourcePath.length &&
+            class_respondsToSelector(base, @selector(newLibraryWithURL:error:))) {
+            NSError *ue = nil;
+            NSURL *url = [NSURL fileURLWithPath:lib->_sourcePath];
+            id apple = ((id (*)(struct objc_super *, SEL, NSURL *, NSError **))objc_msgSendSuper)(
+                &sup, @selector(newLibraryWithURL:error:), url, &ue);
+            if (apple) {
+                lib->_appleTwin = apple;
+                return apple;
+            }
+        }
+        NSData *raw = lib->_data;
+        if (!raw.length || !class_respondsToSelector(base, @selector(newLibraryWithData:error:)))
+            return nil;
+        dispatch_data_t dd = dispatch_data_create(raw.bytes, raw.length,
+                                                  dispatch_get_global_queue(QOS_CLASS_DEFAULT, 0),
+                                                  DISPATCH_DATA_DESTRUCTOR_DEFAULT);
+        NSError *de = nil;
+        id apple = ((id (*)(struct objc_super *, SEL, dispatch_data_t, NSError **))objc_msgSendSuper)(
+            &sup, @selector(newLibraryWithData:error:), dd, &de);
+        if (apple) {
+            lib->_appleTwin = apple;
+            return apple;
+        }
+        nx_oslog_msg("stitch: apple twin failed for %lu B library: %s",
+                     (unsigned long)raw.length,
+                     de ? (de.localizedDescription.UTF8String ?: "?") : "nil");
+        return nil;
+    }
+}
+
+- (NSArray *)nx_appleFunctionsFor:(NSArray *)fns swapped:(NSUInteger *)swappedOut error:(NSError **)err
+{
+    if (err)
+        *err = nil;
+    if (swappedOut)
+        *swappedOut = 0;
+    NSMutableArray *subbed = [NSMutableArray arrayWithCapacity:fns.count];
+    NSUInteger swapped = 0;
+    for (id f in fns) {
+        if (![f isKindOfClass:[NXFunction class]]) {
+            [subbed addObject:f];
+            continue;
+        }
+        NXFunction *ours = (NXFunction *)f;
+        id appleLib = [self nx_appleTwinOfLibrary:ours->_library];
+        if (!appleLib) {
+            return nx_fail(err, [NSString stringWithFormat:
+                @"NativeXe: stitch could not build Apple twin for '%@'", ours->_name ?: @"?"]);
+        }
+        id appleFn = nil;
+        NSError *fe = nil;
+        if (ours->_constantValues &&
+            [appleLib respondsToSelector:@selector(newFunctionWithName:constantValues:error:)]) {
+            appleFn = [appleLib newFunctionWithName:ours->_name
+                                    constantValues:ours->_constantValues
+                                             error:&fe];
+        } else {
+            appleFn = [appleLib newFunctionWithName:ours->_name];
+        }
+        if (!appleFn) {
+            return nx_fail(err, [NSString stringWithFormat:
+                @"NativeXe: stitch Apple twin missing '%@': %@",
+                ours->_name ?: @"?", fe ? fe.localizedDescription : @"not found"]);
+        }
+        [subbed addObject:appleFn];
+        swapped++;
+    }
+    if (swappedOut)
+        *swappedOut = swapped;
+    return subbed;
+}
+
 - (id<MTLLibrary>)newLibraryWithStitchedDescriptor:(MTLStitchedLibraryDescriptor *)descriptor
                                              error:(NSError **)err
 {
-    (void)descriptor;
-    return nx_fail(err, @"NativeXe: stitched libraries not supported");
+    if (err)
+        *err = nil;
+    if (access("/Library/XeGfx/nostitch", F_OK) == 0)
+        return nx_fail(err, @"NativeXe: stitched libraries disabled by /Library/XeGfx/nostitch");
+    if (!descriptor)
+        return nx_fail(err, @"NativeXe: nil stitched library descriptor");
+    Class base = class_getSuperclass(object_getClass(self));
+    if (!base || !class_respondsToSelector(base, @selector(newLibraryWithStitchedDescriptor:error:)))
+        return nx_fail(err, @"NativeXe: base class has no stitched library compiler");
+
+    id sendDesc = descriptor;
+    NSArray *fns = [descriptor respondsToSelector:@selector(functions)]
+        ? [descriptor functions] : nil;
+    if (fns.count) {
+        NSUInteger swapped = 0;
+        NSArray *subbed = [self nx_appleFunctionsFor:fns swapped:&swapped error:err];
+        if (!subbed)
+            return nil;
+        if (swapped) {
+            id copy = [descriptor conformsToProtocol:@protocol(NSCopying)]
+                ? [(id<NSCopying>)descriptor copyWithZone:NULL] : nil;
+            if (!copy || ![copy respondsToSelector:@selector(setFunctions:)])
+                return nx_fail(err, @"NativeXe: cannot copy stitched descriptor");
+            ((void (*)(id, SEL, NSArray *))objc_msgSend)(copy, @selector(setFunctions:), subbed);
+            sendDesc = copy;
+        }
+    }
+
+    struct objc_super sup = { self, base };
+    NSError *super_err = nil;
+    id apple = ((id (*)(struct objc_super *, SEL, id, NSError **))objc_msgSendSuper)(
+        &sup, @selector(newLibraryWithStitchedDescriptor:error:), sendDesc, &super_err);
+    if (!apple) {
+        if (err && super_err) {
+            *err = super_err;
+            return nil;
+        }
+        return nx_fail(err, super_err ? super_err.localizedDescription
+                                      : @"NativeXe: Apple stitched library compiler failed");
+    }
+    SEL sel = sel_registerName("libraryDataContents");
+    if (![apple respondsToSelector:sel])
+        return nx_fail(err, @"NativeXe: stitched result has no libraryDataContents");
+    NSData *mtlb = ((id (*)(id, SEL))objc_msgSend)(apple, sel);
+    if (![mtlb isKindOfClass:[NSData class]] || mtlb.length < 4)
+        return nx_fail(err, @"NativeXe: stitched result is not a metallib");
+    static uint32_t s_stitch_logs = 0;
+    if (__atomic_fetch_add(&s_stitch_logs, 1, __ATOMIC_RELAXED) < 16) {
+        NSArray *graphs = [descriptor respondsToSelector:@selector(functionGraphs)]
+            ? [descriptor functionGraphs] : nil;
+        nx_oslog_msg("stitch ok: %lu graph(s), %lu fn(s) -> %lu B metallib",
+                     (unsigned long)graphs.count, (unsigned long)fns.count,
+                     (unsigned long)mtlb.length);
+    }
+    return [self nx_newLibraryWithData:mtlb sourcePath:nil error:err];
 }
 
 - (void)newLibraryWithStitchedDescriptor:(MTLStitchedLibraryDescriptor *)descriptor
@@ -566,6 +715,34 @@ static bool nx_process_allowed(const char *me)
             completionHandler(lib, e);
         });
     }
+}
+
+- (id<MTLLibrary>)newLibraryWithStitchedDescriptorSPI:(id)descriptor error:(NSError **)err
+{
+    return [self newLibraryWithStitchedDescriptor:(MTLStitchedLibraryDescriptor *)descriptor error:err];
+}
+
+- (id<MTLLibrary>)newLibraryWithStitchedDescriptor:(id)descriptor
+                          destinationBinaryArchive:(id)archive
+                                             error:(NSError **)err
+{
+    (void)archive;
+    return [self newLibraryWithStitchedDescriptor:(MTLStitchedLibraryDescriptor *)descriptor error:err];
+}
+
+/* RenderBox（iconservicesagent / Spotlight）在 newDefaultLibraryWithBundle: 成功后会尝试加载
+ * precompiled binary archive；落进 _MTLBinaryArchive 会触发
+ * +[MTLLoader sliceIDForDevice:legacyDriverVersion:airntDriverVersion:] SIGABRT。 */
+- (id<MTLBinaryArchive>)newBinaryArchiveWithDescriptor:(MTLBinaryArchiveDescriptor *)descriptor
+                                                 error:(NSError **)err
+{
+    (void)descriptor;
+    if (err) {
+        *err = [NSError errorWithDomain:@"NXErrorDomain" code:1
+                               userInfo:@{ NSLocalizedDescriptionKey:
+                                   @"NativeXe: binary archives not supported" }];
+    }
+    return nil;
 }
 
 - (id<MTLComputePipelineState>)newComputePipelineStateWithFunction:(id<MTLFunction>)computeFunction
@@ -714,8 +891,27 @@ static bool nx_process_allowed(const char *me)
 }
 - (void)receive:(id)obj { (void)obj; }
 
-- (id)newDefaultLibrary { return nil; }
-- (id)newDefaultLibraryWithBundle:(NSBundle *)bundle error:(NSError **)err { (void)bundle; return nx_fail(err, @"not implemented (M1)"); }
+- (id)newDefaultLibrary
+{
+    return [self newDefaultLibraryWithBundle:[NSBundle mainBundle] error:NULL];
+}
+
+- (id)newDefaultLibraryWithBundle:(NSBundle *)bundle error:(NSError **)err
+{
+    if (err)
+        *err = nil;
+    if (!bundle)
+        return nx_fail(err, @"NativeXe: nil bundle for default library");
+    NSURL *url = [bundle URLForResource:@"default" withExtension:@"metallib"];
+    if (!url && bundle.resourceURL) {
+        NSURL *fallback = [bundle.resourceURL URLByAppendingPathComponent:@"default.metallib"];
+        if ([[NSFileManager defaultManager] fileExistsAtPath:fallback.path])
+            url = fallback;
+    }
+    if (!url)
+        return nx_fail(err, [NSString stringWithFormat:@"NativeXe: no default.metallib in %@", bundle.bundlePath ?: @"?"]);
+    return [self newLibraryWithURL:url error:err];
+}
 - (id)newTextureWithDescriptor:(MTLTextureDescriptor *)descriptor
 {
     NXTexture *t = [[NXTexture alloc] initWithDevice:self descriptor:descriptor];
@@ -913,9 +1109,46 @@ static bool nx_blend_attachment(MTLRenderPipelineColorAttachmentDescriptor *ca, 
         return nx_fail(err, @"NativeXe: nil render pipeline descriptor");
     id<MTLFunction> vf = descriptor.vertexFunction;
     id<MTLFunction> ff = descriptor.fragmentFunction;
+    if (!ff && descriptor.rasterizationEnabled && [vf isKindOfClass:[NXFunction class]] && vf.device == self) {
+        /* 仅写深度/模板的管线（如 RenderBox path_edges_vertex, sfmt=Stencil8, ca0.mask=0）：
+         * 合成并缓存一个无副作用的空片元函数，让光栅化照常执行。 */
+        static NSMutableDictionary<NSValue *, id<MTLFunction>> *s_empty_fs = nil;
+        static os_unfair_lock s_empty_fs_lock = OS_UNFAIR_LOCK_INIT;
+        os_unfair_lock_lock(&s_empty_fs_lock);
+        if (!s_empty_fs)
+            s_empty_fs = [NSMutableDictionary new];
+        NSValue *devKey = [NSValue valueWithPointer:(__bridge const void *)self];
+        id<MTLFunction> cached = s_empty_fs[devKey];
+        os_unfair_lock_unlock(&s_empty_fs_lock);
+        if (!cached) {
+            NSError *ee = nil;
+            NSString *src = @"#include <metal_stdlib>\nusing namespace metal;\n"
+                             "fragment float4 nx_empty_fs() { return float4(0.0); }\n";
+            id<MTLLibrary> elib = [self newLibraryWithSource:src options:nil error:&ee];
+            cached = elib ? [elib newFunctionWithName:@"nx_empty_fs"] : nil;
+            if (cached) {
+                os_unfair_lock_lock(&s_empty_fs_lock);
+                s_empty_fs[devKey] = cached;
+                os_unfair_lock_unlock(&s_empty_fs_lock);
+            }
+        }
+        ff = cached;
+    }
     if (![vf isKindOfClass:[NXFunction class]] || ![ff isKindOfClass:[NXFunction class]] ||
-        vf.device != self || ff.device != self)
+        vf.device != self || ff.device != self) {
+        static uint32_t s_flog = 0;
+        if (__atomic_fetch_add(&s_flog, 1, __ATOMIC_RELAXED) < 16) {
+            nx_oslog_msg("foreign-fn: vf=%s(%s dev=%p) ff=%s(%s dev=%p) self=%p",
+                         vf ? (vf.name.UTF8String ?: "?") : "nil",
+                         vf ? class_getName([vf class]) : "-",
+                         vf ? (__bridge void *)vf.device : NULL,
+                         ff ? (ff.name.UTF8String ?: "?") : "nil",
+                         ff ? class_getName([ff class]) : "-",
+                         ff ? (__bridge void *)ff.device : NULL,
+                         (__bridge void *)self);
+        }
         return nx_fail(err, @"NativeXe: vertex/fragment function is not from this device");
+    }
     MTLRenderPipelineColorAttachmentDescriptor *ca = descriptor.colorAttachments[0];
     MTLPixelFormat fmt = ca ? ca.pixelFormat : MTLPixelFormatInvalid;
     if (!nx_mtl_format_renderable(fmt))
@@ -944,17 +1177,55 @@ static bool nx_blend_attachment(MTLRenderPipelineColorAttachmentDescriptor *ca, 
         (depthCombined && depthFmt != stencilFmt) ||
         (stencilCombined && depthFmt != stencilFmt))
         return nx_fail(err, @"NativeXe: unsupported or mismatched depth/stencil attachment format");
-    for (NSUInteger i = 1; i < 8; i++) {
-        if (descriptor.colorAttachments[i].pixelFormat != MTLPixelFormatInvalid)
-            return nx_fail(err, @"NativeXe: only color attachment 0 is supported");
+    MTLRenderPipelineColorAttachmentDescriptor *ca1 = descriptor.colorAttachments[1];
+    const bool hasActiveCA1 = ca1 && ca1.pixelFormat != MTLPixelFormatInvalid &&
+                              ca1.writeMask != MTLColorWriteMaskNone;
+    if (hasActiveCA1 && !nx_mtl_format_renderable(ca1.pixelFormat))
+        return nx_fail(err, [NSString stringWithFormat:@"NativeXe: unsupported pipeline color[1] format %lu",
+                             (unsigned long)ca1.pixelFormat]);
+    for (NSUInteger i = 2; i < 8; i++) {
+        MTLRenderPipelineColorAttachmentDescriptor *extra = descriptor.colorAttachments[i];
+        if (extra && extra.pixelFormat != MTLPixelFormatInvalid &&
+            extra.writeMask != MTLColorWriteMaskNone)
+            return nx_fail(err, @"NativeXe: only color attachments 0..1 are supported");
     }
 
     NXRenderPipelineState *ps = [NXRenderPipelineState new];
     if (!nx_blend_attachment(ca, &ps->_blend))
         return nx_fail(err, @"NativeXe: unsupported color write mask or blend configuration");
+    if (hasActiveCA1) {
+        if (!nx_blend_attachment(ca1, &ps->_blend1))
+            return nx_fail(err, @"NativeXe: unsupported color[1] write mask or blend configuration");
+        ps->_pixelFormat1 = ca1.pixelFormat;
+    } else {
+        ps->_blend1.disable_mask = 0xf;
+        ps->_pixelFormat1 = MTLPixelFormatInvalid;
+    }
     ps->_device = self;
     ps->_vertexFunction = (NXFunction *)vf;
     ps->_fragmentFunction = (NXFunction *)ff;
+    {
+        MTLLinkedFunctions *vl = descriptor.vertexLinkedFunctions;
+        MTLLinkedFunctions *fl = descriptor.fragmentLinkedFunctions;
+        NSMutableArray *va = [NSMutableArray array], *fa = [NSMutableArray array];
+        for (id f in vl.functions) [va addObject:f];
+        for (id f in vl.privateFunctions) [va addObject:f];
+        for (NSArray *g in vl.groups.allValues)
+            if ([g isKindOfClass:[NSArray class]]) [va addObjectsFromArray:g];
+        for (id f in fl.functions) [fa addObject:f];
+        for (id f in fl.privateFunctions) [fa addObject:f];
+        for (NSArray *g in fl.groups.allValues)
+            if ([g isKindOfClass:[NSArray class]]) [fa addObjectsFromArray:g];
+        for (NSArray *arr in @[va, fa]) {
+            for (id f in arr) {
+                if (![f isKindOfClass:[NXFunction class]])
+                    nx_oslog_msg("render pipeline: linked function '%s' is %s (not NXFunction)",
+                                 [[f name] UTF8String] ?: "?", class_getName([f class]));
+            }
+        }
+        ps->_vertexLinked = va.count ? [va copy] : nil;
+        ps->_fragmentLinked = fa.count ? [fa copy] : nil;
+    }
     ps->_pixelFormat = fmt;
     ps->_depthFormat = depthFmt;
     ps->_stencilFormat = stencilFmt;
@@ -1014,6 +1285,48 @@ static bool nx_blend_attachment(MTLRenderPipelineColorAttachmentDescriptor *ca, 
     }
     return ps;
 }
+
+- (id<MTLRenderPipelineState>)newRenderPipelineStateWithDescriptor:(MTLRenderPipelineDescriptor *)descriptor
+                                                           options:(MTLPipelineOption)options
+                                                        reflection:(MTLAutoreleasedRenderPipelineReflection *)reflection
+                                                             error:(NSError **)err
+{
+    /* RenderBox（iconservicesagent / System Settings / Spotlight）走 4 参数版本；
+     * 不实现会落进 _MTLDevice 父类静默返回 nil 且 *err=nil，导致所有 RenderBox 绘制变成全透明。 */
+    (void)options;
+    if (reflection)
+        *reflection = nil;
+    return [self newRenderPipelineStateWithDescriptor:descriptor error:err];
+}
+
+- (void)newRenderPipelineStateWithDescriptor:(MTLRenderPipelineDescriptor *)descriptor
+                           completionHandler:(MTLNewRenderPipelineStateCompletionHandler)completionHandler
+{
+    NSError *e = nil;
+    id<MTLRenderPipelineState> ps = [self newRenderPipelineStateWithDescriptor:descriptor error:&e];
+    if (completionHandler) {
+        dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
+            completionHandler(ps, e);
+        });
+    }
+}
+
+- (void)newRenderPipelineStateWithDescriptor:(MTLRenderPipelineDescriptor *)descriptor
+                                     options:(MTLPipelineOption)options
+                           completionHandler:(MTLNewRenderPipelineStateWithReflectionCompletionHandler)completionHandler
+{
+    NSError *e = nil;
+    id<MTLRenderPipelineState> ps = [self newRenderPipelineStateWithDescriptor:descriptor
+                                                                       options:options
+                                                                    reflection:NULL
+                                                                         error:&e];
+    if (completionHandler) {
+        dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
+            completionHandler(ps, nil, e);
+        });
+    }
+}
+
 - (NXRenderPipelineState *)nx_clearPipelineWithColorFormat:(MTLPixelFormat)colorFormat
                                                 writeColor:(BOOL)writeColor
                                                      color:(MTLClearColor)color
@@ -1303,10 +1616,11 @@ static int nx_function_set_constants(NXFunction *fn, MTLFunctionConstantValues *
     const size_t got = nx_air_function_constant_list(mod, fn->_index, infos.data(), infos.size());
     infos.resize(got);
 
-    nx_oslog_msg("function '%s': %zu declared constant(s), named=%lu indexed=%lu",
+    nx_log_msg("function '%s': %zu declared constant(s), named=%lu indexed=%lu",
                  fn->_name.UTF8String ?: "?", count,
                  (unsigned long)[nx_copy_private_constant_array(cv, @"newNamedConstantArray") count],
                  (unsigned long)[nx_copy_private_constant_array(cv, @"newIndexedConstantArray") count]);
+    fn->_constantValues = [cv copy];
     NSMutableDictionary<NSString *, NSNumber *> *names = [NSMutableDictionary dictionary];
     for (const nx_air_func_constant_info &info : infos) {
         if (info.name[0])
@@ -1399,6 +1713,11 @@ static int nx_function_set_constants(NXFunction *fn, MTLFunctionConstantValues *
     return a;
 }
 
+- (NSArray<NSString *> *)externFunctionNames
+{
+    return @[];
+}
+
 - (id<MTLFunction>)newFunctionWithName:(NSString *)functionName
 {
     if (!functionName)
@@ -1428,17 +1747,22 @@ static int nx_function_set_constants(NXFunction *fn, MTLFunctionConstantValues *
         *err = nil;
     id<MTLFunction> fn = [self newFunctionWithName:name];
     if (!fn) {
-        nx_oslog_msg("newFunctionWithName:constantValues: '%s' not found in library",
-                     name.UTF8String ?: "?");
-        return nx_fail(err, [NSString stringWithFormat:@"function not found: %@", name]);
+        nx_log_msg("newFunctionWithName:constantValues: '%s' not found in library",
+                   name.UTF8String ?: "?");
+        if (err) {
+            *err = [NSError errorWithDomain:@"NXErrorDomain" code:1
+                                   userInfo:@{ NSLocalizedDescriptionKey:
+                                       [NSString stringWithFormat:@"function not found: %@", name] }];
+        }
+        return nil;
     }
     if (nx_function_set_constants((NXFunction *)fn, constantValues, err) != 0) {
         nx_oslog_msg("newFunctionWithName:constantValues: '%s' constant extraction failed",
                      name.UTF8String ?: "?");
         return nil;
     }
-    nx_oslog_msg("newFunctionWithName:constantValues: '%s' -> %u constant(s)",
-                 name.UTF8String ?: "?", ((NXFunction *)fn)->_funcConstantCount);
+    nx_log_msg("newFunctionWithName:constantValues: '%s' -> %u constant(s)",
+               name.UTF8String ?: "?", ((NXFunction *)fn)->_funcConstantCount);
     return fn;
 }
 
@@ -1452,9 +1776,9 @@ static int nx_function_set_constants(NXFunction *fn, MTLFunctionConstantValues *
     id cv = [descriptor respondsToSelector:@selector(constantValues)] ? [descriptor constantValues] : nil;
     NSString *specialized = [descriptor respondsToSelector:@selector(specializedName)]
         ? [descriptor specializedName] : nil;
-    nx_oslog_msg("newFunctionWithDescriptor: class=%s name=%s specialized=%s constants=%d",
-                 class_getName([descriptor class]), name.UTF8String ?: "?",
-                 specialized.UTF8String ?: "-", cv != nil);
+    nx_log_msg("newFunctionWithDescriptor: class=%s name=%s specialized=%s constants=%d",
+               class_getName([descriptor class]), name.UTF8String ?: "?",
+               specialized.UTF8String ?: "-", cv != nil);
     if (![name isKindOfClass:[NSString class]] || !name.length)
         return nx_fail(err, @"NativeXe: function descriptor has no name");
     id<MTLFunction> fn = nil;
@@ -1509,10 +1833,27 @@ static int nx_function_set_constants(NXFunction *fn, MTLFunctionConstantValues *
 
 - (NSString *)name { return _name; }
 - (MTLFunctionType)functionType { return _type; }
-- (NSString *)label { return _name; }
+- (NSString *)label { return _label ?: _name; }
+- (void)setLabel:(NSString *)label { _label = [label copy]; }
+- (NSString *)specializedName { return _specializedName; }
+- (MTLFunctionOptions)options { return MTLFunctionOptionNone; }
 - (id<MTLDevice>)device { return _library->_device; }
 - (NSArray *)functionConstants { return @[]; }
 - (NSUInteger)functionConstantCount { return 0; }
+- (const void *)bitCodeHash
+{
+    if (!_bcHashed) {
+        NSMutableData *d = [NSMutableData data];
+        [d appendData:[(_name ?: @"") dataUsingEncoding:NSUTF8StringEncoding]];
+        if (_library && _library->_data.length)
+            [d appendData:_library->_data];
+        if (_funcConstants.length)
+            [d appendData:_funcConstants];
+        CC_SHA256(d.bytes, (CC_LONG)d.length, _bcHash);
+        _bcHashed = YES;
+    }
+    return _bcHash;
+}
 
 @end
 
