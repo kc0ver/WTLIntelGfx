@@ -93,7 +93,8 @@
 - 诊断：`nx_fail`、函数常量/编译错误与 IOSurface 导入失败写 os_log（前缀 `NativeXe:`）；私有 SPI 的
   catch-all stub 安装成功时也写一次 os_log。可用
   `log show --predicate 'eventMessage CONTAINS "NativeXe"'` 定位失败原因。
-- sampler 支持 nearest/linear、mip 过滤字段、`ClampToEdge` / `MirrorClampToEdge` / `Repeat` / `MirrorRepeat` / `ClampToZero` / `ClampToBorderColor`（透明黑/不透明黑/不透明白）、maxAnisotropy 1…16、lodMin/lodMax 钳制与 lodBias（纹理仍只有单层 mip，因此实际只采 level 0）。
+- sampler 支持 nearest/linear、mip 过滤字段、`ClampToEdge` / `MirrorClampToEdge` / `Repeat` / `MirrorRepeat` / `ClampToZero` / `ClampToBorderColor`（透明黑/不透明黑/不透明白）、maxAnisotropy 1…16、lodMin/lodMax 钳制与 lodBias；片段着色器未显式绑定 sampler（`nil`）时回退为 Metal 默认 sampler（`nearest` / `clamp_to_edge` / `normalized=1` / `max_anisotropy=1`）。
+- 顶点输入支持多顶点缓冲（最多 16 块，去重映射至 `3DSTATE_VERTEX_BUFFERS` 槽位 `0..15`）及 `MTLVertexStepFunctionPerVertex` / `MTLVertexStepFunctionPerInstance`（通过 `3DSTATE_VF_INSTANCING` 启用逐实例步进）。
 - `MTLFence` 已实现；blit / render / compute encoder 的 `updateFence:` / `waitForFence:`（render 为 `afterStages:` / `beforeStages:`）按 encoder 执行顺序满足。`tests/m3_fence_multiencoder.m` 覆盖 blit → render → blit → compute → blit 的多 encoder 顺序、fence 对象与完成回调。命令缓冲异步提交见下节。
 
 ### M3 mipmap 与 LOD 采样（2026-12-22 真机 PASS）

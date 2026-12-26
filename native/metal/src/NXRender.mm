@@ -233,6 +233,15 @@ nx_cmd_sampler nx_cmd_sampler_from_mtl(NXSamplerState *s)
 {
     nx_cmd_sampler c{};
     c.present = 1;
+    if (!s) {
+        c.normalized = 1;
+        c.address_u = NX_ADDR_CLAMP_TO_EDGE;
+        c.address_v = NX_ADDR_CLAMP_TO_EDGE;
+        c.address_w = NX_ADDR_CLAMP_TO_EDGE;
+        c.max_anisotropy = 1;
+        c.lod_max = 14.0f;
+        return c;
+    }
     c.normalized = s->_normalized ? 1 : 0;
     c.min_linear = s->_minLinear ? 1 : 0;
     c.mag_linear = s->_magLinear ? 1 : 0;
@@ -1149,8 +1158,9 @@ int nx_render_batch_flush(nx_render_batch *b, NSError **err)
         __unsafe_unretained NXRenderPipelineState *ps;
         uint32_t x, y, w, h;
         uint32_t vertex_count, instance_count, first_vertex;
-        __unsafe_unretained NXBuffer *vertex_buffer;
-        NSUInteger vertex_offset;
+        uint32_t vertex_buffer_count;
+        __unsafe_unretained NXBuffer *vertex_buffers[NX_CMD_MAX_VERTEX_BUFFERS];
+        NSUInteger vertex_offsets[NX_CMD_MAX_VERTEX_BUFFERS];
         __unsafe_unretained NXTexture *textures[NX_MAX_RENDER_TEXTURES];
         bool reads_target;
         bool writes_rt1;
@@ -1236,7 +1246,10 @@ int nx_render_batch_flush(nx_render_batch *b, NSError **err)
         const nx_mtl_draw &dr = _draws[i];
         NXRenderPipelineState *ps = dr.pipeline;
         if (!ps || ps->_device != dev || ps->_pixelFormat != colorFmt) {
-            nx_fail(err, @"NativeXe: draw pipeline must match the device and color attachment format");
+            nx_fail(err, [NSString stringWithFormat:
+                @"NativeXe: draw pipeline must match the device and color attachment format (ps=%p devMatch=%d psFmt=%lu colorFmt=%lu)",
+                ps, ps ? (ps->_device == dev) : 0,
+                ps ? (unsigned long)ps->_pixelFormat : 0ul, (unsigned long)colorFmt]);
             return -EINVAL;
         }
         if (ps->_pixelFormat1 != MTLPixelFormatInvalid &&
@@ -1291,14 +1304,22 @@ int nx_render_batch_flush(nx_render_batch *b, NSError **err)
         if (!nx_validate_render_constants(ps->_vs_bin, dr.vertexBuffers, @"vertex", err) ||
             !nx_validate_render_constants(ps->_fs_bin, dr.fragmentBuffers, @"fragment", err))
             return -EINVAL;
-        const nx_mtl_buffer_binding &vertexBinding = dr.vertexBuffers[ps->_vertexBufferIndex];
-        NXBuffer *vertex = ps->_vertexStride ? vertexBinding.buffer : nil;
-        if (ps->_vertexStride && (!vertex || vertexBinding.offset >= vertex->_length ||
-                                 vertex->_length - vertexBinding.offset > UINT32_MAX ||
-                                 vertexBinding.offset % sizeof(float))) {
-            nx_fail(err, [NSString stringWithFormat: @"NativeXe: missing or invalid vertex buffer at index %lu",
-                                                      (unsigned long)ps->_vertexBufferIndex]);
-            return -EINVAL;
+        NXBuffer *vbPtrs[NX_CMD_MAX_VERTEX_BUFFERS] = {};
+        NSUInteger vbOffsets[NX_CMD_MAX_VERTEX_BUFFERS] = {};
+        for (uint32_t bi = 0; bi < ps->_vertexBufferCount; bi++) {
+            const NSUInteger metalIdx = ps->_vertexBufferMetalIndices[bi];
+            const nx_mtl_buffer_binding &vertexBinding = dr.vertexBuffers[metalIdx];
+            NXBuffer *vertex = vertexBinding.buffer;
+            if (!vertex || vertexBinding.offset >= vertex->_length ||
+                vertex->_length - vertexBinding.offset > UINT32_MAX ||
+                vertexBinding.offset % sizeof(float)) {
+                nx_fail(err, [NSString stringWithFormat:
+                    @"NativeXe: missing or invalid vertex buffer at index %lu",
+                    (unsigned long)metalIdx]);
+                return -EINVAL;
+            }
+            vbPtrs[bi] = vertex;
+            vbOffsets[bi] = vertexBinding.offset;
         }
         bool readsTarget = false;
         for (unsigned slot = 0; slot < NX_MAX_RENDER_TEXTURES; slot++) {
@@ -1354,7 +1375,7 @@ int nx_render_batch_flush(nx_render_batch *b, NSError **err)
             if (!(ps->_fs_bin.sampler_used_mask & (1u << slot)) || ps->_inlineSamplers[slot].present)
                 continue;
             NXSamplerState *sampler = dr.fragmentSamplers[slot];
-            if (!sampler || sampler->_device != dev) {
+            if (sampler && sampler->_device != dev) {
                 nx_fail(err, [NSString stringWithFormat:
                     @"NativeXe: missing or invalid fragment sampler at index %u", slot]);
                 return -EINVAL;
@@ -1379,8 +1400,11 @@ int nx_render_batch_flush(nx_render_batch *b, NSError **err)
         j.vertex_count = (uint32_t)dr.vertexCount;
         j.instance_count = (uint32_t)dr.instanceCount;
         j.first_vertex = (uint32_t)dr.vertexStart;
-        j.vertex_buffer = vertex;
-        j.vertex_offset = vertexBinding.offset;
+        j.vertex_buffer_count = ps->_vertexBufferCount;
+        for (uint32_t bi = 0; bi < ps->_vertexBufferCount; bi++) {
+            j.vertex_buffers[bi] = vbPtrs[bi];
+            j.vertex_offsets[bi] = vbOffsets[bi];
+        }
         if (readsTarget && !targetSnapshot) {
             targetSnapshot = [dev nx_snapshotTextureForFormat:colorFmt
                                                         width:rt.width
@@ -1547,8 +1571,10 @@ int nx_render_batch_flush(nx_render_batch *b, NSError **err)
                 need_barrier = true;
             if (jb.reads_rt1 && bo_was_written(_colorTexture1->_bo))
                 need_barrier = true;
-            if (!need_barrier && jb.vertex_buffer && bo_was_written(jb.vertex_buffer->_bo))
-                need_barrier = true;
+            for (uint32_t bi = 0; bi < jb.vertex_buffer_count && !need_barrier; bi++) {
+                if (jb.vertex_buffers[bi] && bo_was_written(jb.vertex_buffers[bi]->_bo))
+                    need_barrier = true;
+            }
             for (unsigned s = 0; s < NX_MAX_RENDER_TEXTURES && !need_barrier; s++) {
                 if (jb.textures[s]) {
                     const uint32_t tsid = jb.textures[s]->_surface ? IOSurfaceGetID(jb.textures[s]->_surface) : 0;
@@ -2137,7 +2163,7 @@ int nx_render_batch_flush(nx_render_batch *b, NSError **err)
             d.scissor_height = sh;
         }
         d.blend = job.ps->_blend;
-        nx_bo *job_bos[64] = {};
+        nx_bo *job_bos[128] = {};
         size_t job_nbos = 0;
         nx_add_render_bo(job_bos, &job_nbos, job.ps->_vs_bo);
         nx_add_render_bo(job_bos, &job_nbos, job.ps->_fs_bo);
@@ -2219,15 +2245,20 @@ int nx_render_batch_flush(nx_render_batch *b, NSError **err)
             if (hasStencil)
                 nx_add_render_bo(job_bos, &job_nbos, stencilBo);
         }
-        if (job.vertex_buffer) {
-            if (job.vertex_buffer->_hostPtr)
-                [job.vertex_buffer nx_syncFromHost:"vb"];
-            d.vertex_buffer = {nx_bo_gpu_addr(job.vertex_buffer->_bo) + job.vertex_offset,
-                               (uint32_t)(job.vertex_buffer->_length - job.vertex_offset),
-                               job.ps->_vertexStride};
+        if (job.vertex_buffer_count) {
+            d.vertex_buffer_count = job.vertex_buffer_count;
+            for (uint32_t bi = 0; bi < job.vertex_buffer_count; bi++) {
+                NXBuffer *vb = job.vertex_buffers[bi];
+                if (vb->_hostPtr)
+                    [vb nx_syncFromHost:"vb"];
+                d.vertex_buffers[bi] = {nx_bo_gpu_addr(vb->_bo) + job.vertex_offsets[bi],
+                                        (uint32_t)(vb->_length - job.vertex_offsets[bi]),
+                                        job.ps->_vertexBufferStrides[bi],
+                                        job.ps->_vertexBufferStepRates[bi]};
+                nx_add_render_bo(job_bos, &job_nbos, vb->_bo);
+            }
             for (unsigned i = 0; i < job.ps->_vs_bin.vs.input_count; i++)
                 d.attributes[i] = job.ps->_vertexAttributes[job.ps->_vs_bin.vs.input_metal_index[i]];
-            nx_add_render_bo(job_bos, &job_nbos, job.vertex_buffer->_bo);
         }
         nx_bo *tex_meta_bo[32];
         uint32_t tex_meta_sid[32];
@@ -2362,7 +2393,19 @@ int nx_render_batch_flush(nx_render_batch *b, NSError **err)
             (next_reads_target ? 0u : NX_CMD_DRAW_NO_END_STALL);
         ret = nx_cmd_render_draw(cb, &d);
         if (ret != 0) {
-            nx_fail(err, [NSString stringWithFormat:@"NativeXe: render command emit failed (%d)", ret]);
+            char rerr[160] = {};
+            nx_cmd_render_last_error(rerr, sizeof(rerr));
+            nx_oslog_msg("render emit fail ret=%d [%s] rt=%ux%u fmt=%u pitch=%u vc=%u ic=%u fv=%u bi=%u "
+                         "idx=%u/%u@%llx sc=%u(%u,%u %ux%u) vb=%u(s0=%u sz0=%u sr0=%u s1=%u sz1=%u sr1=%u) in=%u ds=%u/%ux%u",
+                         ret, rerr, d.rt.width, d.rt.height, d.rt.format, d.rt.pitch,
+                         d.vertex_count, d.instance_count, d.first_vertex, d.base_instance,
+                         d.indices.index_size, d.indices.size, (unsigned long long)d.indices.addr,
+                         d.have_scissor, d.scissor_x, d.scissor_y, d.scissor_width, d.scissor_height,
+                         d.vertex_buffer_count,
+                         d.vertex_buffers[0].stride, d.vertex_buffers[0].size, d.vertex_buffers[0].step_rate,
+                         d.vertex_buffers[1].stride, d.vertex_buffers[1].size, d.vertex_buffers[1].step_rate,
+                         d.pipe.vs.input_count, d.ds.format, d.ds.width, d.ds.height);
+            nx_fail(err, [NSString stringWithFormat:@"NativeXe: render command emit failed (%d: %s)", ret, rerr]);
             break;
         }
         if (skip_urb) batch->urb_skip++; else batch->urb_emit++;

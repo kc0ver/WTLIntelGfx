@@ -843,7 +843,72 @@ id dev = [[NSClassFromString(@"NVMTLDevice") alloc] initWithAcceleratorPort:svc]
 - **真机回归结果（全部 `TOTAL_FAIL=0`）**：
   - `m4-fix87`：12/12 M3 GPU 回归 **PASS**、`m3_blt_copy` **PASS**（`LIN->LIN` / `LIN->Tile4` / `Tile4->LIN` / `Tile4->Tile4 777×555` 全 `bad=0`）。
   - `m4-fix88`：`m4_backend_timeline` **PASS**（`RENDER->BLT wait=128us q=2 readback=0xbbbb0002`）、12/12 M3 GPU 回归 **PASS**。
-- **尚未执行**：安装 `out/m4-fix88/metal/NXMTLDriver.bundle` 并重启 `WindowServer` 做上屏验收（会注销当前会话，需用户确认后执行）；以及进一步 P2.3 逐包二分跳过不变 `3DSTATE_*`、P3 `SecurityAgent` 与 §4 剩余 UI 问题排查。
+- **尚未执行**：进一步 P2.3 逐包二分跳过不变 `3DSTATE_*`、P3 `SecurityAgent` 与 §4 剩余 UI 问题排查。
+- **真机上屏验证（`m4-fix88`，`WindowServer[5322]`，2026-12-26 16:20–16:21，备份 `/Library/XeGfx/backup-m1-plugin-20261226-161626`，签名 sha256 `3d546557...`）**：
+  - `m3_desktop: PASS`（`stage=7 agdc=1 fb=1 heads_piped=16 gt_min=2200 wsmark=1 iop_ok=965 zc_flips=965 timeouts=0 drop=0 fail=0`）；
+  - `WindowServer`：`0 error / 0 draw-drop / 0 shm-bypass / 0 timeline fallback / 0 crash / 0 panic`，全部采样批次 `r=200/0/0/0`、`upF=0.0(0.0MB)`；
+  - 稳态（`d=25.2–29.8 bo=39.0–44.1 px=30.5–37.7/6.1–8.0M cp=4.3–4.7(5.5–7.3M)`）：`enc=292–455 µs`、`exec=398–491 µs`、`wait=2722–3431 µs`、`q=2181–2868 µs`（`wsmark=1` 下 `q+wait=5977 µs`，较同 `wsmark=1` 基线 `7138 µs` 快 ~16%；`max=7.76–8.86 ms`，远低于 60 Hz 预算）、`wait-top=5260–5824 µs`、`rt-surf-stat=98.0%`（`held=20 bytes=141MB`）、`shm-stat: hits=380 byp=0 avg(lock=9 cp=3030 ul=6)us`；
+  - 非 `WindowServer` 日志：仅已知 2 次 `Spotlight[5588]: compute encoder without dispatch`，`iconservicesagent` 0 error。
+
+### 22.15 `m4-fix89` P2.2b：`copyPs` vs `BLT` 实测、批内 `dirtyRow` 复用与 `Bpld`/`Bdrk` 线索（2026-12-26 16:36）
+
+- **`copyPs` vs `I915_EXEC_BLT` 真机基准（`tests/m4_copy_bench.m`，`8086:7D51`）**：
+  - `2880×1800 ×1`: `copyPs=2330 µs`、`BLT=1410 µs`（0.61×，仅单张冷全屏 `BLT` 更快）；
+  - `2880×1800 ×3`: `copyPs=2916 µs`、`BLT=3473 µs`（1.19×）；
+  - `2880×1578 ×1`: `copyPs=1397 µs`、`BLT=1515 µs`（1.08×）；
+  - `384×192 ×4`: `copyPs=451 µs`、`BLT=858 µs`（1.90×）；
+  - `128×192 ×4`: `copyPs=421 µs`、`BLT=715 µs`（1.70×）。
+  - 结论：未将批内 `copyPs` 切到 `BLT`。
+- **`m4-fix89` 改动（提交 `96f41d9`，12/12 M3 + `m4_batch_snap` PASS，装机 `WindowServer[9827]` `sha256 ae7f1558...`，备份 `/Library/XeGfx/backup-m1-plugin-20261226-163514`）**：
+  1. `nx_render_batch` 新增批内跨 encoder `dirtyRow` 复用（按 `_bo`/`sid`/`level`/`targetSnapshot->_bo`/`w`/`h` 校验，中间无 `reads_target` encoder 同步更新脏位；热开关 `/Library/XeGfx/nobatchsnap`）；
+  2. 不相交 `copyTiles[]` 循环对 `ci + 1 < nCopy` 置 `NX_CMD_DRAW_NO_END_STALL`。
+- **实机数据（`WindowServer[9827]`，`gt_min=2200`、`wsmark=1`、`zc_flips=17334/17334`、0 error / 0 crash / 0 panic）**：
+  - 稳态（`d=25.4–26.0 bo=39.1–40.0 px=36.7–37.8/7.8–8.0M cp=4.4–4.5(7.0–7.3M)`）：`enc=301–379 µs`、`exec=371–448 µs`、`wait=3301–3382 µs`、`q=2727–2800 µs`、`avg=6445–6616 µs`（较 `m4-fix88` `6901–6944 µs` 快 **~5–7%**），`wait-top=5419–5678 µs`（较 `m4-fix88` `5768–6116 µs` 快 **~5–7%**）。
+  - **新线索**：`sk` 仍为 `0.0`，`pipe-stat:` 证实 `fixed_frag_lpf_cpf` 的 `rd=1` 变体为 **`Tm1aBpldXc`/`TmuaBpldXc`/`TcimBdrkXc`/`TmpcXc_Idst`**（QuartzCore 用 self-read 模拟特殊混合模式），下一步可测缩小 `kSnapPad`（当前 `±64 px`）或针对非模糊 `rd=1` 变体优化拷贝面积。
+- **另查明 `Antigravity` 软渲染根因**：① Chromium Seatbelt 拦截 `sysctlbyname("debug.xegfx_stage")` 导致 `!Antigravity Helper` 误判未 armed；② Seatbelt 拦截初始化 EGL/Metal（加 `--no-sandbox --use-gl=angle --use-angle=metal --ignore-gpu-blocklist` 后加载成功）；③ ANGLE/Metal `main0`（`stage=0`）在 `nx_compile.cpp:183-190` 报错 `unsupported render buffer access`（`NX_MAX_RENDER_BUFFERS=16` 不足或偏移超限）且缺 `-[NXDevice supportsSampleCount:]`。
+
+### 22.16 `m4-fix90`：ANGLE/Metal 31 buffer 槽位、`supportsSampleCount:` 与 Skia Graphite 诊断（2026-12-26 17:51）
+
+- **改动（提交 `0b5e7e9`，零警告构建至 `out/m4-fix90/metal/NXMTLDriver`）**：
+  1. `native/nir-to-xe/include/nx_compile.h`：`NX_MAX_RENDER_BUFFERS` `16 → 31`（匹配 Metal `0..30` buffer 槽位空间，供 ANGLE/Metal 使用）；
+  2. `native/xe-cmd/src/nx_state_render.cpp`：`nx_fill_constant_surfaces()` 改为紧凑打包已使用的常量 surface state（每阶段上限仍 16 个，`NX_CMD_RENDER_SLICE_STRIDE=8192` 不变）；
+  3. `native/nir-to-xe/src/nx_compile.cpp`：缓存标签升至 `NXSC-v4|mesa-26.2.5`，并补充 `unsupported render buffer access` 详细字段诊断；
+  4. `native/metal/src/NXDevice.mm`：补齐 `supportsSampleCount:` 与 `supportsTextureSampleCount:`（`return sampleCount == 1;`）。
+- **验证与装机（17:46 正常重启后已重新 `--no-ws` 武装，`WindowServer[204]` 暂未重启）**：
+  - `m4_offline_checks`: **PASS**；
+  - 12/12 M3 GPU 回归 + `m4_batch_snap`: **`TOTAL_FAIL=0`**；
+  - 已装机 `/Library/GPUBundles/NXMTLDriver.bundle`（签名 sha256 `7230d7b7...`，备份 `/Library/XeGfx/backup-m1-plugin-20261226-175030`），白名单已恢复 6 项。
+- **隔离 `Antigravity` ANGLE/Metal 实测（`--no-sandbox --use-gl=angle --use-angle=metal --ignore-gpu-blocklist`）**：
+  - **`unsupported render buffer access` 彻底消失**：Skia Graphite/Dawn 成功导入 `128×128` IOSurface、编出 `render pipeline: vs=512B ps=464B`；
+  - 默认启用 Skia Graphite 时唯一新阻塞是 Dawn 无条件创建 4× MSAA（`fmt=80`/`fmt=260` `type=4 sample=4` 纹理 + `unsupported render pipeline configuration`）；
+  - 追加 `--disable-features=SkiaGraphite` 后 7 秒内 **0 `NativeXe: error:` / 0 `GL error` / GPU Helper CPU `0.0%`**（尚未观察到首帧渲染日志，待重启 `WindowServer` 后用真实窗口确认出画与 `flink` 计数）。
+
+### 22.17 `m4-fix91..92`：打通 Chromium/Electron ANGLE/Metal 硬件加速与 `flink` 零拷贝（2026-12-26 18:08）
+
+- **`m4-fix90` 实机 `WindowServer[3217]` 验证**：
+  - 17:55 按标准流程重启 `WindowServer`（`gt_min=2200`、`surface_gpu_on=1`），`m3_desktop: PASS`，稳态 `batch-stat:` `avg=6357(enc=260 exec=394 q=2687 wait=3266) max=7861 px=37.4/7.8M cp=4.5(7.2M)`，0 error / 0 draw-drop / 0 crash；截至 18:08 `iop_ok=18908`。
+  - 隔离 `Antigravity` 实测发现 Electron 主进程会重写子进程 `--disable-features`，导致 3 个 Skia Graphite/Dawn 进程先在 4× MSAA 上退出后自动回退到 ANGLE/Metal（`Antigravity Helper`），并暴露 3 个 ANGLE/Metal 阻塞：
+    1. `1897×` `NativeXe: unsupported vertex attribute layout or format`（多顶点缓冲）；
+    2. `113×` `NativeXe: draw pipeline must match the device and color attachment format`（pipeline 创建失败级联）；
+    3. `8×` `NativeXe: missing or invalid fragment sampler at index 0`；
+    4. 随后暴露 `5×` `step=2`（`MTLVertexStepFunctionPerInstance`）。
+- **`m4-fix91..92` 改动（零警告构建至 `out/m4-fix91/metal/NXMTLDriver`，`sha256: f45b5d43...`，备份 `/Library/XeGfx/backup-m1-plugin-20261226-180317`）**：
+  1. `native/xe-cmd/include/nx_cmd.h` & `src/nx_state_render.cpp`：
+     - 新增 `NX_CMD_MAX_VERTEX_BUFFERS = 16`、`nx_cmd_vertex_attribute.vb_index`、`nx_cmd_draw_3d.vertex_buffers[]/vertex_buffer_count`、`nx_cmd_vertex_buffer.step_rate`；
+     - `nx_emit_vertex_elements()` 发射多条 `GFX125_VERTEX_BUFFER_STATE`（`DWordLength = 4 * vb_count - 1`，槽位 `0..15`，避开 SGVS 槽位 `31`），`3DSTATE_VF_INSTANCING` 按 VB `step_rate` 启用逐实例步进；
+     - 新增 `nx_cmd_render_last_error()` 记录 `nx_cmd_render_draw` 关键 `-EINVAL` 行号/原因。
+  2. `native/metal/src/NXMetal.h` / `NXDevice.mm` / `NXRender.mm`：
+     - 多顶点缓冲去重收集并支持 `MTLVertexStepFunctionPerVertex` 与 `MTLVertexStepFunctionPerInstance`；
+     - 缺失 fragment sampler（`nil`）时回退为 Metal 默认 sampler（`nearest` / `clamp_to_edge` / `normalized=1` / **`max_anisotropy=1`**）；
+     - 补充顶点布局、pipeline 格式不匹配与 `render emit fail` 详细诊断；`job_bos` 扩至 `128`。
+- **验证结果（`8086:7D51` 真机）**：
+  - 12/12 M3 GPU 回归 + `m4_batch_snap`：**`TOTAL_FAIL=0`**；
+  - 隔离 `Antigravity` ANGLE/Metal 实测（`--user-data-dir=/tmp/ag-gpu-live5 --no-sandbox --use-gl=angle --use-angle=metal --ignore-gpu-blocklist --disable-features=SkiaGraphite`）：
+    - **0 `unsupported vertex attribute`、0 `draw pipeline must match`、0 `missing sampler`、0 `step=2`、0 `render command emit failed`、0 `GL error`**（仅剩前 3 个 Skia Graphite 进程回退前的 MSAA 日志）；
+    - GPU Helper (`Antigravity Helper[7773]`) CPU 从软渲染 `49–79%` / `m4-fix90` `109.2%` 降至 **`9.3%` (+10s) → `0.0%` (+20s)**，RSS **`70 MB`**；
+    - `WindowServer[3217]` `shm-stat:` **`flink` 零拷贝由 `47/46` 升至 `81/68`**（+34 次零拷贝提交，0 error / 0 draw-drop）。
+  - 白名单 `/Library/GPUBundles/nvmtl-allow.txt` 已恢复 6 项基线（`SecurityAgent` 排除）。
+
 
 
 

@@ -1331,22 +1331,46 @@ static bool nx_blend_attachment(MTLRenderPipelineColorAttachmentDescriptor *ca, 
         MTLVertexDescriptor *vertex = descriptor.vertexDescriptor;
         if (!vertex || vsm.input_count > NX_CMD_MAX_VERTEX_ATTRIBUTES)
             return nx_fail(err, @"NativeXe: missing vertex descriptor or too many vertex inputs");
-        const NSUInteger bufferIndex = vertex.attributes[vsm.input_metal_index[0]].bufferIndex;
-        if (bufferIndex >= NX_MAX_RENDER_BUFFERS)
-            return nx_fail(err, @"NativeXe: vertex input buffer index out of range");
-        MTLVertexBufferLayoutDescriptor *layout = vertex.layouts[bufferIndex];
-        if (!layout || layout.stepFunction != MTLVertexStepFunctionPerVertex ||
-            layout.stepRate != 1 || layout.stride == 0 || layout.stride > 4095 ||
-            layout.stride % sizeof(float) != 0)
-            return nx_fail(err, [NSString stringWithFormat:
-                @"NativeXe: unsupported vertex layout at buffer(%lu): stride=%lu step=%lu rate=%lu",
-                (unsigned long)bufferIndex, (unsigned long)layout.stride,
-                (unsigned long)layout.stepFunction, (unsigned long)layout.stepRate]);
-        ps->_vertexBufferIndex = bufferIndex;
-        ps->_vertexStride = (uint32_t)layout.stride;
+        ps->_vertexBufferCount = 0;
         for (unsigned slot = 0; slot < vsm.input_count; slot++) {
             const unsigned loc = vsm.input_metal_index[slot];
             MTLVertexAttributeDescriptor *attr = vertex.attributes[loc];
+            if (!attr)
+                return nx_fail(err, [NSString stringWithFormat:
+                    @"NativeXe: missing vertex attribute descriptor at %u", loc]);
+            const NSUInteger bufferIndex = attr.bufferIndex;
+            if (bufferIndex >= NX_MAX_RENDER_BUFFERS)
+                return nx_fail(err, [NSString stringWithFormat:
+                    @"NativeXe: vertex input buffer index %lu out of range at attribute %u",
+                    (unsigned long)bufferIndex, loc]);
+            uint32_t vbSlot = UINT32_MAX;
+            for (uint32_t bi = 0; bi < ps->_vertexBufferCount; bi++) {
+                if (ps->_vertexBufferMetalIndices[bi] == bufferIndex) {
+                    vbSlot = bi;
+                    break;
+                }
+            }
+            if (vbSlot == UINT32_MAX) {
+                if (ps->_vertexBufferCount >= NX_CMD_MAX_VERTEX_BUFFERS)
+                    return nx_fail(err, @"NativeXe: too many vertex buffers");
+                MTLVertexBufferLayoutDescriptor *layout = vertex.layouts[bufferIndex];
+                const BOOL perVertex = layout && layout.stepFunction == MTLVertexStepFunctionPerVertex &&
+                                       layout.stepRate == 1;
+                const BOOL perInstance = layout && layout.stepFunction == MTLVertexStepFunctionPerInstance &&
+                                         layout.stepRate >= 1 && layout.stepRate <= 0x7fffffffu;
+                if (!layout || (!perVertex && !perInstance) ||
+                    layout.stride == 0 || layout.stride > 4095 ||
+                    layout.stride % sizeof(float) != 0)
+                    return nx_fail(err, [NSString stringWithFormat:
+                        @"NativeXe: unsupported vertex layout at buffer(%lu): stride=%lu step=%lu rate=%lu (attr=%u fmt=%lu off=%lu)",
+                        (unsigned long)bufferIndex, (unsigned long)layout.stride,
+                        (unsigned long)layout.stepFunction, (unsigned long)layout.stepRate,
+                        loc, (unsigned long)attr.format, (unsigned long)attr.offset]);
+                vbSlot = ps->_vertexBufferCount++;
+                ps->_vertexBufferMetalIndices[vbSlot] = bufferIndex;
+                ps->_vertexBufferStrides[vbSlot] = (uint32_t)layout.stride;
+                ps->_vertexBufferStepRates[vbSlot] = perInstance ? (uint32_t)layout.stepRate : 0u;
+            }
             nx_cmd_vertex_format format;
             NSUInteger size;
             NSUInteger align = sizeof(float);
@@ -1363,13 +1387,16 @@ static bool nx_blend_attachment(MTLRenderPipelineColorAttachmentDescriptor *ca, 
                 align = 2;
             } else {
                 return nx_fail(err, [NSString stringWithFormat:
-                    @"NativeXe: unsupported vertex format %lu at attribute %u",
-                    (unsigned long)attr.format, loc]);
+                    @"NativeXe: unsupported vertex format %lu at attribute %u (buf=%lu off=%lu)",
+                    (unsigned long)attr.format, loc, (unsigned long)bufferIndex, (unsigned long)attr.offset]);
             }
-            if (attr.bufferIndex != bufferIndex || attr.offset > 2047 ||
-                attr.offset % align != 0 || attr.offset + size > layout.stride)
-                return nx_fail(err, @"NativeXe: unsupported vertex attribute layout or format");
-            ps->_vertexAttributes[loc] = { (uint32_t)attr.offset, format };
+            const uint32_t stride = ps->_vertexBufferStrides[vbSlot];
+            if (attr.offset > 2047 || attr.offset % align != 0 || attr.offset + size > stride)
+                return nx_fail(err, [NSString stringWithFormat:
+                    @"NativeXe: unsupported vertex attribute layout at %u: buf=%lu fmt=%lu off=%lu size=%lu align=%lu stride=%u",
+                    loc, (unsigned long)bufferIndex, (unsigned long)attr.format,
+                    (unsigned long)attr.offset, (unsigned long)size, (unsigned long)align, stride]);
+            ps->_vertexAttributes[loc] = { (uint32_t)attr.offset, format, (uint8_t)vbSlot };
         }
     }
     return ps;

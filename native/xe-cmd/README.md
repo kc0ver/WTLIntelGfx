@@ -28,7 +28,7 @@
 
 | 文件 | 内容 |
 |---|---|
-| `include/nx_cmd.h` | `nx_cmd_buf` 的基础接口 + M2 的 `nx_cmd_state_mem` / `nx_cmd_render_target` / `nx_cmd_pipeline_3d` / `nx_cmd_draw_3d` / `nx_cmd_render_draw` / `nx_cmd_render_end`，M3 的 `nx_cmd_texture_layout` / `nx_cmd_texture_level` / `nx_cmd_tile4_layout`，以及 P2/M4 Copy 引擎的 `nx_cmd_blt_surface` / `nx_cmd_blt_copy_params` / `nx_cmd_blt_copy` / `nx_cmd_blt_end` |
+| `include/nx_cmd.h` | `nx_cmd_buf` 的基础接口 + M2 的 `nx_cmd_state_mem` / `nx_cmd_render_target` / `nx_cmd_pipeline_3d` / `nx_cmd_draw_3d` / `nx_cmd_render_draw` / `nx_cmd_render_last_error` / `nx_cmd_render_end`，M3 的 `nx_cmd_texture_layout` / `nx_cmd_texture_level` / `nx_cmd_tile4_layout`，以及 P2/M4 Copy 引擎的 `nx_cmd_blt_surface` / `nx_cmd_blt_copy_params` / `nx_cmd_blt_copy` / `nx_cmd_blt_end` |
 | `src/nx_cmd_buffer.cpp` | 动态数组 + `nx_cmd_reset` / `nx_cmd_noop` / `nx_cmd_batch_end`（**已实现**） |
 | `src/nx_state_compute.cpp` | M1：compute 状态包（`PIPE_CONTROL` → `STATE_BASE_ADDRESS` → `PIPELINE_SELECT(GPGPU)` → `CFE_STATE` → `COMPUTE_WALKER` → 尾部 flush） |
 | `src/nx_state_render.cpp` | M2：3D render pass 全量状态序列（见下） |
@@ -53,7 +53,7 @@ SF_CLIP_VIEWPORT `0x180`、采样纹理 surface state 32×64B `0x200`、sampler 
 border color state 16×64B `0xc00`、VS 常量 surface state 16×64B `0x1000`、PS 常量 surface state 16×64B `0x1400`、PS 绑定表 `0x1800`、VS 绑定表 `0x1900`、RT1 surface state `0x1A40`。RT surface state 由 ISL `isl_surf_fill_state_s` 生成
 （`isl_view.swizzle = ISL_SWIZZLE_IDENTITY`）。
 
-M3 离屏绘制可通过 `nx_cmd_draw_3d` 提供一块顶点缓冲、按 VS 输入顺序排列的 Float、UChar4Normalized 或 UShort2 属性、
+M3 离屏绘制可通过 `nx_cmd_draw_3d` 提供最多 `NX_CMD_MAX_VERTEX_BUFFERS`（16）块顶点缓冲（`vertex_buffers[]` + `vertex_buffer_count`，`0` 时兼容单块 `vertex_buffer`；支持 `step_rate` 逐实例步进并写入 `3DSTATE_VF_INSTANCING`）、按 VS 输入顺序排列的 Float、UChar4Normalized 或 UShort2 属性（带 `vb_index`）、
 最多 16 张 FS 采样纹理（每个槽带 BTI）、最多 16 个 sampler（含 min/mag/mip 过滤、各轴地址模式、
 border color、anisotropy、LOD 钳制与 bias）、深度/模板附件与动态状态。
 VF 发出缓冲与元素状态。`nx_cmd_vertex_attribute.format` 描述属性格式，UChar4Normalized 使用

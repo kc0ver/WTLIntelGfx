@@ -350,8 +350,10 @@ void nx_tile4_copy_tiled_to_linear(uint8_t *dstLin, uint32_t dstPitch,
     nx_shader_bin _fs_bin;
     nx_bo *_vs_bo;
     nx_bo *_fs_bo;
-    NSUInteger _vertexBufferIndex;
-    uint32_t _vertexStride;
+    uint32_t _vertexBufferCount;
+    NSUInteger _vertexBufferMetalIndices[NX_CMD_MAX_VERTEX_BUFFERS];
+    uint32_t _vertexBufferStrides[NX_CMD_MAX_VERTEX_BUFFERS];
+    uint32_t _vertexBufferStepRates[NX_CMD_MAX_VERTEX_BUFFERS];
     nx_cmd_vertex_attribute _vertexAttributes[NX_CMD_MAX_VERTEX_ATTRIBUTES];
     nx_cmd_sampler _inlineSamplers[NX_MAX_RENDER_SAMPLERS];
     nx_cmd_blend _blend;

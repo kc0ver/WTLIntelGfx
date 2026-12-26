@@ -208,11 +208,13 @@ typedef struct nx_cmd_pipeline_3d {
 } nx_cmd_pipeline_3d;
 
 #define NX_CMD_MAX_VERTEX_ATTRIBUTES 16
+#define NX_CMD_MAX_VERTEX_BUFFERS 16
 
 typedef struct nx_cmd_vertex_buffer {
     uint64_t addr;
     uint32_t size;           /* bytes accessible starting at addr */
     uint32_t stride;
+    uint32_t step_rate;      /* 0 = per-vertex; >=1 = per-instance divisor */
 } nx_cmd_vertex_buffer;
 
 typedef enum nx_cmd_vertex_format {
@@ -227,6 +229,7 @@ typedef enum nx_cmd_vertex_format {
 typedef struct nx_cmd_vertex_attribute {
     uint32_t offset;
     nx_cmd_vertex_format format;
+    uint8_t vb_index;        /* index into vertex_buffers[] (0 when using vertex_buffer) */
 } nx_cmd_vertex_attribute;
 
 typedef struct nx_cmd_constant_buffer {
@@ -369,6 +372,8 @@ typedef struct nx_cmd_draw_3d {
     uint32_t scissor_x, scissor_y, scissor_width, scissor_height;
     uint32_t batch_flags;           /* NX_CMD_DRAW_* 位掩码；0 = 完整独立 draw */
     nx_cmd_vertex_buffer vertex_buffer;
+    nx_cmd_vertex_buffer vertex_buffers[NX_CMD_MAX_VERTEX_BUFFERS];
+    uint32_t vertex_buffer_count; /* 0 = single vertex_buffer; >0 = use vertex_buffers[] */
     nx_cmd_vertex_attribute attributes[NX_CMD_MAX_VERTEX_ATTRIBUTES]; /* packed VS inputs */
     nx_cmd_render_target sampled_textures[NX_MAX_RENDER_TEXTURES]; /* indexed by Metal texture slot */
     uint8_t texture_bti[NX_MAX_RENDER_TEXTURES]; /* BTI per texture slot; 0 = unused */
@@ -392,6 +397,7 @@ typedef struct nx_cmd_draw_3d {
  * 同时把 surface state / dynamic state / 绑定表写进 state->map。
  * 成功返回 0；失败返回负 -errno。 */
 int nx_cmd_render_draw(nx_cmd_buf *c, const nx_cmd_draw_3d *d);
+int nx_cmd_render_last_error(char *buf, size_t len);
 
 /* 在合并的 render batch 内两个 encoder 之间插轻量 RT/depth/HDC/untyped + texture cache 失效 barrier。 */
 int nx_cmd_render_barrier(nx_cmd_buf *c);
